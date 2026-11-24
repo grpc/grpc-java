@@ -19,16 +19,20 @@ package io.grpc.xds.internal.matcher;
 import com.github.xds.core.v3.TypedExtensionConfig;
 import com.github.xds.type.matcher.v3.Matcher;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 
 /**
  * Represents a compiled xDS Matcher.
  */
-public abstract class UnifiedMatcher {
+public abstract class UnifiedMatcher<A> {
 
   static final int MAX_RECURSION_DEPTH = 16;
- 
-  public abstract MatchResult match(MatchContext context);
+
+  public abstract MatchResult<A> match(MatchContext context);
+
+  /** Invokes {@code actionConsumer} once for each leaf action in the matcher tree. */
+  public abstract void forEachAction(Consumer<A> actionConsumer);
 
   static MatchInput resolveInput(TypedExtensionConfig config) {
     String typeUrl = config.getTypedConfig().getTypeUrl();
@@ -40,49 +44,51 @@ public abstract class UnifiedMatcher {
   }
 
   /**
-   * Parses a proto Matcher into a UnifiedMatcher, allowing all actions.
+   * Parses a proto Matcher into a UnifiedMatcher, retaining raw {@link TypedExtensionConfig}
+   * actions.
    */
-  public static UnifiedMatcher fromProto(Matcher proto) {
+  public static UnifiedMatcher<TypedExtensionConfig> fromProto(Matcher proto) {
     return fromProto(proto, /* allowKeepMatching= */ true, /* allowEmptyMatcher= */ true,
-        action -> { });
+        Function.identity());
   }
 
   /**
-   * Parses a proto Matcher into a UnifiedMatcher, invoking {@code actionConsumer} for each leaf
-   * action in the tree.
+   * Parses a proto Matcher into a UnifiedMatcher, transforming each leaf action with
+   * {@code actionParser}.
    *
    * @param proto the proto matcher
    * @param allowKeepMatching whether {@code keep_matching=true} is permitted
    * @param allowEmptyMatcher whether a matcher without {@code matcher_list} or {@code matcher_tree}
    *     is permitted
-   * @param actionConsumer invoked once per leaf action (may throw to reject unsupported actions)
+   * @param actionParser parses each leaf action into {@code A} (may throw to reject unsupported
+   *     actions; must not return null)
    */
-  public static UnifiedMatcher fromProto(
+  public static <A> UnifiedMatcher<A> fromProto(
       Matcher proto,
       boolean allowKeepMatching,
       boolean allowEmptyMatcher,
-      Consumer<TypedExtensionConfig> actionConsumer) {
+      Function<TypedExtensionConfig, A> actionParser) {
     checkRecursionDepth(proto, 0);
-    return fromProtoInternal(proto, allowKeepMatching, allowEmptyMatcher, actionConsumer);
+    return fromProtoInternal(proto, allowKeepMatching, allowEmptyMatcher, actionParser);
   }
 
-  static UnifiedMatcher fromProtoInternal(
+  static <A> UnifiedMatcher<A> fromProtoInternal(
       Matcher proto,
       boolean allowKeepMatching,
       boolean allowEmptyMatcher,
-      Consumer<TypedExtensionConfig> actionConsumer) {
+      Function<TypedExtensionConfig, A> actionParser) {
     Matcher.OnMatch onNoMatch = proto.hasOnNoMatch() ? proto.getOnNoMatch() : null;
     if (proto.hasMatcherList()) {
-      return new MatcherList(
-          proto.getMatcherList(), onNoMatch, allowKeepMatching, allowEmptyMatcher, actionConsumer);
+      return new MatcherList<>(
+          proto.getMatcherList(), onNoMatch, allowKeepMatching, allowEmptyMatcher, actionParser);
     } else if (proto.hasMatcherTree()) {
-      return new MatcherTree(
-          proto.getMatcherTree(), onNoMatch, allowKeepMatching, allowEmptyMatcher, actionConsumer);
+      return new MatcherTree<>(
+          proto.getMatcherTree(), onNoMatch, allowKeepMatching, allowEmptyMatcher, actionParser);
     }
     if (!allowEmptyMatcher) {
       throw new IllegalArgumentException("xds_matcher: no matcher_list or matcher_tree specified");
     }
-    return new NoOpMatcher(onNoMatch, allowKeepMatching, allowEmptyMatcher, actionConsumer);
+    return new NoOpMatcher<>(onNoMatch, allowKeepMatching, allowEmptyMatcher, actionParser);
   }
 
   private static void checkRecursionDepth(Matcher proto, int currentDepth) {
@@ -117,27 +123,34 @@ public abstract class UnifiedMatcher {
     }
   }
   
-  private static final class NoOpMatcher extends UnifiedMatcher {
-    @Nullable 
-    private final OnMatch onNoMatch;
-    
+  private static final class NoOpMatcher<A> extends UnifiedMatcher<A> {
+    @Nullable
+    private final OnMatch<A> onNoMatch;
+
     NoOpMatcher(@Nullable Matcher.OnMatch onNoMatchProto,
         boolean allowKeepMatching, boolean allowEmptyMatcher,
-        Consumer<TypedExtensionConfig> actionConsumer) {
+        Function<TypedExtensionConfig, A> actionParser) {
       if (onNoMatchProto != null) {
-        this.onNoMatch = new OnMatch(
-            onNoMatchProto, allowKeepMatching, allowEmptyMatcher, actionConsumer);
+        this.onNoMatch = new OnMatch<>(
+            onNoMatchProto, allowKeepMatching, allowEmptyMatcher, actionParser);
       } else {
         this.onNoMatch = null;
       }
     }
 
     @Override
-    public MatchResult match(MatchContext context) {
+    public MatchResult<A> match(MatchContext context) {
       if (onNoMatch != null) {
         return onNoMatch.evaluate(context);
       }
       return MatchResult.noMatch();
+    }
+
+    @Override
+    public void forEachAction(Consumer<A> actionConsumer) {
+      if (onNoMatch != null) {
+        onNoMatch.forEachAction(actionConsumer);
+      }
     }
   }
 }

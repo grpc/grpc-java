@@ -102,9 +102,11 @@ import io.grpc.xds.client.Bootstrapper;
 import io.grpc.xds.client.EnvoyProtoData;
 import io.grpc.xds.internal.grpcservice.CachedChannelManager;
 import io.grpc.xds.internal.matcher.UnifiedMatcher;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -313,9 +315,14 @@ public class CompositeFilterTest {
      * keys on a header no test sends, so {@code onNoMatch} is what always runs.
      */
     private static Matcher.Builder matcherFallingThroughTo(Matcher.OnMatch onNoMatch) {
+      Matcher.OnMatch skip = Matcher.OnMatch.newBuilder()
+          .setAction(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
+              .setName("skip_unused")
+              .setTypedConfig(Any.pack(SkipFilter.getDefaultInstance())))
+          .build();
       return Matcher.newBuilder()
           .setMatcherList(Matcher.MatcherList.newBuilder()
-              .addMatchers(createHeaderFieldMatcher("x-never-sent", "never", onNoMatch)))
+              .addMatchers(createHeaderFieldMatcher("x-never-sent", "never", skip)))
           .setOnNoMatch(onNoMatch);
     }
 
@@ -376,17 +383,15 @@ public class CompositeFilterTest {
       assertThat(result.errorDetail).isNull();
       assertThat(result.config).isNotNull();
       assertThat(result.config.matcher).isNotNull();
-      assertThat(result.config.delegates).hasSize(1);
-      assertThat(Iterables.getOnlyElement(result.config.delegates.keySet()).getName())
-          .isEqualTo("action_child");
+      assertThat(Iterables.getOnlyElement(result.config.nestedFilterConfigs()).name)
+          .isEqualTo("child");
     }
 
     @Test
     public void parseFilterConfig_actionsSharingANameAreBothRetained() {
       // An action's `name` is documentation only. The proto says it "is not used to select the
-      // extension", and nothing requires it to be unique or even set. Keying delegates by name
-      // silently dropped the second action, so a matcher branch could resolve to the wrong child
-      // filter, or to none at all.
+      // extension", and nothing requires it to be unique or even set. Storing parsed delegates
+      // directly in the matcher leaves preserves every action regardless of name collisions.
       Matcher.OnMatch first = createExecuteActionNamed("dup", "childA", FAKE_TYPE_URL);
       Matcher.OnMatch second = createExecuteActionNamed("dup", "childB", FAKE_TYPE_URL);
       Matcher matcher = Matcher.newBuilder()
@@ -401,12 +406,11 @@ public class CompositeFilterTest {
               Any.pack(createExtensionWithMatcher(matcher)), getFilterContext());
 
       assertThat(result.errorDetail).isNull();
-      assertThat(result.config.delegates).hasSize(2);
-      assertThat(result.config.delegates).containsKey(first.getAction());
-      assertThat(result.config.delegates).containsKey(second.getAction());
-      for (com.github.xds.core.v3.TypedExtensionConfig key : result.config.delegates.keySet()) {
-        assertThat(key.getName()).isEqualTo("dup");
+      List<String> childNames = new ArrayList<>();
+      for (NamedFilterConfig nested : result.config.nestedFilterConfigs()) {
+        childNames.add(nested.name);
       }
+      assertThat(childNames).containsExactly("childA", "childB");
     }
 
     @Test
@@ -440,18 +444,15 @@ public class CompositeFilterTest {
       assertThat(a1).isNotEqualTo(passthrough1);
       assertThat(a1.equals(new Object())).isFalse();
       assertThat(a1.equals(null)).isFalse();
-      assertThat(a1.toString()).isEqualTo("CompositeFilterConfig{matcher=set, delegates=1}");
+      assertThat(a1.toString()).isEqualTo("CompositeFilterConfig{matcher=set}");
 
       assertThat(passthrough1).isEqualTo(passthrough2);
       assertThat(passthrough1.hashCode()).isEqualTo(passthrough2.hashCode());
-      assertThat(passthrough1.toString())
-          .isEqualTo("CompositeFilterConfig{matcher=none, delegates=0}");
+      assertThat(passthrough1.toString()).isEqualTo("CompositeFilterConfig{matcher=none}");
     }
 
     @Test
-    public void parseFilterConfig_identicalActionsCollapseToOneDelegate() {
-      // Two byte-identical actions describe the same work, so sharing a delegate is intended and
-      // keeps the map from growing with every duplicated matcher branch.
+    public void parseFilterConfig_identicalActionsAcrossBranches_bothWork() {
       Matcher.OnMatch action = createExecuteActionNamed("same", "child", FAKE_TYPE_URL);
       Matcher matcher = Matcher.newBuilder()
           .setMatcherList(Matcher.MatcherList.newBuilder()
@@ -465,7 +466,9 @@ public class CompositeFilterTest {
               Any.pack(createExtensionWithMatcher(matcher)), getFilterContext());
 
       assertThat(result.errorDetail).isNull();
-      assertThat(result.config.delegates).hasSize(1);
+      List<CompositeFilter.FilterDelegate> leaves = new ArrayList<>();
+      result.config.matcher.forEachAction(leaves::add);
+      assertThat(leaves).hasSize(2);
     }
 
     @Test
@@ -486,7 +489,11 @@ public class CompositeFilterTest {
               Any.pack(createExtensionWithMatcher(matcher)), getFilterContext());
 
       assertThat(result.errorDetail).isNull();
-      assertThat(result.config.delegates).hasSize(2);
+      List<String> childNames = new ArrayList<>();
+      for (NamedFilterConfig nested : result.config.nestedFilterConfigs()) {
+        childNames.add(nested.name);
+      }
+      assertThat(childNames).containsExactly("childA", "childB");
     }
 
     @Test
@@ -924,13 +931,14 @@ public class CompositeFilterTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void clientInterceptor_matcherThrows_failsWithUnavailable() {
       CompositeFilter filter = newFilter("composite");
-      UnifiedMatcher mockMatcher = mock(UnifiedMatcher.class);
+      UnifiedMatcher<CompositeFilter.FilterDelegate> mockMatcher = mock(UnifiedMatcher.class);
       RuntimeException boom = new IllegalStateException("boom");
       when(mockMatcher.match(any())).thenThrow(boom);
       ClientInterceptor interceptor = filter.buildClientInterceptor(
-          new CompositeFilter.CompositeFilterConfig(mockMatcher, Collections.emptyMap(), null),
+          new CompositeFilter.CompositeFilterConfig(mockMatcher, null),
           null, mock(ScheduledExecutorService.class));
 
       Channel next = mock(Channel.class);
@@ -949,13 +957,14 @@ public class CompositeFilterTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void serverInterceptor_matcherThrows_failsWithUnavailable() {
       CompositeFilter filter = newFilter("composite");
-      UnifiedMatcher mockMatcher = mock(UnifiedMatcher.class);
+      UnifiedMatcher<CompositeFilter.FilterDelegate> mockMatcher = mock(UnifiedMatcher.class);
       RuntimeException boom = new IllegalStateException("boom");
       when(mockMatcher.match(any())).thenThrow(boom);
       ServerInterceptor interceptor = filter.buildServerInterceptor(
-          new CompositeFilter.CompositeFilterConfig(mockMatcher, Collections.emptyMap(), null),
+          new CompositeFilter.CompositeFilterConfig(mockMatcher, null),
           null);
 
       ServerCall call = mock(ServerCall.class);
@@ -974,11 +983,12 @@ public class CompositeFilterTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
     public void clientInterceptor_callMethodsThrowBeforeStart() {
       CompositeFilter filter = newFilter("composite");
-      UnifiedMatcher mockMatcher = mock(UnifiedMatcher.class);
+      UnifiedMatcher<CompositeFilter.FilterDelegate> mockMatcher = mock(UnifiedMatcher.class);
       ClientInterceptor interceptor = filter.buildClientInterceptor(
-          new CompositeFilter.CompositeFilterConfig(mockMatcher, Collections.emptyMap(), null),
+          new CompositeFilter.CompositeFilterConfig(mockMatcher, null),
           null, mock(ScheduledExecutorService.class));
 
       Channel next = mock(Channel.class);
@@ -1335,11 +1345,9 @@ public class CompositeFilterTest {
       filter.buildServerInterceptor(topLevel, routeOverride);
 
       // Every nested config is resolved through the lookup...
-      for (CompositeFilter.FilterDelegate delegate
-          : Iterables.concat(topLevel.delegates.values(), routeOverride.delegates.values())) {
-        for (NamedFilterConfig nested : delegate.configs) {
-          verify(lookup, atLeastOnce()).apply(nested);
-        }
+      for (NamedFilterConfig nested
+          : Iterables.concat(topLevel.nestedFilterConfigs(), routeOverride.nestedFilterConfigs())) {
+        verify(lookup, atLeastOnce()).apply(nested);
       }
       // ...and only through it: the composite neither creates nor retires nested instances, not
       // even when it is closed itself.
@@ -1757,7 +1765,7 @@ public class CompositeFilterTest {
           provider.parseFilterConfig(
               Any.pack(createExtensionWithMatcher(matcher)), getFilterContext());
       assertThat(result.errorDetail).isNull();
-      assertThat(Iterables.getOnlyElement(result.config.delegates.values()).configs).isEmpty();
+      assertThat(result.config.nestedFilterConfigs()).isEmpty();
     }
 
     @Test
@@ -1909,7 +1917,7 @@ public class CompositeFilterTest {
           provider.parseFilterConfig(
               Any.pack(createExtensionWithMatcher(exactTreeMatcher)), getFilterContext());
       assertThat(exactRes.errorDetail).isNull();
-      assertThat(exactRes.config.delegates).hasSize(3);
+      assertThat(exactRes.config.nestedFilterConfigs()).hasSize(3);
 
       Matcher.OnMatch prefixAction = createExecuteAction("prefix_child", FAKE_TYPE_URL);
       Matcher prefixTreeMatcher = Matcher.newBuilder()
@@ -1923,7 +1931,7 @@ public class CompositeFilterTest {
           provider.parseFilterConfig(
               Any.pack(createExtensionWithMatcher(prefixTreeMatcher)), getFilterContext());
       assertThat(prefixRes.errorDetail).isNull();
-      assertThat(prefixRes.config.delegates).hasSize(1);
+      assertThat(prefixRes.config.nestedFilterConfigs()).hasSize(1);
     }
 
     @Test
@@ -2039,7 +2047,7 @@ public class CompositeFilterTest {
           provider.parseFilterConfig(
               Any.pack(createExtensionWithMatcher(matcher)), getFilterContext());
       assertThat(res.errorDetail).isNull();
-      assertThat(Iterables.getOnlyElement(res.config.delegates.values()).configs).hasSize(2);
+      assertThat(res.config.nestedFilterConfigs()).hasSize(2);
     }
 
     /**
@@ -2081,7 +2089,7 @@ public class CompositeFilterTest {
           provider.parseFilterConfig(
               Any.pack(createExtensionWithMatcher(matcher)), getFilterContext());
       assertThat(res.errorDetail).isNull();
-      assertThat(res.config.delegates).hasSize(2);
+      assertThat(res.config.nestedFilterConfigs()).hasSize(2);
 
       CompositeFilter filter = newFilter("composite");
       filter.buildClientInterceptor(res.config, null, mock(ScheduledExecutorService.class));

@@ -22,6 +22,9 @@ import static org.junit.Assert.fail;
 import com.github.xds.core.v3.TypedExtensionConfig;
 import com.github.xds.type.matcher.v3.Matcher;
 import com.google.protobuf.Any;
+import io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput;
+import java.util.ArrayList;
+import java.util.List;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -48,6 +51,7 @@ public class UnifiedMatcherValidationTest {
           if (!typeUrl.equals(supportedType)) {
             throw new IllegalArgumentException("Unsupported action type: " + typeUrl);
           }
+          return action;
         });
   }
 
@@ -61,7 +65,7 @@ public class UnifiedMatcherValidationTest {
                     com.github.xds.type.matcher.v3.HttpAttributesCelMatchInput
                         .getDefaultInstance()))))
         .build();
-    
+
     try {
       UnifiedMatcher.fromProto(proto, /* allowKeepMatching= */ true, /* allowEmptyMatcher= */ true,
           action -> {
@@ -72,6 +76,61 @@ public class UnifiedMatcherValidationTest {
     } catch (IllegalArgumentException e) {
       assertThat(e).hasMessageThat().contains("Unsupported action type");
     }
+  }
+
+  @Test
+  public void actionParser_transformsLeavesAndForEachActionVisitsAll() {
+    TypedExtensionConfig headerInput = TypedExtensionConfig.newBuilder()
+        .setTypedConfig(Any.pack(
+            HttpRequestHeaderMatchInput.newBuilder().setHeaderName("x-key").build()))
+        .build();
+    Matcher nestedPrefixTree = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput)
+            .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("/a", Matcher.OnMatch.newBuilder()
+                    .setAction(TypedExtensionConfig.newBuilder().setName("prefix-a")).build())
+                .putMap("/a/b", Matcher.OnMatch.newBuilder()
+                    .setAction(TypedExtensionConfig.newBuilder().setName("prefix-ab")).build())))
+        .setOnNoMatch(Matcher.OnMatch.newBuilder()
+            .setAction(TypedExtensionConfig.newBuilder().setName("nested-fallback")))
+        .build();
+    Matcher proto = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput)
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("exact", Matcher.OnMatch.newBuilder()
+                    .setAction(TypedExtensionConfig.newBuilder().setName("exact-action")).build())
+                .putMap("nested",
+                    Matcher.OnMatch.newBuilder().setMatcher(nestedPrefixTree).build())))
+        .setOnNoMatch(Matcher.OnMatch.newBuilder()
+            .setAction(TypedExtensionConfig.newBuilder().setName("top-fallback")))
+        .build();
+
+    UnifiedMatcher<String> matcher = UnifiedMatcher.fromProto(
+        proto, /* allowKeepMatching= */ false, /* allowEmptyMatcher= */ false,
+        TypedExtensionConfig::getName);
+
+    List<String> visited = new ArrayList<>();
+    matcher.forEachAction(visited::add);
+    assertThat(visited)
+        .containsExactly("exact-action", "prefix-a", "prefix-ab", "nested-fallback",
+            "top-fallback");
+
+    MatchResult<String> result = matcher.match(MatchContext.newBuilder().build());
+    assertThat(result.matched).isTrue();
+    assertThat(result.actions).containsExactly("top-fallback");
+  }
+
+  @Test
+  public void actionParser_nullReturn_throwsNpe() {
+    Matcher proto = Matcher.newBuilder()
+        .setOnNoMatch(Matcher.OnMatch.newBuilder()
+            .setAction(TypedExtensionConfig.newBuilder().setName("action")))
+        .build();
+    org.junit.Assert.assertThrows(NullPointerException.class, () ->
+        UnifiedMatcher.fromProto(
+            proto, /* allowKeepMatching= */ true, /* allowEmptyMatcher= */ true, action -> null));
   }
 
   @Test

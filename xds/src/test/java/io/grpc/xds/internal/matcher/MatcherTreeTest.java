@@ -24,6 +24,7 @@ import com.github.xds.type.matcher.v3.Matcher;
 import com.google.protobuf.Any;
 import io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput;
 import io.grpc.Metadata;
+import java.util.function.Function;
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -36,7 +37,7 @@ public class MatcherTreeTest {
   public void matcherTree_missingInput_throws() {
     Matcher.MatcherTree proto = Matcher.MatcherTree.newBuilder().build();
     try {
-      new MatcherTree(proto, null, true, true, a -> { });
+      new MatcherTree<>(proto, null, true, true, Function.identity());
       Assert.fail("Should have thrown IllegalArgumentException");
     } catch (IllegalArgumentException e) {
       assertThat(e).hasMessageThat().contains("MatcherTree must have input");
@@ -51,7 +52,7 @@ public class MatcherTreeTest {
                 .getDefaultInstance())))
         .build();
     try {
-      new MatcherTree(proto, null, true, true, a -> { });
+      new MatcherTree<>(proto, null, true, true, Function.identity());
       Assert.fail("Should have thrown IllegalArgumentException");
     } catch (IllegalArgumentException e) {
       assertThat(e).hasMessageThat()
@@ -68,7 +69,7 @@ public class MatcherTreeTest {
         .setExactMatchMap(Matcher.MatcherTree.MatchMap.getDefaultInstance())
         .build();
     try {
-      new MatcherTree(proto, null, true, true, a -> { });
+      new MatcherTree<>(proto, null, true, true, Function.identity());
       Assert.fail("Should have thrown IllegalArgumentException");
     } catch (IllegalArgumentException e) {
       assertThat(e).hasMessageThat()
@@ -88,16 +89,16 @@ public class MatcherTreeTest {
                 .setAction(TypedExtensionConfig.newBuilder().setName("action")).build()))
         .build();
     
-    MatcherTree tree = new MatcherTree(proto, 
+    MatcherTree<TypedExtensionConfig> tree = new MatcherTree<>(proto,
         Matcher.OnMatch.newBuilder()
-            .setAction(TypedExtensionConfig.newBuilder().setName("fallback")).build(), 
-        true, true, a -> { });
+            .setAction(TypedExtensionConfig.newBuilder().setName("fallback")).build(),
+        true, true, Function.identity());
 
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(new Metadata())
         .build();
     
-    MatchResult result = tree.match(context);
+    MatchResult<TypedExtensionConfig> result = tree.match(context);
     assertThat(result.matched).isTrue(); // onNoMatch matched
     assertThat(result.actions).isNotEmpty();
     assertThat(result.actions.get(result.actions.size() - 1).getName()).isEqualTo("fallback");
@@ -117,7 +118,8 @@ public class MatcherTreeTest {
     Matcher.OnMatch onNoMatch = Matcher.OnMatch.newBuilder()
         .setAction(TypedExtensionConfig.newBuilder().setName("fallback"))
         .build();
-    MatcherTree tree = new MatcherTree(proto, onNoMatch, true, true, a -> { });
+    MatcherTree<TypedExtensionConfig> tree =
+        new MatcherTree<>(proto, onNoMatch, true, true, Function.identity());
 
     Metadata metadata = new Metadata();
     metadata.put(Metadata.Key.of("foo", Metadata.ASCII_STRING_MARSHALLER), "other");
@@ -125,7 +127,7 @@ public class MatcherTreeTest {
         .setMetadata(metadata)
         .build();
 
-    MatchResult result = tree.match(context);
+    MatchResult<TypedExtensionConfig> result = tree.match(context);
     assertThat(result.matched).isTrue();
     assertThat(result.actions).isNotEmpty();
     assertThat(result.actions.get(result.actions.size() - 1).getName()).isEqualTo("fallback");
@@ -156,7 +158,8 @@ public class MatcherTreeTest {
         .setAction(TypedExtensionConfig.newBuilder().setName("should-not-be-called"))
         .build();
         
-    MatcherTree tree = new MatcherTree(proto, onNoMatch, true, true, a -> { });
+    MatcherTree<TypedExtensionConfig> tree =
+        new MatcherTree<>(proto, onNoMatch, true, true, Function.identity());
     
     Metadata metadata = new Metadata();
     metadata.put(Metadata.Key.of("path", Metadata.ASCII_STRING_MARSHALLER),
@@ -166,7 +169,7 @@ public class MatcherTreeTest {
         .setMetadata(metadata)
         .build();
     
-    MatchResult result = tree.match(context);
+    MatchResult<TypedExtensionConfig> result = tree.match(context);
     
     assertThat(result.matched).isFalse();
     assertThat(result.actions).isEmpty();
@@ -223,14 +226,14 @@ public class MatcherTreeTest {
             .setAction(TypedExtensionConfig.newBuilder().setName("no_match")))
         .build();
 
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);    
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);    
     Metadata headers = new Metadata();
     headers.put(Metadata.Key.of("x-key", Metadata.ASCII_STRING_MARSHALLER), "foo");
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(headers)
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     assertThat(result.actions.get(result.actions.size() - 1).getName()).isEqualTo("matched_foo");
   }
@@ -252,14 +255,14 @@ public class MatcherTreeTest {
             .setAction(TypedExtensionConfig.newBuilder().setName("no_match")))
         .build();
 
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     Metadata headers = new Metadata();
     headers.put(Metadata.Key.of("path", Metadata.ASCII_STRING_MARSHALLER), "/api/v1/users");
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(headers)
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     // Longest prefix wins
     assertThat(result.actions.get(result.actions.size() - 1).getName()).isEqualTo("apiv1");
@@ -280,14 +283,14 @@ public class MatcherTreeTest {
             .setAction(TypedExtensionConfig.newBuilder().setName("no_match")))
         .build();
 
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     Metadata headers = new Metadata();
     headers.put(Metadata.Key.of("path", Metadata.ASCII_STRING_MARSHALLER), "/any/path");
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(headers)
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     // Empty prefix matches anything
     assertThat(result.actions.get(result.actions.size() - 1).getName()).isEqualTo("empty_prefix");
@@ -313,7 +316,7 @@ public class MatcherTreeTest {
         .setOnNoMatch(Matcher.OnMatch.newBuilder()
             .setAction(TypedExtensionConfig.newBuilder().setName("A2")))
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
 
     Metadata metadata = new Metadata();
     metadata.put(Metadata.Key.of("path", Metadata.ASCII_STRING_MARSHALLER), "/prefix/something");
@@ -321,7 +324,7 @@ public class MatcherTreeTest {
         .setMetadata(metadata)
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isFalse();
     assertThat(result.actions).hasSize(1);
     assertThat(result.actions.get(0).getName()).isEqualTo("A1");
@@ -356,8 +359,8 @@ public class MatcherTreeTest {
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(metadataWith("path", "/abc"))
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
-    MatchResult result = matcher.match(context);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
 
     assertThat(result.matched).isTrue();
     // Implementation sorts longest to shortest: /abc, /ab, /a
@@ -386,12 +389,12 @@ public class MatcherTreeTest {
                         .setHeaderName("x-user-segment").build())))
             .setPrefixMatchMap(map))
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(metadataWith("x-user-segment", "grpc.channelz.v1.Channelz/GetTopChannels"))
         .build();
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
 
     assertThat(result.matched).isTrue();
     assertThat(result.actions).isNotEmpty();
@@ -431,7 +434,8 @@ public class MatcherTreeTest {
         .build();
     Matcher.OnMatch onNoMatch = Matcher.OnMatch.newBuilder()
         .setAction(TypedExtensionConfig.newBuilder().setName("actionB")).build();
-    MatcherTree tree = new MatcherTree(proto, onNoMatch, true, true, a -> { });
+    MatcherTree<TypedExtensionConfig> tree =
+        new MatcherTree<>(proto, onNoMatch, true, true, Function.identity());
 
     Metadata metadata = new Metadata();
     metadata.put(
@@ -440,7 +444,7 @@ public class MatcherTreeTest {
         .setMetadata(metadata)
         .build();
 
-    MatchResult result = tree.match(context);
+    MatchResult<TypedExtensionConfig> result = tree.match(context);
     assertThat(result.matched).isTrue();
     assertThat(result.actions).isNotEmpty();
     assertThat(result.actions.get(result.actions.size() - 1).getName()).isEqualTo("actionB");
@@ -461,7 +465,7 @@ public class MatcherTreeTest {
         .setOnNoMatch(Matcher.OnMatch.newBuilder()
             .setAction(TypedExtensionConfig.newBuilder().setName("A2")))
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
 
     Metadata metadata = new Metadata();
     metadata.put(Metadata.Key.of("key", Metadata.ASCII_STRING_MARSHALLER), "val");
@@ -469,7 +473,7 @@ public class MatcherTreeTest {
         .setMetadata(metadata)
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isFalse();
     assertThat(result.actions).hasSize(1);
     assertThat(result.actions.get(0).getName()).isEqualTo("A1");
@@ -503,7 +507,7 @@ public class MatcherTreeTest {
         .setOnNoMatch(Matcher.OnMatch.newBuilder()
             .setAction(TypedExtensionConfig.newBuilder().setName("A2")))
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
 
     Metadata metadata = new Metadata();
     metadata.put(Metadata.Key.of("key", Metadata.ASCII_STRING_MARSHALLER), "val");
@@ -511,7 +515,7 @@ public class MatcherTreeTest {
         .setMetadata(metadata)
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isFalse();
     // nested matcher failed, so it should abort unconditionally, keepMatching=true is ignored.
     assertThat(result.actions).isEmpty();
@@ -531,7 +535,7 @@ public class MatcherTreeTest {
                     .setKeepMatching(true).build())))
         // No onNoMatch configured
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
 
     Metadata metadata = new Metadata();
     // "/prefix/val" matches "/prefix" -> A1, keepMatching=true
@@ -540,7 +544,7 @@ public class MatcherTreeTest {
         .setMetadata(metadata)
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isFalse();
     assertThat(result.actions).hasSize(1);
     assertThat(result.actions.get(0).getName()).isEqualTo("A1");

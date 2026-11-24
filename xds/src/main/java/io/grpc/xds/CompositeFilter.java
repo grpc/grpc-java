@@ -49,7 +49,7 @@ import io.grpc.xds.internal.matcher.MatchResult;
 import io.grpc.xds.internal.matcher.UnifiedMatcher;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -183,18 +183,15 @@ final class CompositeFilter implements Filter {
         @Nullable Matcher matcherProto, FilterConfigParseContext context) {
       if (matcherProto == null) {
         return ConfigOrError.fromConfig(
-            new CompositeFilterConfig(null, Collections.emptyMap(), /* matcherProto= */ null));
+            new CompositeFilterConfig(/* matcher= */ null, /* matcherProto= */ null));
       }
       try {
-        Map<TypedExtensionConfig, FilterDelegate> delegates = new LinkedHashMap<>();
-        UnifiedMatcher matcher = UnifiedMatcher.fromProto(
+        UnifiedMatcher<FilterDelegate> matcher = UnifiedMatcher.fromProto(
             matcherProto,
             /* allowKeepMatching= */ false,
             /* allowEmptyMatcher= */ false,
-            // Keyed by the action proto (not action.name, which is not unique across actions).
-            action -> delegates.computeIfAbsent(action, a -> createFilterDelegate(a, context)));
-        return ConfigOrError.fromConfig(
-            new CompositeFilterConfig(matcher, delegates, matcherProto));
+            action -> createFilterDelegate(action, context));
+        return ConfigOrError.fromConfig(new CompositeFilterConfig(matcher, matcherProto));
       } catch (IllegalArgumentException | PatternSyntaxException e) {
         String detail = e.getMessage() != null ? e.getMessage() : e.toString();
         return ConfigOrError.fromError("Failed to create matcher: " + detail);
@@ -291,15 +288,13 @@ final class CompositeFilter implements Filter {
 
   static final class CompositeFilterConfig implements FilterConfig {
     @Nullable
-    final UnifiedMatcher matcher;
-    final Map<TypedExtensionConfig, FilterDelegate> delegates;
+    final UnifiedMatcher<FilterDelegate> matcher;
     @Nullable
     private final Matcher matcherProto;
 
-    CompositeFilterConfig(@Nullable UnifiedMatcher matcher,
-        Map<TypedExtensionConfig, FilterDelegate> delegates, @Nullable Matcher matcherProto) {
+    CompositeFilterConfig(
+        @Nullable UnifiedMatcher<FilterDelegate> matcher, @Nullable Matcher matcherProto) {
       this.matcher = matcher;
-      this.delegates = Collections.unmodifiableMap(delegates);
       this.matcherProto = matcherProto;
     }
 
@@ -311,13 +306,15 @@ final class CompositeFilter implements Filter {
     @Override
     public List<NamedFilterConfig> nestedFilterConfigs() {
       List<NamedFilterConfig> nested = new ArrayList<>();
-      for (FilterDelegate delegate : delegates.values()) {
-        for (NamedFilterConfig nestedConfig : delegate.configs) {
-          nested.add(nestedConfig);
-          nested.addAll(nestedConfig.filterConfig.nestedFilterConfigs());
-        }
+      if (matcher != null) {
+        matcher.forEachAction(delegate -> {
+          for (NamedFilterConfig nestedConfig : delegate.configs) {
+            nested.add(nestedConfig);
+            nested.addAll(nestedConfig.filterConfig.nestedFilterConfigs());
+          }
+        });
       }
-      return nested;
+      return Collections.unmodifiableList(nested);
     }
 
     @Override
@@ -338,8 +335,7 @@ final class CompositeFilter implements Filter {
 
     @Override
     public String toString() {
-      return "CompositeFilterConfig{matcher=" + (matcher == null ? "none" : "set")
-          + ", delegates=" + delegates.size() + "}";
+      return "CompositeFilterConfig{matcher=" + (matcher == null ? "none" : "set") + "}";
     }
   }
 
@@ -418,16 +414,6 @@ final class CompositeFilter implements Filter {
     }
   }
 
-  private static final class ResolvedDelegate<I> {
-    final FilterDelegate delegate;
-    final StatusOr<I> interceptor;
-
-    ResolvedDelegate(FilterDelegate delegate, StatusOr<I> interceptor) {
-      this.delegate = delegate;
-      this.interceptor = interceptor;
-    }
-  }
-
   private static CompositeFilterConfig effectiveConfig(
       FilterConfig config, @Nullable FilterConfig overrideConfig) {
     return overrideConfig instanceof CompositeFilterConfig
@@ -443,8 +429,8 @@ final class CompositeFilter implements Filter {
       return null;
     }
 
-    final Map<TypedExtensionConfig, ResolvedDelegate<ClientInterceptor>> resolvedDelegates =
-        buildResolvedDelegates(
+    final Map<FilterDelegate, StatusOr<ClientInterceptor>> resolvedInterceptors =
+        buildResolvedInterceptors(
             effective,
             /* isServer= */ false,
             (filter, childCfg) ->
@@ -457,7 +443,7 @@ final class CompositeFilter implements Filter {
           MethodDescriptor<ReqT, RespT> method, CallOptions callOptions,
           Channel next) {
         return new CompositeClientCall<>(
-            method, callOptions, next, effective.matcher, resolvedDelegates);
+            method, callOptions, next, effective.matcher, resolvedInterceptors);
       }
     };
   }
@@ -471,8 +457,8 @@ final class CompositeFilter implements Filter {
       return null;
     }
 
-    final Map<TypedExtensionConfig, ResolvedDelegate<ServerInterceptor>> resolvedDelegates =
-        buildResolvedDelegates(
+    final Map<FilterDelegate, StatusOr<ServerInterceptor>> resolvedInterceptors =
+        buildResolvedInterceptors(
             effective,
             /* isServer= */ true,
             (filter, childCfg) ->
@@ -485,7 +471,7 @@ final class CompositeFilter implements Filter {
           ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
         StatusOr<ServerInterceptor> selected = selectInterceptor(
             effective.matcher,
-            resolvedDelegates,
+            resolvedInterceptors,
             headers,
             call.getMethodDescriptor().getFullMethodName(),
             call.getAuthority());
@@ -523,41 +509,45 @@ final class CompositeFilter implements Filter {
     if (effective.matcher == null) {
       return false;
     }
-    for (FilterDelegate delegate : effective.delegates.values()) {
-      if (delegate.clientUnsupportedError != null) {
-        continue;
+    boolean[] found = {false};
+    effective.matcher.forEachAction(delegate -> {
+      if (found[0] || delegate.clientUnsupportedError != null) {
+        return;
       }
       for (NamedFilterConfig nested : delegate.configs) {
         if (predicate.test(nestedFilter(nested), nested.filterConfig)) {
-          return true;
+          found[0] = true;
+          return;
         }
       }
-    }
-    return false;
+    });
+    return found[0];
   }
 
-  private <I> Map<TypedExtensionConfig, ResolvedDelegate<I>> buildResolvedDelegates(
+  private <I> Map<FilterDelegate, StatusOr<I>> buildResolvedInterceptors(
       CompositeFilterConfig effective,
       boolean isServer,
       BiFunction<Filter, FilterConfig, I> buildInterceptor,
       Function<List<I>, I> combineInterceptors) {
-    Map<TypedExtensionConfig, ResolvedDelegate<I>> resolved = new LinkedHashMap<>();
-    for (Map.Entry<TypedExtensionConfig, FilterDelegate> entry : effective.delegates.entrySet()) {
-      resolved.put(
-          entry.getKey(),
-          resolveDelegate(entry.getValue(), isServer, buildInterceptor, combineInterceptors));
-    }
+    // Keyed by FilterDelegate instance identity (FilterDelegate does not override equals/hashCode).
+    Map<FilterDelegate, StatusOr<I>> resolved = new HashMap<>();
+    effective.matcher.forEachAction(delegate -> {
+      if (delegate != FilterDelegate.SKIP) {
+        resolved.put(
+            delegate, resolveDelegate(delegate, isServer, buildInterceptor, combineInterceptors));
+      }
+    });
     return Collections.unmodifiableMap(resolved);
   }
 
-  private <I> ResolvedDelegate<I> resolveDelegate(
+  private <I> StatusOr<I> resolveDelegate(
       FilterDelegate delegate,
       boolean isServer,
       BiFunction<Filter, FilterConfig, I> buildInterceptor,
       Function<List<I>, I> combineInterceptors) {
     Status unsupportedError = delegate.unsupportedError(isServer);
     if (unsupportedError != null) {
-      return new ResolvedDelegate<>(delegate, StatusOr.fromStatus(unsupportedError));
+      return StatusOr.fromStatus(unsupportedError);
     }
     List<I> interceptors = new ArrayList<>(delegate.configs.size());
     for (NamedFilterConfig nested : delegate.configs) {
@@ -567,7 +557,7 @@ final class CompositeFilter implements Filter {
       }
     }
     I combined = interceptors.isEmpty() ? null : combineInterceptors.apply(interceptors);
-    return new ResolvedDelegate<>(delegate, StatusOr.fromValue(combined));
+    return StatusOr.fromValue(combined);
   }
 
   private Filter nestedFilter(NamedFilterConfig nested) {
@@ -579,8 +569,8 @@ final class CompositeFilter implements Filter {
   }
 
   private static <I> StatusOr<I> selectInterceptor(
-      UnifiedMatcher matcher,
-      Map<TypedExtensionConfig, ResolvedDelegate<I>> delegatesMap,
+      UnifiedMatcher<FilterDelegate> matcher,
+      Map<FilterDelegate, StatusOr<I>> interceptorsMap,
       Metadata headers,
       String fullMethodName,
       @Nullable String host) {
@@ -591,7 +581,7 @@ final class CompositeFilter implements Filter {
         .setHost(host)
         .build();
 
-    MatchResult matchResult;
+    MatchResult<FilterDelegate> matchResult;
     try {
       matchResult = matcher.match(context);
     } catch (RuntimeException e) {
@@ -605,18 +595,25 @@ final class CompositeFilter implements Filter {
       return StatusOr.fromStatus(
           Status.UNAVAILABLE.withDescription("no match found in composite filter"));
     }
-    ResolvedDelegate<I> resolved = matchResult.actions.size() == 1
-        ? delegatesMap.get(matchResult.actions.get(0)) : null;
-    if (resolved == null) {
+    if (matchResult.actions.size() != 1) {
       return StatusOr.fromStatus(Status.INTERNAL.withDescription(
           "no filter chain found for matched composite filter action"));
     }
-    if (!resolved.delegate.shouldExecute()) {
+    FilterDelegate delegate = matchResult.actions.get(0);
+    if (delegate == FilterDelegate.SKIP) {
+      return StatusOr.fromValue(null);
+    }
+    if (!delegate.shouldExecute()) {
       logger.log(Level.FINE, "Matched action not sampled, skipping nested filters for {0}",
           fullMethodName);
       return StatusOr.fromValue(null);
     }
-    return resolved.interceptor;
+    StatusOr<I> interceptor = interceptorsMap.get(delegate);
+    if (interceptor == null) {
+      return StatusOr.fromStatus(Status.INTERNAL.withDescription(
+          "no filter chain found for matched composite filter action"));
+    }
+    return interceptor;
   }
 
   /**
@@ -630,21 +627,21 @@ final class CompositeFilter implements Filter {
     private final MethodDescriptor<ReqT, RespT> method;
     private final CallOptions callOptions;
     private final Channel next;
-    private final UnifiedMatcher matcher;
-    private final Map<TypedExtensionConfig, ResolvedDelegate<ClientInterceptor>> delegatesMap;
+    private final UnifiedMatcher<FilterDelegate> matcher;
+    private final Map<FilterDelegate, StatusOr<ClientInterceptor>> interceptorsMap;
     // Null until start().
     private volatile ClientCall<ReqT, RespT> delegate;
     // cancel() is the only method allowed before start(); it is recorded and reported from start().
     private volatile Status cancelledBeforeStart;
 
     CompositeClientCall(MethodDescriptor<ReqT, RespT> method, CallOptions callOptions,
-        Channel next, UnifiedMatcher matcher,
-        Map<TypedExtensionConfig, ResolvedDelegate<ClientInterceptor>> delegatesMap) {
+        Channel next, UnifiedMatcher<FilterDelegate> matcher,
+        Map<FilterDelegate, StatusOr<ClientInterceptor>> interceptorsMap) {
       this.method = method;
       this.callOptions = callOptions;
       this.next = next;
       this.matcher = matcher;
-      this.delegatesMap = delegatesMap;
+      this.interceptorsMap = interceptorsMap;
     }
 
     private static final ClientCall<Object, Object> NOOP_CALL =
@@ -705,7 +702,7 @@ final class CompositeFilter implements Filter {
       String host = callOptions.getAuthority() != null
           ? callOptions.getAuthority() : next.authority();
       StatusOr<ClientInterceptor> selected =
-          selectInterceptor(matcher, delegatesMap, headers, method.getFullMethodName(), host);
+          selectInterceptor(matcher, interceptorsMap, headers, method.getFullMethodName(), host);
       if (!selected.hasValue()) {
         failCall(responseListener, selected.getStatus());
         return;

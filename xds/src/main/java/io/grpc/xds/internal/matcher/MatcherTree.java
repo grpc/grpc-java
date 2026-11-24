@@ -18,28 +18,31 @@ package io.grpc.xds.internal.matcher;
 
 import com.github.xds.core.v3.TypedExtensionConfig;
 import com.github.xds.type.matcher.v3.Matcher;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 
-final class MatcherTree extends UnifiedMatcher {
+final class MatcherTree<A> extends UnifiedMatcher<A> {
   private static final String TYPE_URL_HTTP_ATTRIBUTES_CEL_INPUT =
       "type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput";
   private final MatchInput input;
-  @Nullable 
-  private final Map<String, OnMatch> exactMatchMap;
-  @Nullable 
-  private final PrefixTrie prefixTrie;
-  @Nullable 
-  private final OnMatch onNoMatch;
+  @Nullable
+  private final Map<String, OnMatch<A>> exactMatchMap;
+  @Nullable
+  private final PrefixTrie<A> prefixTrie;
+  @Nullable
+  private final OnMatch<A> onNoMatch;
 
   MatcherTree(Matcher.MatcherTree proto, @Nullable Matcher.OnMatch onNoMatchProto,
       boolean allowKeepMatching, boolean allowEmptyMatcher,
-      Consumer<TypedExtensionConfig> actionConsumer) {
+      Function<TypedExtensionConfig, A> actionParser) {
     if (!proto.hasInput()) {
       throw new IllegalArgumentException("MatcherTree must have input");
     }
@@ -48,13 +51,13 @@ final class MatcherTree extends UnifiedMatcher {
       throw new IllegalArgumentException(
           "HttpAttributesCelMatchInput cannot be used with MatcherTree");
     }
-    
+
     if (proto.hasCustomMatch()) {
       throw new IllegalArgumentException("MatcherTree does not support custom_match");
     }
-    
+
     this.input = UnifiedMatcher.resolveInput(proto.getInput());
-    
+
     if (proto.hasExactMatchMap()) {
       Matcher.MatcherTree.MatchMap matchMap = proto.getExactMatchMap();
       if (matchMap.getMapCount() == 0) {
@@ -62,10 +65,10 @@ final class MatcherTree extends UnifiedMatcher {
             "MatcherTree exact_match_map must contain at least one entry");
       }
       this.exactMatchMap = new HashMap<>();
-      for (Map.Entry<String, Matcher.OnMatch> entry : 
+      for (Map.Entry<String, Matcher.OnMatch> entry :
           matchMap.getMapMap().entrySet()) {
         this.exactMatchMap.put(entry.getKey(),
-            new OnMatch(entry.getValue(), allowKeepMatching, allowEmptyMatcher, actionConsumer));
+            new OnMatch<>(entry.getValue(), allowKeepMatching, allowEmptyMatcher, actionParser));
       }
       this.prefixTrie = null;
     } else if (proto.hasPrefixMatchMap()) {
@@ -74,11 +77,11 @@ final class MatcherTree extends UnifiedMatcher {
         throw new IllegalArgumentException(
             "MatcherTree prefix_match_map must contain at least one entry");
       }
-      this.prefixTrie = new PrefixTrie();
-      for (Map.Entry<String, Matcher.OnMatch> entry : 
+      this.prefixTrie = new PrefixTrie<>();
+      for (Map.Entry<String, Matcher.OnMatch> entry :
           matchMap.getMapMap().entrySet()) {
         this.prefixTrie.insert(entry.getKey(),
-            new OnMatch(entry.getValue(), allowKeepMatching, allowEmptyMatcher, actionConsumer));
+            new OnMatch<>(entry.getValue(), allowKeepMatching, allowEmptyMatcher, actionParser));
       }
       this.exactMatchMap = null;
     } else {
@@ -86,16 +89,15 @@ final class MatcherTree extends UnifiedMatcher {
           "MatcherTree must have either exact_match_map or prefix_match_map");
     }
     if (onNoMatchProto != null) {
-      this.onNoMatch = new OnMatch(
-          onNoMatchProto, allowKeepMatching, allowEmptyMatcher, actionConsumer);
+      this.onNoMatch = new OnMatch<>(
+          onNoMatchProto, allowKeepMatching, allowEmptyMatcher, actionParser);
     } else {
       this.onNoMatch = null;
     }
   }
 
   @Override
-  public MatchResult match(MatchContext context) {
-
+  public MatchResult<A> match(MatchContext context) {
     Object valueObj = input.apply(context);
     if (!(valueObj instanceof String)) {
       return onNoMatch != null ? onNoMatch.evaluate(context) : MatchResult.noMatch();
@@ -107,12 +109,26 @@ final class MatcherTree extends UnifiedMatcher {
     return matchPrefix(value, context);
   }
 
-  private MatchResult matchExact(String value, MatchContext context) {
-    OnMatch match = exactMatchMap.get(value);
-    if (match != null) {
-      MatchResult result = match.evaluate(context);
+  @Override
+  public void forEachAction(Consumer<A> actionConsumer) {
+    if (exactMatchMap != null) {
+      for (OnMatch<A> onMatch : exactMatchMap.values()) {
+        onMatch.forEachAction(actionConsumer);
+      }
+    } else if (prefixTrie != null) {
+      prefixTrie.forEachOnMatch(onMatch -> onMatch.forEachAction(actionConsumer));
+    }
+    if (onNoMatch != null) {
+      onNoMatch.forEachAction(actionConsumer);
+    }
+  }
 
-      List<TypedExtensionConfig> accumulated = new ArrayList<>(result.actions);
+  private MatchResult<A> matchExact(String value, MatchContext context) {
+    OnMatch<A> match = exactMatchMap.get(value);
+    if (match != null) {
+      MatchResult<A> result = match.evaluate(context);
+
+      List<A> accumulated = new ArrayList<>(result.actions);
 
       if (result.matched && !match.keepMatching) {
         return MatchResult.create(accumulated);
@@ -123,17 +139,17 @@ final class MatcherTree extends UnifiedMatcher {
     return onNoMatch != null ? onNoMatch.evaluate(context) : MatchResult.noMatch();
   }
 
-  private MatchResult matchPrefix(String value, MatchContext context) {
-    List<OnMatch> matchingPrefixes = prefixTrie.matchPrefixes(value);
+  private MatchResult<A> matchPrefix(String value, MatchContext context) {
+    List<OnMatch<A>> matchingPrefixes = prefixTrie.matchPrefixes(value);
 
     if (matchingPrefixes.isEmpty()) {
       return onNoMatch != null ? onNoMatch.evaluate(context) : MatchResult.noMatch();
     }
 
-    List<TypedExtensionConfig> accumulatedActions = new ArrayList<>();
+    List<A> accumulatedActions = new ArrayList<>();
 
-    for (OnMatch onMatch : matchingPrefixes) {
-      MatchResult result = onMatch.evaluate(context);
+    for (OnMatch<A> onMatch : matchingPrefixes) {
+      MatchResult<A> result = onMatch.evaluate(context);
       accumulatedActions.addAll(result.actions);
 
       if (result.matched && !onMatch.keepMatching) {
@@ -144,16 +160,16 @@ final class MatcherTree extends UnifiedMatcher {
     return MatchResult.noMatch(accumulatedActions);
   }
 
-  private static final class PrefixTrie {
-    private final TrieNode root = new TrieNode();
+  private static final class PrefixTrie<A> {
+    private final TrieNode<A> root = new TrieNode<>();
 
-    void insert(String prefix, OnMatch onMatch) {
-      TrieNode current = root;
+    void insert(String prefix, OnMatch<A> onMatch) {
+      TrieNode<A> current = root;
       for (int i = 0; i < prefix.length(); i++) {
         char c = prefix.charAt(i);
-        TrieNode child = current.children.get(c);
+        TrieNode<A> child = current.children.get(c);
         if (child == null) {
-          child = new TrieNode();
+          child = new TrieNode<>();
           current.children.put(c, child);
         }
         current = child;
@@ -161,9 +177,9 @@ final class MatcherTree extends UnifiedMatcher {
       current.onMatch = onMatch;
     }
 
-    List<OnMatch> matchPrefixes(String value) {
-      List<OnMatch> matchingPrefixes = new ArrayList<>();
-      TrieNode current = root;
+    List<OnMatch<A>> matchPrefixes(String value) {
+      List<OnMatch<A>> matchingPrefixes = new ArrayList<>();
+      TrieNode<A> current = root;
       if (current.onMatch != null) {
         matchingPrefixes.add(current.onMatch);
       }
@@ -183,10 +199,24 @@ final class MatcherTree extends UnifiedMatcher {
       return matchingPrefixes;
     }
 
-    private static final class TrieNode {
-      final Map<Character, TrieNode> children = new HashMap<>();
+    void forEachOnMatch(Consumer<OnMatch<A>> consumer) {
+      Deque<TrieNode<A>> stack = new ArrayDeque<>();
+      stack.push(root);
+      while (!stack.isEmpty()) {
+        TrieNode<A> node = stack.pop();
+        if (node.onMatch != null) {
+          consumer.accept(node.onMatch);
+        }
+        for (TrieNode<A> child : node.children.values()) {
+          stack.push(child);
+        }
+      }
+    }
+
+    private static final class TrieNode<A> {
+      final Map<Character, TrieNode<A>> children = new HashMap<>();
       @Nullable
-      OnMatch onMatch;
+      OnMatch<A> onMatch;
     }
   }
 }

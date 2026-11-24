@@ -103,13 +103,13 @@ public class CelStateMatcherTest {
         .setOnNoMatch(Matcher.OnMatch.newBuilder()
             .setAction(TypedExtensionConfig.newBuilder().setName("no-match")))
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     MatchContext context = MatchContext.newBuilder()
         .setPath("/good")
         .setMetadata(new Metadata())
         .setId("123")
         .build();
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     TypedExtensionConfig action = result.actions.get(result.actions.size() - 1);
     assertThat(action.getName()).isEqualTo("action1");
@@ -189,14 +189,14 @@ public class CelStateMatcherTest {
             .setAction(TypedExtensionConfig.newBuilder().setName("no-match")))
         .build();
 
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     MatchContext context = MatchContext.newBuilder()
         .setPath("not-an-int")
         .setMetadata(new Metadata())
         .setId("1")
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     assertThat(result.actions.get(result.actions.size() - 1).getName()).isEqualTo("no-match");
   }
@@ -261,7 +261,7 @@ public class CelStateMatcherTest {
         .setOnNoMatch(Matcher.OnMatch.newBuilder()
             .setAction(TypedExtensionConfig.newBuilder().setName("no-match")))
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     
     Metadata headers = new Metadata();
     headers.put(Metadata.Key.of("x-test", Metadata.ASCII_STRING_MARSHALLER), "value");
@@ -271,7 +271,7 @@ public class CelStateMatcherTest {
         .setId("123")
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     TypedExtensionConfig action = result.actions.get(result.actions.size() - 1);
     assertThat(action.getName()).isEqualTo("matched");
   }
@@ -295,7 +295,7 @@ public class CelStateMatcherTest {
         .setOnNoMatch(Matcher.OnMatch.newBuilder()
             .setAction(TypedExtensionConfig.newBuilder().setName("no-match")))
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     
     MatchContext context = MatchContext.newBuilder()
         .setPath("/path/without/query")
@@ -303,7 +303,7 @@ public class CelStateMatcherTest {
         .setId("123")
         .build();
     
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     assertThat(result.actions.get(result.actions.size() - 1).getName()).isEqualTo("matched");
   }
@@ -334,11 +334,11 @@ public class CelStateMatcherTest {
             .setAction(TypedExtensionConfig.newBuilder().setName("no-match")))
         .build();
 
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(new Metadata())
         .build();
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
 
     assertThat(result.matched).isTrue();
     assertThat(result.actions).isNotEmpty();
