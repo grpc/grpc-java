@@ -144,6 +144,12 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
         SubchannelData subchannelData = subchannels.get(previousAddress);
         subchannelData.getSubchannel().updateAddresses(addressIndex.getCurrentEagAsList());
         shutdownRemovedAddresses(newImmutableAddressGroups);
+        if (rawConnectivityState == CONNECTING) {
+          // The new list may have addresses after the current one, so start the Connection
+          // Attempt Delay timer for the in-progress attempt, as gRFC A61 does for a subchannel
+          // that is already CONNECTING.
+          scheduleNextConnection();
+        }
         return Status.OK;
       }
       // Previous ready subchannel not in the new list of addresses
