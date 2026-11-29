@@ -69,11 +69,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 
 /**
- * Load balancer for cluster_impl_experimental LB policy. This LB policy is the child LB policy of
- * the priority_experimental LB policy and the parent LB policy of the weighted_target_experimental
- * LB policy in the xDS load balancing hierarchy. This LB policy applies cluster-level
- * configurations to requests sent to the corresponding cluster, such as drop policies, circuit
- * breakers.
+ * Load balancer for cluster_impl_experimental LB policy. For a non-aggregate cluster, this policy
+ * sits above priority_experimental and below cds_experimental, or outlier_detection_experimental
+ * when configured. It applies cluster-level configurations, such as drop policies and circuit
+ * breakers, across all priorities in the cluster.
  */
 final class ClusterImplLoadBalancer extends LoadBalancer {
 
