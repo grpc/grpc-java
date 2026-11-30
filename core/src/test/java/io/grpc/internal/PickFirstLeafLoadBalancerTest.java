@@ -3103,6 +3103,70 @@ public class PickFirstLeafLoadBalancerTest {
   }
 
   @Test
+  public void happy_eyeballs_timer_wraps_around_to_skipped_address() {
+    assumeTrue(enableHappyEyeballs); // This test is only for happy eyeballs
+    loadBalancer.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
+        .setAddresses(Lists.newArrayList(servers.get(2), servers.get(1)))
+        .setAttributes(affinity).build());
+    verify(mockSubchannel3).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener3 = stateListenerCaptor.getValue();
+
+    // server3 fails, so server2 (the last address) is attempted
+    stateListener3.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    verify(mockSubchannel2).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener2 = stateListenerCaptor.getValue();
+
+    // server4 is added in front, and server3 (in TRANSIENT_FAILURE) moves after server2
+    loadBalancer.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
+        .setAddresses(Lists.newArrayList(servers.get(3), servers.get(1), servers.get(2)))
+        .setAttributes(affinity).build());
+    verify(mockSubchannel4, never()).start(any());
+
+    // Moving past server3 reaches the end of the list, so wrap around to the skipped server4
+    forwardTimeByConnectionDelay();
+    verify(mockSubchannel4).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener4 = stateListenerCaptor.getValue();
+    verify(mockSubchannel4).requestConnection();
+
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    stateListener4.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
+    verify(mockHelper).refreshNameResolution();
+  }
+
+  @Test
+  public void happy_eyeballs_failure_wraps_around_to_skipped_address() {
+    assumeTrue(enableHappyEyeballs); // This test is only for happy eyeballs
+    loadBalancer.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
+        .setAddresses(Lists.newArrayList(servers.get(2), servers.get(1)))
+        .setAttributes(affinity).build());
+    verify(mockSubchannel3).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener3 = stateListenerCaptor.getValue();
+
+    // server3 fails, so server2 (the last address) is attempted
+    stateListener3.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    verify(mockSubchannel2).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener2 = stateListenerCaptor.getValue();
+
+    // server4 is added in front, and server3 (in TRANSIENT_FAILURE) moves after server2
+    loadBalancer.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
+        .setAddresses(Lists.newArrayList(servers.get(3), servers.get(1), servers.get(2)))
+        .setAttributes(affinity).build());
+
+    // server2 fails before any timer fires. Moving past server3 reaches the end of the list,
+    // so wrap around to the skipped server4.
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    verify(mockSubchannel4).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener4 = stateListenerCaptor.getValue();
+    verify(mockSubchannel4).requestConnection();
+    assertEquals(CONNECTING, loadBalancer.getConcludedConnectivityState());
+
+    stateListener4.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
+    verify(mockHelper).refreshNameResolution();
+  }
+
+  @Test
   public void advance_index_then_request_connection() {
     loadBalancer.requestConnection(); // should be handled without throwing exception
 

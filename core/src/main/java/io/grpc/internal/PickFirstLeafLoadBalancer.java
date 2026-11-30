@@ -486,8 +486,14 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
         scheduleNextConnection();
         break;
       case TRANSIENT_FAILURE:
-        addressIndex.increment();
-        requestConnection();
+        if (addressIndex.increment()) {
+          requestConnection();
+        } else if (subchannels.size() < addressIndex.size()) {
+          // We must have done a seek to the middle of the list. Start over from the beginning
+          // to try the addresses that were skipped.
+          addressIndex.reset();
+          requestConnection();
+        }
         break;
       default:
         // Wait for current subchannel to change state
