@@ -28,7 +28,6 @@ import static io.grpc.LoadBalancer.HAS_HEALTH_PRODUCER_LISTENER_KEY;
 import static io.grpc.LoadBalancer.HEALTH_CONSUMER_LISTENER_ARG_KEY;
 import static io.grpc.LoadBalancer.IS_PETIOLE_POLICY;
 import static io.grpc.internal.PickFirstLeafLoadBalancer.CONNECTION_DELAY_INTERVAL_MS;
-import static io.grpc.internal.PickFirstLeafLoadBalancer.isSerializingRetries;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -99,20 +98,15 @@ import org.mockito.junit.MockitoRule;
 public class PickFirstLeafLoadBalancerTest {
   public static final Status CONNECTION_ERROR =
       Status.UNAVAILABLE.withDescription("Simulated connection error");
-  public static final String GRPC_SERIALIZE_RETRIES = "GRPC_SERIALIZE_RETRIES";
 
-  @Parameterized.Parameters(name = "{0}-{1}")
+  @Parameterized.Parameters(name = "{0}")
   public static List<Object[]> data() {
     return Arrays.asList(new Object[][] {
-        {false, false},
-        {false, true},
-        {true, false}});
+        {false},
+        {true}});
   }
 
   @Parameterized.Parameter(value = 0)
-  public boolean serializeRetries;
-
-  @Parameterized.Parameter(value = 1)
   public boolean enableHappyEyeballs;
 
   private PickFirstLeafLoadBalancer loadBalancer;
@@ -152,19 +146,10 @@ public class PickFirstLeafLoadBalancerTest {
   private PickSubchannelArgs mockArgs;
 
   private String originalHappyEyeballsEnabledValue;
-  private String originalSerializeRetriesValue;
   private boolean originalWeightedShuffling;
-
-  private long backoffMillis;
 
   @Before
   public void setUp() {
-    assumeTrue(!serializeRetries || !enableHappyEyeballs); // they are not compatible
-
-    backoffMillis = TimeUnit.SECONDS.toMillis(1);
-    originalSerializeRetriesValue = System.getProperty(GRPC_SERIALIZE_RETRIES);
-    System.setProperty(GRPC_SERIALIZE_RETRIES, Boolean.toString(serializeRetries));
-
     originalHappyEyeballsEnabledValue =
         System.getProperty(PickFirstLoadBalancerProvider.GRPC_PF_USE_HAPPY_EYEBALLS);
     System.setProperty(PickFirstLoadBalancerProvider.GRPC_PF_USE_HAPPY_EYEBALLS,
@@ -203,11 +188,6 @@ public class PickFirstLeafLoadBalancerTest {
 
   @After
   public void tearDown() {
-    if (originalSerializeRetriesValue == null) {
-      System.clearProperty(GRPC_SERIALIZE_RETRIES);
-    } else {
-      System.setProperty(GRPC_SERIALIZE_RETRIES, originalSerializeRetriesValue);
-    }
     if (originalHappyEyeballsEnabledValue == null) {
       System.clearProperty(PickFirstLoadBalancerProvider.GRPC_PF_USE_HAPPY_EYEBALLS);
     } else {
@@ -527,6 +507,90 @@ public class PickFirstLeafLoadBalancerTest {
   }
 
   @Test
+  public void pickAfterIdleAndResolvedAddressesChanged() {
+    SocketAddress socketAddr1 = new FakeSocketAddress("server1");
+    List<EquivalentAddressGroup> oldServers =
+        Lists.newArrayList(new EquivalentAddressGroup(socketAddr1));
+
+    SocketAddress socketAddr2 = new FakeSocketAddress("server2");
+    List<EquivalentAddressGroup> newServers =
+        Lists.newArrayList(new EquivalentAddressGroup(socketAddr2));
+
+    InOrder inOrder = inOrder(mockHelper, mockSubchannel1, mockSubchannel2);
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder().setAddresses(oldServers).setAttributes(affinity).build());
+    inOrder.verify(mockHelper).updateBalancingState(eq(CONNECTING), pickerCaptor.capture());
+    inOrder.verify(mockHelper).createSubchannel(createArgsCaptor.capture());
+    inOrder.verify(mockSubchannel1).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener = stateListenerCaptor.getValue();
+    inOrder.verify(mockSubchannel1).requestConnection();
+    assertNull(pickerCaptor.getValue().pickSubchannel(mockArgs).getSubchannel());
+    stateListener.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
+
+    // Connection breaks and transitions to IDLE
+    stateListener.onSubchannelState(ConnectivityStateInfo.forNonError(IDLE));
+    inOrder.verify(mockHelper).refreshNameResolution();
+    inOrder.verify(mockHelper).updateBalancingState(eq(IDLE), pickerCaptor.capture());
+
+    // Simulate the IDLE picker getting used upon an incoming RPC, triggering requestConnection()
+    assertEquals(Status.OK, pickerCaptor.getValue().pickSubchannel(mockArgs).getStatus());
+    inOrder.verify(mockSubchannel1).requestConnection();
+    assertEquals(CONNECTING, loadBalancer.getRawConnectivityState());
+
+    // Re-resolution result arrives before mockSubchannel1 reports CONNECTING
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder().setAddresses(newServers).setAttributes(affinity).build());
+    inOrder.verify(mockSubchannel1).shutdown();
+    inOrder.verify(mockSubchannel2).start(stateListenerCaptor.capture());
+    inOrder.verify(mockSubchannel2).requestConnection();
+  }
+
+  @Test
+  public void pickAfterTransientFailureIdleAndResolvedAddressesChanged() {
+    SocketAddress socketAddr1 = new FakeSocketAddress("server1");
+    SocketAddress socketAddr2 = new FakeSocketAddress("server2");
+    List<EquivalentAddressGroup> oldServers = Lists.newArrayList(
+        new EquivalentAddressGroup(socketAddr1),
+        new EquivalentAddressGroup(socketAddr2));
+
+    SocketAddress socketAddr3 = new FakeSocketAddress("server3");
+    List<EquivalentAddressGroup> newServers =
+        Lists.newArrayList(new EquivalentAddressGroup(socketAddr3));
+
+    InOrder inOrder = inOrder(mockHelper, mockSubchannel1, mockSubchannel2, mockSubchannel3);
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder().setAddresses(oldServers).setAttributes(affinity).build());
+    inOrder.verify(mockHelper).updateBalancingState(eq(CONNECTING), pickerCaptor.capture());
+    inOrder.verify(mockSubchannel1).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener1 = stateListenerCaptor.getValue();
+    inOrder.verify(mockSubchannel1).requestConnection();
+
+    // First subchannel fails with TRANSIENT_FAILURE, advancing to second subchannel
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    inOrder.verify(mockSubchannel2).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener2 = stateListenerCaptor.getValue();
+    inOrder.verify(mockSubchannel2).requestConnection();
+
+    // Second subchannel transitions to IDLE, resetting addressIndex to first subchannel (in TF)
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forNonError(IDLE));
+    inOrder.verify(mockHelper).updateBalancingState(eq(IDLE), pickerCaptor.capture());
+
+    // Simulate the IDLE picker getting used upon an incoming RPC, triggering requestConnection()
+    // starting at the first subchannel (which is in TF)
+    assertEquals(Status.OK, pickerCaptor.getValue().pickSubchannel(mockArgs).getStatus());
+    inOrder.verify(mockSubchannel2).requestConnection();
+    assertEquals(CONNECTING, loadBalancer.getRawConnectivityState());
+
+    // Re-resolution result arrives before subchannel reports CONNECTING
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder().setAddresses(newServers).setAttributes(affinity).build());
+    verify(mockSubchannel1).shutdown();
+    verify(mockSubchannel2).shutdown();
+    inOrder.verify(mockSubchannel3).start(stateListenerCaptor.capture());
+    inOrder.verify(mockSubchannel3).requestConnection();
+  }
+
+  @Test
   public void healthCheck_nonPetiolePolicy() {
     when(mockSubchannel1.getAttributes()).thenReturn(
         Attributes.newBuilder().set(HAS_HEALTH_PRODUCER_LISTENER_KEY, true).build());
@@ -645,8 +709,6 @@ public class PickFirstLeafLoadBalancerTest {
   // reproduces #12796
   @Test
   public void healthCheckWithTF_AllowsStateInconsistency() {
-    assumeTrue(!serializeRetries);
-
     when(mockSubchannel1.getAttributes()).thenReturn(
         Attributes.newBuilder().set(HAS_HEALTH_PRODUCER_LISTENER_KEY, true).build());
 
@@ -1582,11 +1644,6 @@ public class PickFirstLeafLoadBalancerTest {
     loadBalancer.acceptResolvedAddresses(
         ResolvedAddresses.newBuilder().setAddresses(newServers).setAttributes(affinity).build());
 
-    if (serializeRetries) {
-      inOrder.verify(mockSubchannel3, never()).start(stateListenerCaptor.capture());
-      forwardTimeByBackoffDelay();
-    }
-
     // subchannel 3 still attempts a connection even though we stay in transient failure
     assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
     inOrder.verify(mockSubchannel3).start(stateListenerCaptor.capture());
@@ -1803,8 +1860,6 @@ public class PickFirstLeafLoadBalancerTest {
 
   @Test
   public void updateAddresses_intersecting_transient_failure() {
-    assumeTrue(!isSerializingRetries());
-
     // Starting first connection attempt
     InOrder inOrder = inOrder(mockHelper, mockSubchannel1, mockSubchannel2,
         mockSubchannel3, mockSubchannel4); // captor: captures
@@ -2069,8 +2124,6 @@ public class PickFirstLeafLoadBalancerTest {
 
   @Test
   public void updateAddresses_identical_transient_failure() {
-    assumeTrue(!isSerializingRetries());
-
     InOrder inOrder = inOrder(mockHelper, mockSubchannel1, mockSubchannel2,
         mockSubchannel3, mockSubchannel4);
     // Creating first set of endpoints/addresses
@@ -2693,7 +2746,7 @@ public class PickFirstLeafLoadBalancerTest {
     stateListener.onSubchannelState(ConnectivityStateInfo.forTransientFailure(error));
     assertEquals(CONNECTING, loadBalancer.getConcludedConnectivityState());
 
-    // Move off the end of the list, but connections requests haven't been completed
+    // The last address has no timer, so waiting doesn't move off the end of the list
     forwardTimeByConnectionDelay();
     assertEquals(CONNECTING, loadBalancer.getConcludedConnectivityState());
 
@@ -2870,6 +2923,110 @@ public class PickFirstLeafLoadBalancerTest {
   }
 
   @Test
+  public void happy_eyeballs_no_connection_delay_timer_for_single_address() {
+    assumeTrue(enableHappyEyeballs); // This test is only for happy eyeballs
+    acceptXSubchannels(1);
+    verify(mockSubchannel1).requestConnection();
+
+    // The only address is also the last one, so no Connection Attempt Delay timer is started
+    assertEquals(0, fakeClock.numPendingTasks());
+    assertThat(loadBalancer.isIndexValid()).isTrue();
+    assertEquals(0, loadBalancer.getIndexLocation());
+  }
+
+  @Test
+  public void happy_eyeballs_no_connection_delay_timer_for_last_address() {
+    assumeTrue(enableHappyEyeballs); // This test is only for happy eyeballs
+    acceptXSubchannels(3);
+    verify(mockSubchannel1).requestConnection();
+    assertEquals(1, fakeClock.numPendingTasks());
+
+    forwardTimeByConnectionDelay();
+    verify(mockSubchannel2).requestConnection();
+    assertEquals(1, fakeClock.numPendingTasks());
+
+    // Starting the last address doesn't start a timer, so the index stays on it
+    forwardTimeByConnectionDelay();
+    verify(mockSubchannel3).requestConnection();
+    assertEquals(0, fakeClock.numPendingTasks());
+    assertThat(loadBalancer.isIndexValid()).isTrue();
+    assertEquals(2, loadBalancer.getIndexLocation());
+  }
+
+  @Test
+  public void happy_eyeballs_seek_to_middle_on_update_tries_skipped_address() {
+    assumeTrue(enableHappyEyeballs); // This test is only for happy eyeballs
+    loadBalancer.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
+        .setAddresses(Lists.newArrayList(servers.get(0), servers.get(1), servers.get(2)))
+        .setAttributes(affinity).build());
+    forwardTimeByConnectionDelay();
+    verify(mockSubchannel2).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener2 = stateListenerCaptor.getValue();
+
+    // While server2 is connecting, server1 is replaced by server4. The LB keeps the attempt to
+    // server2 and seeks to it, skipping server4 for now.
+    loadBalancer.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
+        .setAddresses(Lists.newArrayList(servers.get(3), servers.get(1), servers.get(2)))
+        .setAttributes(affinity).build());
+    verify(mockSubchannel1).shutdown();
+    verify(mockSubchannel4, never()).start(any());
+
+    // The pending timer starts server3, the last address
+    forwardTimeByConnectionDelay();
+    verify(mockSubchannel3).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener3 = stateListenerCaptor.getValue();
+    forwardTimeByConnectionDelay();
+
+    // Once server2 and server3 fail, the skipped server4 is attempted
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    stateListener3.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    verify(mockSubchannel4).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener4 = stateListenerCaptor.getValue();
+    verify(mockSubchannel4).requestConnection();
+    assertEquals(CONNECTING, loadBalancer.getConcludedConnectivityState());
+
+    // The first pass completes once every address has failed
+    stateListener4.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
+    verify(mockHelper).refreshNameResolution();
+  }
+
+  @Test
+  public void happy_eyeballs_stale_timer_does_not_move_past_last_address() {
+    assumeTrue(enableHappyEyeballs); // This test is only for happy eyeballs
+    loadBalancer.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
+        .setAddresses(Lists.newArrayList(servers.get(0), servers.get(1), servers.get(2)))
+        .setAttributes(affinity).build());
+    forwardTimeByConnectionDelay();
+    verify(mockSubchannel2).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener2 = stateListenerCaptor.getValue();
+    assertEquals(1, fakeClock.numPendingTasks());
+
+    // While server2 is connecting, the list becomes [server4, server2]. The LB keeps the attempt
+    // to server2, which is now the last address, while the timer started for it is pending.
+    loadBalancer.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
+        .setAddresses(Lists.newArrayList(servers.get(3), servers.get(1)))
+        .setAttributes(affinity).build());
+    verify(mockSubchannel1).shutdown();
+
+    // The stale timer fires, but there is no next address to move to
+    forwardTimeByConnectionDelay();
+    assertThat(loadBalancer.isIndexValid()).isTrue();
+    verify(mockSubchannel4, never()).start(any());
+
+    // Once server2 fails, the skipped server4 is attempted
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    verify(mockSubchannel4).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener4 = stateListenerCaptor.getValue();
+    verify(mockSubchannel4).requestConnection();
+    assertEquals(CONNECTING, loadBalancer.getConcludedConnectivityState());
+
+    stateListener4.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
+    verify(mockHelper).refreshNameResolution();
+  }
+
+  @Test
   public void advance_index_then_request_connection() {
     loadBalancer.requestConnection(); // should be handled without throwing exception
 
@@ -2878,44 +3035,6 @@ public class PickFirstLeafLoadBalancerTest {
     forwardTimeByConnectionDelay(servers.size());
 
     loadBalancer.requestConnection(); // should be handled without throwing exception
-  }
-
-  @Test
-  public void serialized_retries_two_passes() {
-    assumeTrue(serializeRetries); // This test is only for serialized retries
-
-    InOrder inOrder = inOrder(mockHelper, mockSubchannel1, mockSubchannel2, mockSubchannel3);
-    Status error = Status.UNAUTHENTICATED.withDescription("simulated failure");
-
-    List<EquivalentAddressGroup> addrs =
-        Lists.newArrayList(servers.get(0), servers.get(1), servers.get(2));
-    Subchannel[] subchannels = new Subchannel[]{mockSubchannel1, mockSubchannel2, mockSubchannel3};
-    SubchannelStateListener[] listeners = new SubchannelStateListener[subchannels.length];
-    loadBalancer.acceptResolvedAddresses(
-        ResolvedAddresses.newBuilder().setAddresses(addrs).build());
-    forwardTimeByConnectionDelay(2);
-    for (int i = 0; i < subchannels.length; i++) {
-      inOrder.verify(subchannels[i]).start(stateListenerCaptor.capture());
-      inOrder.verify(subchannels[i]).requestConnection();
-      listeners[i] = stateListenerCaptor.getValue();
-      listeners[i].onSubchannelState(ConnectivityStateInfo.forTransientFailure(error));
-    }
-    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
-    assertFalse("Index should be at end", loadBalancer.isIndexValid());
-
-    forwardTimeByBackoffDelay(); // should trigger retry
-    for (int i = 0; i < subchannels.length; i++) {
-      inOrder.verify(subchannels[i]).requestConnection();
-      listeners[i].onSubchannelState(ConnectivityStateInfo.forTransientFailure(error)); // cascade
-    }
-    inOrder.verify(subchannels[0], never()).requestConnection(); // should wait for backoff delay
-
-    forwardTimeByBackoffDelay(); // should trigger retry again
-    for (int i = 0; i < subchannels.length; i++) {
-      inOrder.verify(subchannels[i]).requestConnection();
-      assertEquals(i, loadBalancer.getIndexLocation());
-      listeners[i].onSubchannelState(ConnectivityStateInfo.forTransientFailure(error)); // cascade
-    }
   }
 
   @Test
@@ -3018,6 +3137,33 @@ public class PickFirstLeafLoadBalancerTest {
     index.seekTo(new FakeSocketAddress("addr4"));
     // Failed seekTo doesn't change the index
     assertThat(index.getCurrentAddress()).isSameInstanceAs(addr2);
+  }
+
+  @Test
+  public void index_hasNext() {
+    SocketAddress addr1 = new FakeSocketAddress("addr1");
+    SocketAddress addr2 = new FakeSocketAddress("addr2");
+    SocketAddress addr3 = new FakeSocketAddress("addr3");
+    PickFirstLeafLoadBalancer.Index index = new PickFirstLeafLoadBalancer.Index(Arrays.asList(
+        new EquivalentAddressGroup(Arrays.asList(addr1, addr2)),
+        new EquivalentAddressGroup(Arrays.asList(addr3))), enableHappyEyeballs);
+    assertThat(index.hasNext()).isTrue();
+    assertThat(index.increment()).isTrue();
+    assertThat(index.hasNext()).isTrue();
+    assertThat(index.increment()).isTrue();
+
+    // On the last address
+    assertThat(index.isValid()).isTrue();
+    assertThat(index.hasNext()).isFalse();
+
+    // Off the end
+    assertThat(index.increment()).isFalse();
+    assertThat(index.hasNext()).isFalse();
+
+    index.updateGroups(Arrays.asList(new EquivalentAddressGroup(addr1)));
+    assertThat(index.hasNext()).isFalse();
+    index.updateGroups(ImmutableList.of());
+    assertThat(index.hasNext()).isFalse();
   }
 
   @Test
@@ -3132,11 +3278,6 @@ public class PickFirstLeafLoadBalancerTest {
     for (int i = 0; i < times; i++) {
       forwardTimeByConnectionDelay();
     }
-  }
-
-  private void forwardTimeByBackoffDelay() {
-    backoffMillis = (long) (backoffMillis * 1.8); // backoff factor default is 1.6 with Jitter .2
-    fakeClock.forwardTime(backoffMillis, TimeUnit.MILLISECONDS);
   }
 
   private void acceptXSubchannels(int num) {
