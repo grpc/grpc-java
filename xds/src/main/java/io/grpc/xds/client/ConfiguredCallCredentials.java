@@ -16,7 +16,8 @@
 
 package io.grpc.xds.client;
 
-import com.google.auto.value.AutoValue;
+import static com.google.common.base.Preconditions.checkNotNull;
+
 import com.google.common.base.MoreObjects;
 import com.google.protobuf.ByteString;
 import io.grpc.CallCredentials;
@@ -30,23 +31,39 @@ import java.util.Objects;
  * since {@link CallCredentials} doesn't implement {@code equals()}.
  */
 @Internal
-@AutoValue
-public abstract class ConfiguredCallCredentials {
-  public abstract CallCredentials callCredentials();
+public final class ConfiguredCallCredentials {
+  private final CallCredentials callCredentials;
+  private final String type;
+  private final ByteString data;
 
-  /** Returns the type of the credentials, such as the type URL of a proto config. */
-  public abstract String type();
-
-  /** Returns the configuration the credentials were built from, such as a serialized proto. */
-  public abstract ByteString data();
+  private ConfiguredCallCredentials(
+      CallCredentials callCredentials, String type, ByteString data) {
+    this.callCredentials = checkNotNull(callCredentials, "callCredentials");
+    this.type = checkNotNull(type, "type");
+    this.data = checkNotNull(data, "data");
+  }
 
   public static ConfiguredCallCredentials create(
       CallCredentials creds, String type, ByteString data) {
-    return new AutoValue_ConfiguredCallCredentials(creds, type, data);
+    return new ConfiguredCallCredentials(creds, type, data);
+  }
+
+  public CallCredentials callCredentials() {
+    return callCredentials;
+  }
+
+  /** Returns the type of the credentials, such as the type URL of a proto config. */
+  public String type() {
+    return type;
+  }
+
+  /** Returns the configuration the credentials were built from, such as a serialized proto. */
+  public ByteString data() {
+    return data;
   }
 
   @Override
-  public final boolean equals(Object o) {
+  public boolean equals(Object o) {
     if (this == o) {
       return true;
     }
@@ -54,19 +71,19 @@ public abstract class ConfiguredCallCredentials {
       return false;
     }
     ConfiguredCallCredentials that = (ConfiguredCallCredentials) o;
-    return type().equals(that.type()) && data().equals(that.data());
+    return type.equals(that.type) && data.equals(that.data);
   }
 
   @Override
-  public final int hashCode() {
-    return Objects.hash(type(), data());
+  public int hashCode() {
+    return Objects.hash(type, data);
   }
 
   /** Omits the data, which can hold a secret such as an access token. */
   @Override
-  public final String toString() {
+  public String toString() {
     return MoreObjects.toStringHelper(ConfiguredCallCredentials.class)
-        .add("type", type())
+        .add("type", type)
         .toString();
   }
 }

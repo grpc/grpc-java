@@ -23,9 +23,11 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.BaseEncoding;
 import com.google.common.testing.EqualsTester;
+import com.google.common.testing.NullPointerTester;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Duration;
+import com.google.protobuf.InvalidProtocolBufferException;
 import io.envoyproxy.envoy.config.core.v3.GrpcService;
 import io.envoyproxy.envoy.extensions.grpc_service.call_credentials.access_token.v3.AccessTokenCredentials;
 import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.google_default.v3.GoogleDefaultCredentials;
@@ -34,6 +36,7 @@ import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.local.v3.
 import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.xds.v3.XdsCredentials;
 import io.grpc.Attributes;
 import io.grpc.CallCredentials;
+import io.grpc.ChannelCredentials;
 import io.grpc.CompositeCallCredentials;
 import io.grpc.CompositeChannelCredentials;
 import io.grpc.InsecureChannelCredentials;
@@ -131,7 +134,7 @@ public class GrpcServiceConfigParserTest {
     ConfiguredChannelCredentials channelCreds = config.googleGrpc().configuredChannelCredentials();
     assertThat(channelCreds.type())
         .isEqualTo(GrpcServiceConfigParser.INSECURE_CREDENTIALS_TYPE_URL);
-    assertThat(channelCreds.data()).isEqualTo(insecureCreds.toByteString());
+    assertThat(channelCreds.data()).isEqualTo(insecureCreds.getValue());
 
     // Assert call credentials
     assertThat(config.googleGrpc().callCredentials().isPresent()).isTrue();
@@ -281,7 +284,7 @@ public class GrpcServiceConfigParserTest {
     ConfiguredChannelCredentials channelCreds = config.googleGrpc().configuredChannelCredentials();
     assertThat(channelCreds.type())
         .isEqualTo(GrpcServiceConfigParser.GOOGLE_DEFAULT_CREDENTIALS_TYPE_URL);
-    assertThat(channelCreds.data()).isEqualTo(googleDefaultCreds.toByteString());
+    assertThat(channelCreds.data()).isEqualTo(googleDefaultCreds.getValue());
   }
 
   @Test
@@ -323,7 +326,7 @@ public class GrpcServiceConfigParserTest {
     ConfiguredChannelCredentials channelCreds = config.googleGrpc().configuredChannelCredentials();
     assertThat(channelCreds.type())
         .isEqualTo(GrpcServiceConfigParser.XDS_CREDENTIALS_TYPE_URL);
-    assertThat(channelCreds.data()).isEqualTo(xdsCredsAny.toByteString());
+    assertThat(channelCreds.data()).isEqualTo(xdsCredsAny.getValue());
   }
 
   @Test
@@ -446,7 +449,7 @@ public class GrpcServiceConfigParserTest {
     ConfiguredChannelCredentials overrideChannelCreds = ConfiguredChannelCredentials.create(
             GoogleDefaultChannelCredentials.create(),
             GrpcServiceConfigParser.GOOGLE_DEFAULT_CREDENTIALS_TYPE_URL,
-            Any.pack(GoogleDefaultCredentials.getDefaultInstance()).toByteString());
+            Any.pack(GoogleDefaultCredentials.getDefaultInstance()).getValue());
     AllowedGrpcService override = AllowedGrpcService.builder()
             .configuredChannelCredentials(overrideChannelCreds).build();
     AllowedGrpcServices servicesMap =
@@ -543,6 +546,7 @@ public class GrpcServiceConfigParserTest {
     GrpcServiceParseException exception = assertThrows(GrpcServiceParseException.class,
         () -> parse(grpcService, dummyBootstrapInfo(), dummyServerInfo()));
     assertThat(exception).hasMessageThat().contains("Failed to parse channel credentials");
+    assertThat(exception).hasCauseThat().isInstanceOf(InvalidProtocolBufferException.class);
   }
 
   @Test
@@ -579,6 +583,7 @@ public class GrpcServiceConfigParserTest {
     GrpcServiceParseException exception = assertThrows(GrpcServiceParseException.class,
         () -> parse(grpcService, dummyBootstrapInfo(), dummyServerInfo()));
     assertThat(exception).hasMessageThat().contains("Failed to parse access token credentials");
+    assertThat(exception).hasCauseThat().isInstanceOf(InvalidProtocolBufferException.class);
   }
 
   @Test
@@ -604,7 +609,7 @@ public class GrpcServiceConfigParserTest {
     ConfiguredChannelCredentials overrideChannelCreds =
         ConfiguredChannelCredentials.create(GoogleDefaultChannelCredentials.create(),
             GrpcServiceConfigParser.GOOGLE_DEFAULT_CREDENTIALS_TYPE_URL,
-            Any.pack(GoogleDefaultCredentials.getDefaultInstance()).toByteString());
+            Any.pack(GoogleDefaultCredentials.getDefaultInstance()).getValue());
 
     CallCredentials fakeCallCreds = Mockito.mock(CallCredentials.class);
     ConfiguredCallCredentials overrideCallCreds =
@@ -633,8 +638,11 @@ public class GrpcServiceConfigParserTest {
   public void key_differsWhenAnyFieldDiffers() throws GrpcServiceParseException {
     GrpcService base = fullGrpcService();
     GrpcService.GoogleGrpc baseGoogleGrpc = base.getGoogleGrpc();
+    // No fields, like the base's InsecureCredentials, so only the type differs.
+    Any googleDefaultCreds = Any.pack(GoogleDefaultCredentials.getDefaultInstance());
     Any xdsCreds = xdsCredentials(Any.pack(InsecureCredentials.getDefaultInstance()));
-    // The same type as xdsCreds, with different data.
+    // The same type as xdsCreds, with different data. XdsCredentials can't wrap GoogleDefault in
+    // xds tests, where grpc-alts uses shaded Netty and xds doesn't.
     Any otherXdsCreds = xdsCredentials(xdsCreds);
     Any token = baseGoogleGrpc.getCallCredentialsPlugin(0);
     Any otherToken =
@@ -648,6 +656,10 @@ public class GrpcServiceConfigParserTest {
         base,
         base.toBuilder()
             .setGoogleGrpc(baseGoogleGrpc.toBuilder().setTargetUri("other_uri"))
+            .build(),
+        base.toBuilder()
+            .setGoogleGrpc(
+                baseGoogleGrpc.toBuilder().setChannelCredentialsPlugin(0, googleDefaultCreds))
             .build(),
         base.toBuilder()
             .setGoogleGrpc(baseGoogleGrpc.toBuilder().setChannelCredentialsPlugin(0, xdsCreds))
@@ -736,6 +748,9 @@ public class GrpcServiceConfigParserTest {
 
     String key = config.key();
 
+    // A SHA-256 hash in hex, so it can't hold credentials or metadata in any form.
+    assertThat(key).matches("[0-9a-f]{64}");
+    assertThat(key).doesNotContain("test_token");
     assertThat(key).doesNotContain(BaseEncoding.base64().encode(callCredsData.toByteArray()));
     assertThat(key).doesNotContain("test_value");
   }
@@ -749,31 +764,30 @@ public class GrpcServiceConfigParserTest {
     assertThat(config.googleGrpc().configuredCallCredentials()).hasSize(1);
     ConfiguredCallCredentials creds = config.googleGrpc().configuredCallCredentials().get(0);
     assertThat(creds.type()).isEqualTo(accessTokenCreds.getTypeUrl());
-    assertThat(creds.data()).isEqualTo(accessTokenCreds.toByteString());
+    assertThat(creds.data()).isEqualTo(accessTokenCreds.getValue());
   }
 
   @Test
   public void configuredChannelCredentials_equalWhenConfigsEqual() {
     Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
-    Any xdsCreds = xdsCredentials(insecureCreds);
+    Any googleDefaultCreds = Any.pack(GoogleDefaultCredentials.getDefaultInstance());
     ConfiguredChannelCredentials creds = configuredChannelCredentials(
         GrpcServiceConfigParser.INSECURE_CREDENTIALS_TYPE_URL, insecureCreds);
     ConfiguredChannelCredentials sameConfig = configuredChannelCredentials(
         GrpcServiceConfigParser.INSECURE_CREDENTIALS_TYPE_URL, insecureCreds);
     ConfiguredChannelCredentials otherType = configuredChannelCredentials(
-        GrpcServiceConfigParser.GOOGLE_DEFAULT_CREDENTIALS_TYPE_URL,
-        Any.pack(GoogleDefaultCredentials.getDefaultInstance()));
+        GrpcServiceConfigParser.GOOGLE_DEFAULT_CREDENTIALS_TYPE_URL, googleDefaultCreds);
     ConfiguredChannelCredentials xdsWithInsecureFallback = configuredChannelCredentials(
-        GrpcServiceConfigParser.XDS_CREDENTIALS_TYPE_URL, xdsCreds);
+        GrpcServiceConfigParser.XDS_CREDENTIALS_TYPE_URL, xdsCredentials(insecureCreds));
     // The same type as xdsWithInsecureFallback, with different data.
-    ConfiguredChannelCredentials xdsWithXdsFallback = configuredChannelCredentials(
-        GrpcServiceConfigParser.XDS_CREDENTIALS_TYPE_URL, xdsCredentials(xdsCreds));
+    ConfiguredChannelCredentials xdsWithGoogleDefaultFallback = configuredChannelCredentials(
+        GrpcServiceConfigParser.XDS_CREDENTIALS_TYPE_URL, xdsCredentials(googleDefaultCreds));
 
     new EqualsTester()
         .addEqualityGroup(creds, sameConfig)
         .addEqualityGroup(otherType)
         .addEqualityGroup(xdsWithInsecureFallback)
-        .addEqualityGroup(xdsWithXdsFallback)
+        .addEqualityGroup(xdsWithGoogleDefaultFallback)
         .testEquals();
   }
 
@@ -805,6 +819,31 @@ public class GrpcServiceConfigParserTest {
     assertThat(creds.toString()).doesNotContain("secret_token");
   }
 
+  @Test
+  public void configuredChannelCredentials_toStringOmitsData() {
+    ConfiguredChannelCredentials creds = ConfiguredChannelCredentials.create(
+        InsecureChannelCredentials.create(), "my_type", ByteString.copyFromUtf8("secret_config"));
+
+    assertThat(creds.toString()).contains("my_type");
+    assertThat(creds.toString()).doesNotContain("secret_config");
+  }
+
+  @Test
+  public void configuredChannelCredentials_rejectsNulls() {
+    new NullPointerTester()
+        .setDefault(ChannelCredentials.class, InsecureChannelCredentials.create())
+        .setDefault(ByteString.class, ByteString.EMPTY)
+        .testAllPublicStaticMethods(ConfiguredChannelCredentials.class);
+  }
+
+  @Test
+  public void configuredCallCredentials_rejectsNulls() {
+    new NullPointerTester()
+        .setDefault(CallCredentials.class, Mockito.mock(CallCredentials.class))
+        .setDefault(ByteString.class, ByteString.EMPTY)
+        .testAllPublicStaticMethods(ConfiguredCallCredentials.class);
+  }
+
   /** Returns a GrpcService that sets every field the parser reads. */
   private static GrpcService fullGrpcService() {
     return GrpcService.newBuilder()
@@ -829,7 +868,7 @@ public class GrpcServiceConfigParserTest {
   private static ConfiguredChannelCredentials configuredChannelCredentials(
       String type, Any config) {
     return ConfiguredChannelCredentials.create(
-        InsecureChannelCredentials.create(), type, config.toByteString());
+        InsecureChannelCredentials.create(), type, config.getValue());
   }
 
   static class RecordingMetadataApplier extends CallCredentials.MetadataApplier {

@@ -199,10 +199,10 @@ final class GrpcServiceConfigParser {
         case GOOGLE_DEFAULT_CREDENTIALS_TYPE_URL:
           return Optional
               .of(ConfiguredChannelCredentials.create(GoogleDefaultChannelCredentials.create(),
-                  typeUrl, cred.toByteString()));
+                  typeUrl, cred.getValue()));
         case INSECURE_CREDENTIALS_TYPE_URL:
           return Optional.of(ConfiguredChannelCredentials.create(
-              InsecureChannelCredentials.create(), typeUrl, cred.toByteString()));
+              InsecureChannelCredentials.create(), typeUrl, cred.getValue()));
         case XDS_CREDENTIALS_TYPE_URL:
           XdsCredentials xdsConfig = cred.unpack(XdsCredentials.class);
           Optional<ConfiguredChannelCredentials> fallbackCreds =
@@ -213,7 +213,7 @@ final class GrpcServiceConfigParser {
           }
           return Optional.of(ConfiguredChannelCredentials.create(
               XdsChannelCredentials.create(fallbackCreds.get().channelCredentials()),
-              typeUrl, cred.toByteString()));
+              typeUrl, cred.getValue()));
         case LOCAL_CREDENTIALS_TYPE_URL:
           throw new GrpcServiceParseException(
               "LocalCredentials are not supported in grpc-java. "
@@ -228,7 +228,8 @@ final class GrpcServiceConfigParser {
           return Optional.empty();
       }
     } catch (InvalidProtocolBufferException e) {
-      throw new GrpcServiceParseException("Failed to parse channel credentials: " + e.getMessage());
+      throw new GrpcServiceParseException(
+          "Failed to parse channel credentials: " + e.getMessage(), e);
     }
   }
 
@@ -255,10 +256,10 @@ final class GrpcServiceConfigParser {
             new SecurityAwareAccessTokenCredentials(MoreCallCredentials.from(OAuth2Credentials
                 .create(new AccessToken(accessToken.getToken(), new Date(Long.MAX_VALUE)))));
         return Optional.of(
-            ConfiguredCallCredentials.create(creds, cred.getTypeUrl(), cred.toByteString()));
+            ConfiguredCallCredentials.create(creds, cred.getTypeUrl(), cred.getValue()));
       } catch (InvalidProtocolBufferException e) {
         throw new GrpcServiceParseException(
-            "Failed to parse access token credentials: " + e.getMessage());
+            "Failed to parse access token credentials: " + e.getMessage(), e);
       }
     }
     return Optional.empty();
