@@ -20,6 +20,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.protobuf.ByteString;
 import io.grpc.ChannelCredentials;
@@ -33,9 +34,11 @@ import io.grpc.xds.client.ConfiguredChannelCredentials.ChannelCredsConfig;
 import io.grpc.xds.client.XdsInitializationException;
 import io.grpc.xds.client.XdsLogger;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 import javax.annotation.Nullable;
 
 class GrpcBootstrapperImpl extends BootstrapperImpl {
@@ -222,15 +225,15 @@ class GrpcBootstrapperImpl extends BootstrapperImpl {
   }
 
   private static final class JsonChannelCredsConfig implements ChannelCredsConfig {
+    private static final Gson GSON =
+        new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
+
     private final String type;
-    private final Map<String, ?> config;
     private final ByteString data;
 
     JsonChannelCredsConfig(String type, Map<String, ?> config) {
       this.type = type;
-      this.config = config;
-      this.data = ByteString.copyFromUtf8(
-          new GsonBuilder().serializeNulls().create().toJson(config));
+      this.data = ByteString.copyFromUtf8(GSON.toJson(sortKeys(config)));
     }
 
     @Override
@@ -252,13 +255,34 @@ class GrpcBootstrapperImpl extends BootstrapperImpl {
         return false;
       }
       JsonChannelCredsConfig that = (JsonChannelCredsConfig) o;
-      return java.util.Objects.equals(type, that.type)
-          && java.util.Objects.equals(config, that.config);
+      return java.util.Objects.equals(type, that.type) && data.equals(that.data);
     }
 
     @Override
     public int hashCode() {
-      return java.util.Objects.hash(type, config);
+      return java.util.Objects.hash(type, data);
+    }
+
+    /**
+     * Returns a copy of the JSON value with the keys of every object sorted, so that configs
+     * differing only in key order serialize alike.
+     */
+    private static Object sortKeys(Object value) {
+      if (value instanceof Map) {
+        Map<String, Object> sorted = new TreeMap<>();
+        for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+          sorted.put((String) entry.getKey(), sortKeys(entry.getValue()));
+        }
+        return sorted;
+      }
+      if (value instanceof List) {
+        List<Object> elements = new ArrayList<>();
+        for (Object element : (List<?>) value) {
+          elements.add(sortKeys(element));
+        }
+        return elements;
+      }
+      return value;
     }
   }
 

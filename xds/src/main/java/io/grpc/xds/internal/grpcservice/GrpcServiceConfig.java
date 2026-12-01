@@ -18,6 +18,7 @@ package io.grpc.xds.internal.grpcservice;
 
 import com.google.auto.value.AutoValue;
 import com.google.common.collect.ImmutableList;
+import com.google.common.hash.Hashing;
 import com.google.common.io.BaseEncoding;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -27,6 +28,7 @@ import io.grpc.CompositeCallCredentials;
 import io.grpc.xds.client.ConfiguredCallCredentials;
 import io.grpc.xds.client.ConfiguredChannelCredentials;
 import io.grpc.xds.client.ConfiguredChannelCredentials.ChannelCredsConfig;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -56,21 +58,22 @@ public abstract class GrpcServiceConfig {
 
   /**
    * Returns a string that identifies this config, for use as a map key. Two configs have the same
-   * key exactly when they are equal.
+   * key exactly when they are equal, barring SHA-256 collisions. The key is a hash, so it holds no
+   * credentials or metadata.
    */
   public String key() {
-    Map<String, Object> key = new LinkedHashMap<>();
-    key.put("target", googleGrpc().target());
+    Map<String, Object> fields = new LinkedHashMap<>();
+    fields.put("target", googleGrpc().target());
     ChannelCredsConfig channelCreds =
         googleGrpc().configuredChannelCredentials().channelCredsConfig();
-    key.put("channelCredentials", credentialsKey(channelCreds.type(), channelCreds.data()));
+    fields.put("channelCredentials", credentialsFields(channelCreds.type(), channelCreds.data()));
     List<Object> callCreds = new ArrayList<>();
     for (ConfiguredCallCredentials creds : googleGrpc().configuredCallCredentials()) {
-      callCreds.add(credentialsKey(creds.type(), creds.data()));
+      callCreds.add(credentialsFields(creds.type(), creds.data()));
     }
-    key.put("callCredentials", callCreds);
+    fields.put("callCredentials", callCreds);
     if (timeout().isPresent()) {
-      key.put("timeout", timeout().get().toString());
+      fields.put("timeout", timeout().get().toString());
     }
     List<Object> metadata = new ArrayList<>();
     for (HeaderValue header : initialMetadata()) {
@@ -84,15 +87,15 @@ public abstract class GrpcServiceConfig {
       }
       metadata.add(entry);
     }
-    key.put("initialMetadata", metadata);
-    return GSON.toJson(key);
+    fields.put("initialMetadata", metadata);
+    return Hashing.sha256().hashString(GSON.toJson(fields), StandardCharsets.UTF_8).toString();
   }
 
-  private static Map<String, String> credentialsKey(String type, ByteString data) {
-    Map<String, String> key = new LinkedHashMap<>();
-    key.put("type", type);
-    key.put("data", base64(data));
-    return key;
+  private static Map<String, String> credentialsFields(String type, ByteString data) {
+    Map<String, String> fields = new LinkedHashMap<>();
+    fields.put("type", type);
+    fields.put("data", base64(data));
+    return fields;
   }
 
   private static String base64(ByteString bytes) {

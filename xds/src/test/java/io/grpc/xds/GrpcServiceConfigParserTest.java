@@ -21,6 +21,8 @@ import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.io.BaseEncoding;
+import com.google.common.testing.EqualsTester;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Duration;
@@ -47,6 +49,7 @@ import io.grpc.xds.client.Bootstrapper.ServerInfo;
 import io.grpc.xds.client.ConfiguredCallCredentials;
 import io.grpc.xds.client.ConfiguredChannelCredentials;
 import io.grpc.xds.client.EnvoyProtoData.Node;
+import io.grpc.xds.client.XdsInitializationException;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.grpcservice.GrpcServiceParseException;
 import java.io.InputStream;
@@ -654,26 +657,46 @@ public class GrpcServiceConfigParserTest {
   }
 
   @Test
-  public void parse_sameProtoTwice_equalWithSameKey() throws GrpcServiceParseException {
-    GrpcService grpcService = fullGrpcService();
+  public void configuredChannelCredentials_matchesProtoChannelCredsConfigEquality() {
+    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
+    ConfiguredChannelCredentials creds = configuredChannelCredentials(
+        new GrpcServiceConfigParser.ProtoChannelCredsConfig("type1", insecureCreds));
+    ConfiguredChannelCredentials equivalent = configuredChannelCredentials(
+        new GrpcServiceConfigParser.ProtoChannelCredsConfig(
+            "type1", Any.pack(InsecureCredentials.getDefaultInstance())));
+    ConfiguredChannelCredentials differentType = configuredChannelCredentials(
+        new GrpcServiceConfigParser.ProtoChannelCredsConfig("type2", insecureCreds));
+    ConfiguredChannelCredentials differentProto = configuredChannelCredentials(
+        new GrpcServiceConfigParser.ProtoChannelCredsConfig(
+            "type1", Any.pack(LocalCredentials.getDefaultInstance())));
 
-    GrpcServiceConfig config1 = parse(grpcService, dummyBootstrapInfo(), dummyServerInfo());
-    GrpcServiceConfig config2 = parse(grpcService, dummyBootstrapInfo(), dummyServerInfo());
+    new EqualsTester()
+        .addEqualityGroup(creds, equivalent)
+        .addEqualityGroup(differentType)
+        .addEqualityGroup(differentProto)
+        .testEquals();
+  }
 
-    assertThat(config1).isEqualTo(config2);
-    assertThat(config1.hashCode()).isEqualTo(config2.hashCode());
-    assertThat(config1.key()).isEqualTo(config2.key());
+  private static ConfiguredChannelCredentials configuredChannelCredentials(
+      ConfiguredChannelCredentials.ChannelCredsConfig config) {
+    return ConfiguredChannelCredentials.create(InsecureChannelCredentials.create(), config);
   }
 
   @Test
   public void key_differsWhenAnyFieldDiffers() throws GrpcServiceParseException {
     GrpcService base = fullGrpcService();
     GrpcService.GoogleGrpc baseGoogleGrpc = base.getGoogleGrpc();
-    Any xdsCreds = Any.pack(XdsCredentials.newBuilder()
-        .setFallbackCredentials(Any.pack(InsecureCredentials.getDefaultInstance()))
-        .build());
+    Any xdsCreds = xdsCredentials(Any.pack(InsecureCredentials.getDefaultInstance()));
+    // The same type as xdsCreds, with different data.
+    Any otherXdsCreds = xdsCredentials(xdsCreds);
+    Any token = baseGoogleGrpc.getCallCredentialsPlugin(0);
     Any otherToken =
         Any.pack(AccessTokenCredentials.newBuilder().setToken("other_token").build());
+    io.envoyproxy.envoy.config.core.v3.HeaderValue otherValue =
+        base.getInitialMetadata(0).toBuilder().setValue("other_value").build();
+    // Not valid UTF-8, so decoding them as UTF-8 would turn both into the same string.
+    ByteString invalidUtf8 = ByteString.copyFrom(new byte[] {(byte) 0x80, 0x01});
+    ByteString otherInvalidUtf8 = ByteString.copyFrom(new byte[] {(byte) 0x81, 0x01});
     List<GrpcService> variants = ImmutableList.of(
         base,
         base.toBuilder()
@@ -683,50 +706,91 @@ public class GrpcServiceConfigParserTest {
             .setGoogleGrpc(baseGoogleGrpc.toBuilder().setChannelCredentialsPlugin(0, xdsCreds))
             .build(),
         base.toBuilder()
+            .setGoogleGrpc(
+                baseGoogleGrpc.toBuilder().setChannelCredentialsPlugin(0, otherXdsCreds))
+            .build(),
+        base.toBuilder()
             .setGoogleGrpc(baseGoogleGrpc.toBuilder().setCallCredentialsPlugin(0, otherToken))
             .build(),
         base.toBuilder()
             .setGoogleGrpc(baseGoogleGrpc.toBuilder().clearCallCredentialsPlugin())
             .build(),
+        // Two call credentials, in either order.
+        base.toBuilder()
+            .setGoogleGrpc(baseGoogleGrpc.toBuilder().addCallCredentialsPlugin(otherToken))
+            .build(),
+        base.toBuilder()
+            .setGoogleGrpc(baseGoogleGrpc.toBuilder()
+                .setCallCredentialsPlugin(0, otherToken)
+                .addCallCredentialsPlugin(token))
+            .build(),
         base.toBuilder().setTimeout(Duration.newBuilder().setSeconds(20)).build(),
         base.toBuilder().clearTimeout().build(),
+        base.toBuilder().setInitialMetadata(0, otherValue).build(),
+        // Two values for the same key, in either order.
+        base.toBuilder().addInitialMetadata(otherValue).build(),
         base.toBuilder()
-            .setInitialMetadata(0, base.getInitialMetadata(0).toBuilder().setValue("other_value"))
+            .setInitialMetadata(0, otherValue)
+            .addInitialMetadata(base.getInitialMetadata(0))
+            .build(),
+        base.toBuilder()
+            .setInitialMetadata(
+                1, base.getInitialMetadata(1).toBuilder().setRawValue(invalidUtf8))
+            .build(),
+        base.toBuilder()
+            .setInitialMetadata(
+                1, base.getInitialMetadata(1).toBuilder().setRawValue(otherInvalidUtf8))
             .build(),
         base.toBuilder().clearInitialMetadata().build());
 
-    Set<GrpcServiceConfig> configs = new HashSet<>();
+    EqualsTester equalsTester = new EqualsTester();
     Set<String> keys = new HashSet<>();
     for (GrpcService variant : variants) {
+      // The same proto parses to equal configs with the same key.
       GrpcServiceConfig config = parse(variant, dummyBootstrapInfo(), dummyServerInfo());
-      configs.add(config);
+      GrpcServiceConfig reparsed = parse(variant, dummyBootstrapInfo(), dummyServerInfo());
+      equalsTester.addEqualityGroup(config, reparsed);
+      assertThat(reparsed.key()).isEqualTo(config.key());
       keys.add(config.key());
     }
 
-    assertThat(configs).hasSize(variants.size());
+    equalsTester.testEquals();
     assertThat(keys).hasSize(variants.size());
   }
 
   @Test
   public void key_differsBetweenTrustedAndAllowlistedCredentials()
-      throws GrpcServiceParseException {
-    AllowedGrpcService allowed = AllowedGrpcService.builder()
-        .configuredChannelCredentials(ConfiguredChannelCredentials.create(
-            GoogleDefaultChannelCredentials.create(),
-            new GrpcServiceConfigParser.ProtoChannelCredsConfig(
-                GrpcServiceConfigParser.GOOGLE_DEFAULT_CREDENTIALS_TYPE_URL,
-                Any.pack(GoogleDefaultCredentials.getDefaultInstance()))))
+      throws GrpcServiceParseException, XdsInitializationException {
+    // Insecure credentials and no call credentials, in both the allowlist (JSON) and the proto.
+    BootstrapInfo bootstrapInfo = new GrpcBootstrapperImpl().bootstrap(ImmutableMap.of(
+        "xds_servers", ImmutableList.of(ImmutableMap.of(
+            "server_uri", "test_target",
+            "channel_creds", ImmutableList.of(ImmutableMap.of("type", "insecure")))),
+        "allowed_grpc_services", ImmutableMap.of(
+            "test_uri", ImmutableMap.of(
+                "channel_creds", ImmutableList.of(ImmutableMap.of("type", "insecure"))))));
+    GrpcService grpcService = GrpcService.newBuilder()
+        .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+            .setTargetUri("test_uri")
+            .addChannelCredentialsPlugin(Any.pack(InsecureCredentials.getDefaultInstance())))
         .build();
-    BootstrapInfo bootstrapInfo = dummyBootstrapInfo(Optional.of(GrpcBootstrapImplConfig.create(
-        AllowedGrpcServices.create(ImmutableMap.of("test_uri", allowed)))));
 
-    GrpcServiceConfig fromTrusted =
-        parse(fullGrpcService(), bootstrapInfo, dummyServerInfo(true));
-    GrpcServiceConfig fromUntrusted =
-        parse(fullGrpcService(), bootstrapInfo, dummyServerInfo(false));
+    GrpcServiceConfig fromTrusted = parse(grpcService, bootstrapInfo, dummyServerInfo(true));
+    GrpcServiceConfig fromUntrusted = parse(grpcService, bootstrapInfo, dummyServerInfo(false));
 
     assertThat(fromTrusted).isNotEqualTo(fromUntrusted);
     assertThat(fromTrusted.key()).isNotEqualTo(fromUntrusted.key());
+  }
+
+  @Test
+  public void key_holdsNoCredentialsOrMetadataValues() throws GrpcServiceParseException {
+    GrpcServiceConfig config = parse(fullGrpcService(), dummyBootstrapInfo(), dummyServerInfo());
+    ByteString callCredsData = config.googleGrpc().configuredCallCredentials().get(0).data();
+
+    String key = config.key();
+
+    assertThat(key).doesNotContain(BaseEncoding.base64().encode(callCredsData.toByteArray()));
+    assertThat(key).doesNotContain("test_value");
   }
 
   @Test
@@ -738,41 +802,52 @@ public class GrpcServiceConfigParserTest {
     assertThat(config.googleGrpc().configuredCallCredentials()).hasSize(1);
     ConfiguredCallCredentials creds = config.googleGrpc().configuredCallCredentials().get(0);
     assertThat(creds.type()).isEqualTo(accessTokenCreds.getTypeUrl());
-    assertThat(creds.data()).isEqualTo(accessTokenCreds.getValue());
+    assertThat(creds.data()).isEqualTo(accessTokenCreds.toByteString());
   }
 
   @Test
-  public void protoChannelCredsConfig_dataIsTheConfigValue() {
-    Any xdsCreds = Any.pack(XdsCredentials.newBuilder()
-        .setFallbackCredentials(Any.pack(InsecureCredentials.getDefaultInstance()))
-        .build());
+  public void protoChannelCredsConfig_dataIsTheWholeConfigProto() {
+    // Neither proto sets a field, so only the type URLs inside the Anys tell them apart.
+    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
+    Any localCreds = Any.pack(LocalCredentials.getDefaultInstance());
+    GrpcServiceConfigParser.ProtoChannelCredsConfig insecure =
+        new GrpcServiceConfigParser.ProtoChannelCredsConfig("type", insecureCreds);
+    GrpcServiceConfigParser.ProtoChannelCredsConfig local =
+        new GrpcServiceConfigParser.ProtoChannelCredsConfig("type", localCreds);
 
-    GrpcServiceConfigParser.ProtoChannelCredsConfig config =
-        new GrpcServiceConfigParser.ProtoChannelCredsConfig(xdsCreds.getTypeUrl(), xdsCreds);
-
-    assertThat(config.data()).isEqualTo(xdsCreds.getValue());
+    assertThat(insecure.data()).isEqualTo(insecureCreds.toByteString());
+    assertThat(insecure).isNotEqualTo(local);
+    assertThat(insecure.data()).isNotEqualTo(local.data());
   }
 
   @Test
   public void configuredChannelCredentials_equalWhenConfigsEqual() {
     Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
-    ConfiguredChannelCredentials creds = ConfiguredChannelCredentials.create(
-        InsecureChannelCredentials.create(),
+    Any xdsCreds = xdsCredentials(insecureCreds);
+    ConfiguredChannelCredentials creds = configuredChannelCredentials(
         new GrpcServiceConfigParser.ProtoChannelCredsConfig(
             GrpcServiceConfigParser.INSECURE_CREDENTIALS_TYPE_URL, insecureCreds));
-    ConfiguredChannelCredentials sameConfig = ConfiguredChannelCredentials.create(
-        InsecureChannelCredentials.create(),
+    ConfiguredChannelCredentials sameConfig = configuredChannelCredentials(
         new GrpcServiceConfigParser.ProtoChannelCredsConfig(
             GrpcServiceConfigParser.INSECURE_CREDENTIALS_TYPE_URL, insecureCreds));
-    ConfiguredChannelCredentials otherConfig = ConfiguredChannelCredentials.create(
-        InsecureChannelCredentials.create(),
+    ConfiguredChannelCredentials otherType = configuredChannelCredentials(
         new GrpcServiceConfigParser.ProtoChannelCredsConfig(
             GrpcServiceConfigParser.GOOGLE_DEFAULT_CREDENTIALS_TYPE_URL,
             Any.pack(GoogleDefaultCredentials.getDefaultInstance())));
+    ConfiguredChannelCredentials xdsWithInsecureFallback = configuredChannelCredentials(
+        new GrpcServiceConfigParser.ProtoChannelCredsConfig(
+            GrpcServiceConfigParser.XDS_CREDENTIALS_TYPE_URL, xdsCreds));
+    // The same type as xdsWithInsecureFallback, with different data.
+    ConfiguredChannelCredentials xdsWithXdsFallback = configuredChannelCredentials(
+        new GrpcServiceConfigParser.ProtoChannelCredsConfig(
+            GrpcServiceConfigParser.XDS_CREDENTIALS_TYPE_URL, xdsCredentials(xdsCreds)));
 
-    assertThat(creds).isEqualTo(sameConfig);
-    assertThat(creds.hashCode()).isEqualTo(sameConfig.hashCode());
-    assertThat(creds).isNotEqualTo(otherConfig);
+    new EqualsTester()
+        .addEqualityGroup(creds, sameConfig)
+        .addEqualityGroup(otherType)
+        .addEqualityGroup(xdsWithInsecureFallback)
+        .addEqualityGroup(xdsWithXdsFallback)
+        .testEquals();
   }
 
   @Test
@@ -787,10 +862,20 @@ public class GrpcServiceConfigParserTest {
     ConfiguredCallCredentials otherData = ConfiguredCallCredentials.create(
         Mockito.mock(CallCredentials.class), "type", ByteString.copyFromUtf8("other_data"));
 
-    assertThat(creds).isEqualTo(sameConfig);
-    assertThat(creds.hashCode()).isEqualTo(sameConfig.hashCode());
-    assertThat(creds).isNotEqualTo(otherType);
-    assertThat(creds).isNotEqualTo(otherData);
+    new EqualsTester()
+        .addEqualityGroup(creds, sameConfig)
+        .addEqualityGroup(otherType)
+        .addEqualityGroup(otherData)
+        .testEquals();
+  }
+
+  @Test
+  public void configuredCallCredentials_toStringOmitsData() {
+    ConfiguredCallCredentials creds = ConfiguredCallCredentials.create(
+        Mockito.mock(CallCredentials.class), "my_type", ByteString.copyFromUtf8("secret_token"));
+
+    assertThat(creds.toString()).contains("my_type");
+    assertThat(creds.toString()).doesNotContain("secret_token");
   }
 
   /** Returns a GrpcService that sets every field the parser reads. */
@@ -807,6 +892,11 @@ public class GrpcServiceConfigParserTest {
         .addInitialMetadata(io.envoyproxy.envoy.config.core.v3.HeaderValue.newBuilder()
             .setKey("test_key-bin").setRawValue(ByteString.copyFromUtf8("test_value_binary")))
         .build();
+  }
+
+  private static Any xdsCredentials(Any fallbackCredentials) {
+    return Any.pack(
+        XdsCredentials.newBuilder().setFallbackCredentials(fallbackCredentials).build());
   }
 
   static class RecordingMetadataApplier extends CallCredentials.MetadataApplier {

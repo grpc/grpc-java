@@ -256,7 +256,7 @@ final class GrpcServiceConfigParser {
             new SecurityAwareAccessTokenCredentials(MoreCallCredentials.from(OAuth2Credentials
                 .create(new AccessToken(accessToken.getToken(), new Date(Long.MAX_VALUE)))));
         return Optional.of(
-            ConfiguredCallCredentials.create(creds, cred.getTypeUrl(), cred.getValue()));
+            ConfiguredCallCredentials.create(creds, cred.getTypeUrl(), cred.toByteString()));
       } catch (InvalidProtocolBufferException e) {
         throw new GrpcServiceParseException(
             "Failed to parse access token credentials: " + e.getMessage());
@@ -313,7 +313,7 @@ final class GrpcServiceConfigParser {
 
     @Override
     public ByteString data() {
-      return configProto.getValue();
+      return configProto.toByteString();
     }
 
     Any configProto() {

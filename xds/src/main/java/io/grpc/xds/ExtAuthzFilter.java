@@ -21,6 +21,7 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
 import io.envoyproxy.envoy.extensions.filters.http.ext_authz.v3.ExtAuthz;
 import io.envoyproxy.envoy.service.auth.v3.AuthorizationGrpc;
+import io.grpc.CallCredentials;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ClientCall;
@@ -40,6 +41,7 @@ import io.grpc.xds.internal.extauthz.ExtAuthzParseException;
 import io.grpc.xds.internal.extauthz.FailingClientCall;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
+import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import javax.annotation.Nullable;
@@ -213,9 +215,10 @@ final class ExtAuthzFilter implements Filter {
     ExtAuthzConfig extAuthzConfig = extAuthzFilterConfig.extAuthzConfig();
     AuthorizationGrpc.AuthorizationStub stub = AuthorizationGrpc.newStub(
         channelProvider.getChannel(extAuthzConfig.grpcService()));
-    if (extAuthzConfig.grpcService().googleGrpc().callCredentials().isPresent()) {
-      stub = stub.withCallCredentials(
-          extAuthzConfig.grpcService().googleGrpc().callCredentials().get());
+    Optional<CallCredentials> callCredentials =
+        extAuthzConfig.grpcService().googleGrpc().callCredentials();
+    if (callCredentials.isPresent()) {
+      stub = stub.withCallCredentials(callCredentials.get());
     }
     return new ExtAuthzClientInterceptor(extAuthzConfig, stub, random,
         new CheckRequestBuilder(extAuthzConfig),

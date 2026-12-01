@@ -42,12 +42,15 @@ public abstract class ConfiguredChannelCredentials {
 
   @Override
   public final boolean equals(Object o) {
+    if (this == o) {
+      return true;
+    }
     if (!(o instanceof ConfiguredChannelCredentials)) {
       return false;
     }
+    ChannelCredsConfig config = channelCredsConfig();
     ChannelCredsConfig that = ((ConfiguredChannelCredentials) o).channelCredsConfig();
-    return Objects.equals(channelCredsConfig().type(), that.type())
-        && Objects.equals(channelCredsConfig().data(), that.data());
+    return config.type().equals(that.type()) && config.data().equals(that.data());
   }
 
   @Override
@@ -66,8 +69,8 @@ public abstract class ConfiguredChannelCredentials {
     String type();
 
     /**
-     * Returns the configuration the credentials were built from, such as the value of a proto
-     * config or the text of a JSON config.
+     * Returns the configuration the credentials were built from, such as a serialized proto config
+     * or a JSON config with sorted keys. Equal configs must have equal data.
      */
     ByteString data();
   }

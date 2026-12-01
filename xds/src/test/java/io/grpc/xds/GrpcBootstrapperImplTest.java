@@ -25,6 +25,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
+import com.google.common.testing.EqualsTester;
 import io.grpc.InsecureChannelCredentials;
 import io.grpc.TlsChannelCredentials;
 import io.grpc.internal.GrpcUtil;
@@ -42,8 +43,10 @@ import io.grpc.xds.client.EnvoyProtoData.Node;
 import io.grpc.xds.client.Locality;
 import io.grpc.xds.client.XdsInitializationException;
 import java.io.IOException;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -167,6 +170,60 @@ public class GrpcBootstrapperImplTest {
     GrpcBootstrapImplConfig customConfig =
         (GrpcBootstrapImplConfig) info.implSpecificObject().get();
     return customConfig.allowedGrpcServices().services().get("dns:///foo.com:443");
+  }
+
+  @Test
+  public void parseBootstrap_allowedGrpcServices_channelCredsDataIsCanonical()
+      throws XdsInitializationException {
+    Map<String, ?> credsConfig =
+        jsonObject("b", ImmutableList.of(jsonObject("d", 1.0, "c", "x=y")), "a", null);
+    Map<String, ?> reorderedCredsConfig =
+        jsonObject("a", null, "b", ImmutableList.of(jsonObject("c", "x=y", "d", 1.0)));
+
+    AllowedGrpcService service = allowedTlsService(credsConfig);
+    AllowedGrpcService reorderedService = allowedTlsService(reorderedCredsConfig);
+
+    assertThat(service.configuredChannelCredentials().channelCredsConfig().data().toStringUtf8())
+        .isEqualTo("{\"a\":null,\"b\":[{\"c\":\"x=y\",\"d\":1.0}]}");
+    assertThat(service).isEqualTo(reorderedService);
+    assertThat(service.hashCode()).isEqualTo(reorderedService.hashCode());
+  }
+
+  @Test
+  public void parseBootstrap_allowedGrpcServices_comparedByChannelCredsConfig()
+      throws XdsInitializationException {
+    new EqualsTester()
+        // The provider gets {} when the config is missing.
+        .addEqualityGroup(allowedTlsService(null), allowedTlsService(jsonObject()))
+        .addEqualityGroup(allowedTlsService(jsonObject("a", 1.0)))
+        .addEqualityGroup(allowedTlsService(jsonObject("a", 2.0)))
+        .addEqualityGroup(allowedTlsService(jsonObject("a", null)))
+        .testEquals();
+  }
+
+  /** Returns a service allowed with TLS channel creds, whose provider ignores the config. */
+  private AllowedGrpcService allowedTlsService(@Nullable Map<String, ?> credsConfig)
+      throws XdsInitializationException {
+    Map<String, Object> channelCreds = jsonObject("type", "tls");
+    if (credsConfig != null) {
+      channelCreds.put("config", credsConfig);
+    }
+    return allowedGrpcService(bootstrapper.bootstrap(ImmutableMap.of(
+        "xds_servers", ImmutableList.of(ImmutableMap.of(
+            "server_uri", SERVER_URI,
+            "channel_creds", ImmutableList.of(ImmutableMap.of("type", "insecure")))),
+        "allowed_grpc_services", ImmutableMap.of(
+            "dns:///foo.com:443", ImmutableMap.of(
+                "channel_creds", ImmutableList.of(channelCreds))))));
+  }
+
+  /** Returns a JSON object with the given keys and values, in that order. */
+  private static Map<String, Object> jsonObject(Object... keysAndValues) {
+    Map<String, Object> object = new LinkedHashMap<>();
+    for (int i = 0; i < keysAndValues.length; i += 2) {
+      object.put((String) keysAndValues[i], keysAndValues[i + 1]);
+    }
+    return object;
   }
 
   @Test

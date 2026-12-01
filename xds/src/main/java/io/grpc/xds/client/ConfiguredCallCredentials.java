@@ -17,6 +17,7 @@
 package io.grpc.xds.client;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.base.MoreObjects;
 import com.google.protobuf.ByteString;
 import io.grpc.CallCredentials;
 import io.grpc.Internal;
@@ -36,7 +37,7 @@ public abstract class ConfiguredCallCredentials {
   /** Returns the type of the credentials, such as the type URL of a proto config. */
   public abstract String type();
 
-  /** Returns the configuration the credentials were built from, such as a proto config value. */
+  /** Returns the configuration the credentials were built from, such as a serialized proto. */
   public abstract ByteString data();
 
   public static ConfiguredCallCredentials create(
@@ -46,6 +47,9 @@ public abstract class ConfiguredCallCredentials {
 
   @Override
   public final boolean equals(Object o) {
+    if (this == o) {
+      return true;
+    }
     if (!(o instanceof ConfiguredCallCredentials)) {
       return false;
     }
@@ -56,5 +60,13 @@ public abstract class ConfiguredCallCredentials {
   @Override
   public final int hashCode() {
     return Objects.hash(type(), data());
+  }
+
+  /** Omits the data, which can hold a secret such as an access token. */
+  @Override
+  public final String toString() {
+    return MoreObjects.toStringHelper(ConfiguredCallCredentials.class)
+        .add("type", type())
+        .toString();
   }
 }
