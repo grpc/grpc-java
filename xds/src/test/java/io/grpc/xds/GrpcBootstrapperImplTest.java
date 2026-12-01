@@ -37,6 +37,7 @@ import io.grpc.xds.client.Bootstrapper.BootstrapInfo;
 import io.grpc.xds.client.Bootstrapper.ServerInfo;
 import io.grpc.xds.client.BootstrapperImpl;
 import io.grpc.xds.client.CommonBootstrapperTestUtils;
+import io.grpc.xds.client.ConfiguredChannelCredentials.ChannelCredsConfig;
 import io.grpc.xds.client.EnvoyProtoData.Node;
 import io.grpc.xds.client.Locality;
 import io.grpc.xds.client.XdsInitializationException;
@@ -131,7 +132,41 @@ public class GrpcBootstrapperImplTest {
     AllowedGrpcService service = allowed.services().get("dns:///foo.com:443");
     assertThat(service.configuredChannelCredentials().channelCredentials())
         .isInstanceOf(InsecureChannelCredentials.class);
-    assertThat(service.callCredentials().isPresent()).isFalse();
+    ChannelCredsConfig credsConfig = service.configuredChannelCredentials().channelCredsConfig();
+    assertThat(credsConfig.type()).isEqualTo("insecure");
+    assertThat(credsConfig.data().toStringUtf8()).isEqualTo("{}");
+    assertThat(service.configuredCallCredentials()).isEmpty();
+  }
+
+  @Test
+  public void parseBootstrap_allowedGrpcServices_equalAcrossParses()
+      throws XdsInitializationException {
+    String rawData = "{\n"
+        + "  \"xds_servers\": [\n"
+        + "    {\n"
+        + "      \"server_uri\": \"" + SERVER_URI + "\",\n"
+        + "      \"channel_creds\": [{\"type\": \"insecure\"}]\n"
+        + "    }\n"
+        + "  ],\n"
+        + "  \"allowed_grpc_services\": {\n"
+        + "    \"dns:///foo.com:443\": {\n"
+        + "      \"channel_creds\": [{\"type\": \"insecure\"}]\n"
+        + "    }\n"
+        + "  }\n"
+        + "}";
+    bootstrapper.setFileReader(createFileReader(BOOTSTRAP_FILE_PATH, rawData));
+
+    AllowedGrpcService service1 = allowedGrpcService(bootstrapper.bootstrap());
+    AllowedGrpcService service2 = allowedGrpcService(bootstrapper.bootstrap());
+
+    assertThat(service1).isEqualTo(service2);
+    assertThat(service1.hashCode()).isEqualTo(service2.hashCode());
+  }
+
+  private static AllowedGrpcService allowedGrpcService(BootstrapInfo info) {
+    GrpcBootstrapImplConfig customConfig =
+        (GrpcBootstrapImplConfig) info.implSpecificObject().get();
+    return customConfig.allowedGrpcServices().services().get("dns:///foo.com:443");
   }
 
   @Test

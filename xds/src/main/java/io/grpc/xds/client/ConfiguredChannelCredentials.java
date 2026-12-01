@@ -17,11 +17,16 @@
 package io.grpc.xds.client;
 
 import com.google.auto.value.AutoValue;
+import com.google.protobuf.ByteString;
 import io.grpc.ChannelCredentials;
 import io.grpc.Internal;
+import java.util.Objects;
 
 /**
  * Composition of {@link ChannelCredentials} and {@link ChannelCredsConfig}.
+ *
+ * <p>Instances are equal when their configs have the same type and data. The credentials are not
+ * compared, since {@link ChannelCredentials} doesn't implement {@code equals()}.
  */
 @Internal
 @AutoValue
@@ -35,6 +40,21 @@ public abstract class ConfiguredChannelCredentials {
     return new AutoValue_ConfiguredChannelCredentials(creds, config);
   }
 
+  @Override
+  public final boolean equals(Object o) {
+    if (!(o instanceof ConfiguredChannelCredentials)) {
+      return false;
+    }
+    ChannelCredsConfig that = ((ConfiguredChannelCredentials) o).channelCredsConfig();
+    return Objects.equals(channelCredsConfig().type(), that.type())
+        && Objects.equals(channelCredsConfig().data(), that.data());
+  }
+
+  @Override
+  public final int hashCode() {
+    return Objects.hash(channelCredsConfig().type(), channelCredsConfig().data());
+  }
+
   /**
    * Configuration for channel credentials.
    */
@@ -44,5 +64,11 @@ public abstract class ConfiguredChannelCredentials {
      * Returns the type of the credentials.
      */
     String type();
+
+    /**
+     * Returns the configuration the credentials were built from, such as the value of a proto
+     * config or the text of a JSON config.
+     */
+    ByteString data();
   }
 }

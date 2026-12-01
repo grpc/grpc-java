@@ -20,13 +20,13 @@ import com.google.auth.oauth2.AccessToken;
 import com.google.auth.oauth2.OAuth2Credentials;
 import com.google.common.collect.ImmutableList;
 import com.google.protobuf.Any;
+import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.util.Durations;
 import io.envoyproxy.envoy.config.core.v3.GrpcService;
 import io.envoyproxy.envoy.extensions.grpc_service.call_credentials.access_token.v3.AccessTokenCredentials;
 import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.xds.v3.XdsCredentials;
 import io.grpc.CallCredentials;
-import io.grpc.CompositeCallCredentials;
 import io.grpc.InsecureChannelCredentials;
 import io.grpc.Metadata;
 import io.grpc.NameResolverRegistry;
@@ -36,6 +36,7 @@ import io.grpc.auth.MoreCallCredentials;
 import io.grpc.xds.client.AllowedGrpcServices;
 import io.grpc.xds.client.AllowedGrpcServices.AllowedGrpcService;
 import io.grpc.xds.client.Bootstrapper;
+import io.grpc.xds.client.ConfiguredCallCredentials;
 import io.grpc.xds.client.ConfiguredChannelCredentials;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.grpcservice.GrpcServiceParseException;
@@ -44,7 +45,6 @@ import io.grpc.xds.internal.grpcservice.HeaderValueValidationUtils;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
@@ -174,28 +174,22 @@ final class GrpcServiceConfigParser {
             "Untrusted xDS server & URI not found in allowed_grpc_services: " + targetUri);
       }
 
-      GrpcServiceConfig.GoogleGrpcConfig.Builder builder =
-          GrpcServiceConfig.GoogleGrpcConfig.builder().target(targetUri)
-              .configuredChannelCredentials(override.get().configuredChannelCredentials());
-      if (override.get().callCredentials().isPresent()) {
-        builder.callCredentials(override.get().callCredentials().get());
-      }
-      return builder.build();
+      return GrpcServiceConfig.GoogleGrpcConfig.builder().target(targetUri)
+          .configuredChannelCredentials(override.get().configuredChannelCredentials())
+          .configuredCallCredentials(override.get().configuredCallCredentials())
+          .build();
     }
 
     ConfiguredChannelCredentials channelCreds =
         extractChannelCredentials(googleGrpcProto.getChannelCredentialsPluginList());
 
-    Optional<CallCredentials> callCreds =
+    ImmutableList<ConfiguredCallCredentials> callCreds =
         extractCallCredentials(googleGrpcProto.getCallCredentialsPluginList());
 
-    GrpcServiceConfig.GoogleGrpcConfig.Builder builder =
-        GrpcServiceConfig.GoogleGrpcConfig.builder().target(googleGrpcProto.getTargetUri())
-            .configuredChannelCredentials(channelCreds);
-    if (callCreds.isPresent()) {
-      builder.callCredentials(callCreds.get());
-    }
-    return builder.build();
+    return GrpcServiceConfig.GoogleGrpcConfig.builder().target(googleGrpcProto.getTargetUri())
+        .configuredChannelCredentials(channelCreds)
+        .configuredCallCredentials(callCreds)
+        .build();
   }
 
   private static Optional<ConfiguredChannelCredentials> channelCredsFromProto(Any cred)
@@ -250,7 +244,7 @@ final class GrpcServiceConfigParser {
     throw new GrpcServiceParseException("No valid supported channel_credentials found");
   }
 
-  private static Optional<CallCredentials> callCredsFromProto(Any cred)
+  private static Optional<ConfiguredCallCredentials> callCredsFromProto(Any cred)
       throws GrpcServiceParseException {
     if (cred.is(AccessTokenCredentials.class)) {
       try {
@@ -258,9 +252,11 @@ final class GrpcServiceConfigParser {
         if (accessToken.getToken().isEmpty()) {
           throw new GrpcServiceParseException("Missing or empty access token in call credentials.");
         }
-        return Optional
-            .of(new SecurityAwareAccessTokenCredentials(MoreCallCredentials.from(OAuth2Credentials
-                .create(new AccessToken(accessToken.getToken(), new Date(Long.MAX_VALUE))))));
+        CallCredentials creds =
+            new SecurityAwareAccessTokenCredentials(MoreCallCredentials.from(OAuth2Credentials
+                .create(new AccessToken(accessToken.getToken(), new Date(Long.MAX_VALUE)))));
+        return Optional.of(
+            ConfiguredCallCredentials.create(creds, cred.getTypeUrl(), cred.getValue()));
       } catch (InvalidProtocolBufferException e) {
         throw new GrpcServiceParseException(
             "Failed to parse access token credentials: " + e.getMessage());
@@ -269,16 +265,16 @@ final class GrpcServiceConfigParser {
     return Optional.empty();
   }
 
-  private static Optional<CallCredentials> extractCallCredentials(List<Any> callCredentialPlugins)
-      throws GrpcServiceParseException {
-    List<CallCredentials> creds = new ArrayList<>();
+  private static ImmutableList<ConfiguredCallCredentials> extractCallCredentials(
+      List<Any> callCredentialPlugins) throws GrpcServiceParseException {
+    ImmutableList.Builder<ConfiguredCallCredentials> creds = ImmutableList.builder();
     for (Any cred : callCredentialPlugins) {
-      Optional<CallCredentials> parsed = callCredsFromProto(cred);
+      Optional<ConfiguredCallCredentials> parsed = callCredsFromProto(cred);
       if (parsed.isPresent()) {
         creds.add(parsed.get());
       }
     }
-    return creds.stream().reduce(CompositeCallCredentials::new);
+    return creds.build();
   }
 
   private static final class SecurityAwareAccessTokenCredentials extends CallCredentials {
@@ -313,6 +309,11 @@ final class GrpcServiceConfigParser {
     @Override
     public String type() {
       return type;
+    }
+
+    @Override
+    public ByteString data() {
+      return configProto.getValue();
     }
 
     Any configProto() {

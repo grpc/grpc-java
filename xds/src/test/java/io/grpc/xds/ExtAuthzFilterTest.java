@@ -243,7 +243,9 @@ public class ExtAuthzFilterTest {
         .configuredChannelCredentials(io.grpc.xds.client.ConfiguredChannelCredentials.create(
             mock(io.grpc.ChannelCredentials.class),
             mock(io.grpc.xds.client.ConfiguredChannelCredentials.ChannelCredsConfig.class)))
-        .callCredentials(fakeCallCreds)
+        .configuredCallCredentials(ImmutableList.of(
+            io.grpc.xds.client.ConfiguredCallCredentials.create(
+                fakeCallCreds, "fake_type", com.google.protobuf.ByteString.EMPTY)))
         .build();
     GrpcServiceConfig serviceConfig = GrpcServiceConfig.builder()
         .googleGrpc(googleGrpc)

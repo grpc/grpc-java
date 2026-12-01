@@ -18,9 +18,20 @@ package io.grpc.xds.internal.grpcservice;
 
 import com.google.auto.value.AutoValue;
 import com.google.common.collect.ImmutableList;
+import com.google.common.io.BaseEncoding;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.protobuf.ByteString;
 import io.grpc.CallCredentials;
+import io.grpc.CompositeCallCredentials;
+import io.grpc.xds.client.ConfiguredCallCredentials;
 import io.grpc.xds.client.ConfiguredChannelCredentials;
+import io.grpc.xds.client.ConfiguredChannelCredentials.ChannelCredsConfig;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 
@@ -31,6 +42,7 @@ import java.util.Optional;
  */
 @AutoValue
 public abstract class GrpcServiceConfig {
+  private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
 
   public static Builder builder() {
     return new AutoValue_GrpcServiceConfig.Builder();
@@ -41,6 +53,51 @@ public abstract class GrpcServiceConfig {
   public abstract Optional<Duration> timeout();
 
   public abstract ImmutableList<HeaderValue> initialMetadata();
+
+  /**
+   * Returns a string that identifies this config, for use as a map key. Two configs have the same
+   * key exactly when they are equal.
+   */
+  public String key() {
+    Map<String, Object> key = new LinkedHashMap<>();
+    key.put("target", googleGrpc().target());
+    ChannelCredsConfig channelCreds =
+        googleGrpc().configuredChannelCredentials().channelCredsConfig();
+    key.put("channelCredentials", credentialsKey(channelCreds.type(), channelCreds.data()));
+    List<Object> callCreds = new ArrayList<>();
+    for (ConfiguredCallCredentials creds : googleGrpc().configuredCallCredentials()) {
+      callCreds.add(credentialsKey(creds.type(), creds.data()));
+    }
+    key.put("callCredentials", callCreds);
+    if (timeout().isPresent()) {
+      key.put("timeout", timeout().get().toString());
+    }
+    List<Object> metadata = new ArrayList<>();
+    for (HeaderValue header : initialMetadata()) {
+      Map<String, String> entry = new LinkedHashMap<>();
+      entry.put("key", header.key());
+      if (header.value().isPresent()) {
+        entry.put("value", header.value().get());
+      }
+      if (header.rawValue().isPresent()) {
+        entry.put("rawValue", base64(header.rawValue().get()));
+      }
+      metadata.add(entry);
+    }
+    key.put("initialMetadata", metadata);
+    return GSON.toJson(key);
+  }
+
+  private static Map<String, String> credentialsKey(String type, ByteString data) {
+    Map<String, String> key = new LinkedHashMap<>();
+    key.put("type", type);
+    key.put("data", base64(data));
+    return key;
+  }
+
+  private static String base64(ByteString bytes) {
+    return BaseEncoding.base64().encode(bytes.toByteArray());
+  }
 
   @AutoValue.Builder
   public abstract static class Builder {
@@ -61,14 +118,22 @@ public abstract class GrpcServiceConfig {
   public abstract static class GoogleGrpcConfig {
 
     public static Builder builder() {
-      return new AutoValue_GrpcServiceConfig_GoogleGrpcConfig.Builder();
+      return new AutoValue_GrpcServiceConfig_GoogleGrpcConfig.Builder()
+          .configuredCallCredentials(ImmutableList.of());
     }
 
     public abstract String target();
 
     public abstract ConfiguredChannelCredentials configuredChannelCredentials();
 
-    public abstract Optional<CallCredentials> callCredentials();
+    public abstract ImmutableList<ConfiguredCallCredentials> configuredCallCredentials();
+
+    /** Returns the call credentials combined into one, or empty if there are none. */
+    public Optional<CallCredentials> callCredentials() {
+      return configuredCallCredentials().stream()
+          .map(ConfiguredCallCredentials::callCredentials)
+          .reduce(CompositeCallCredentials::new);
+    }
 
     @AutoValue.Builder
     public abstract static class Builder {
@@ -77,7 +142,8 @@ public abstract class GrpcServiceConfig {
       public abstract Builder configuredChannelCredentials(
           ConfiguredChannelCredentials channelCredentials);
 
-      public abstract Builder callCredentials(CallCredentials callCredentials);
+      public abstract Builder configuredCallCredentials(
+          ImmutableList<ConfiguredCallCredentials> callCredentials);
 
       public abstract GoogleGrpcConfig build();
     }
