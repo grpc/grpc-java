@@ -38,7 +38,6 @@ import io.grpc.xds.client.Bootstrapper.BootstrapInfo;
 import io.grpc.xds.client.Bootstrapper.ServerInfo;
 import io.grpc.xds.client.BootstrapperImpl;
 import io.grpc.xds.client.CommonBootstrapperTestUtils;
-import io.grpc.xds.client.ConfiguredChannelCredentials.ChannelCredsConfig;
 import io.grpc.xds.client.EnvoyProtoData.Node;
 import io.grpc.xds.client.Locality;
 import io.grpc.xds.client.XdsInitializationException;
@@ -135,9 +134,8 @@ public class GrpcBootstrapperImplTest {
     AllowedGrpcService service = allowed.services().get("dns:///foo.com:443");
     assertThat(service.configuredChannelCredentials().channelCredentials())
         .isInstanceOf(InsecureChannelCredentials.class);
-    ChannelCredsConfig credsConfig = service.configuredChannelCredentials().channelCredsConfig();
-    assertThat(credsConfig.type()).isEqualTo("insecure");
-    assertThat(credsConfig.data().toStringUtf8()).isEqualTo("{}");
+    assertThat(service.configuredChannelCredentials().type()).isEqualTo("insecure");
+    assertThat(service.configuredChannelCredentials().data().toStringUtf8()).isEqualTo("{}");
     assertThat(service.configuredCallCredentials()).isEmpty();
   }
 
@@ -183,7 +181,7 @@ public class GrpcBootstrapperImplTest {
     AllowedGrpcService service = allowedTlsService(credsConfig);
     AllowedGrpcService reorderedService = allowedTlsService(reorderedCredsConfig);
 
-    assertThat(service.configuredChannelCredentials().channelCredsConfig().data().toStringUtf8())
+    assertThat(service.configuredChannelCredentials().data().toStringUtf8())
         .isEqualTo("{\"a\":null,\"b\":[{\"c\":\"x=y\",\"d\":1.0}]}");
     assertThat(service).isEqualTo(reorderedService);
     assertThat(service.hashCode()).isEqualTo(reorderedService.hashCode());

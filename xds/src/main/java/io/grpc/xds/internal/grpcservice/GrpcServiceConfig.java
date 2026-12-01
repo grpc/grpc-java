@@ -27,7 +27,6 @@ import io.grpc.CallCredentials;
 import io.grpc.CompositeCallCredentials;
 import io.grpc.xds.client.ConfiguredCallCredentials;
 import io.grpc.xds.client.ConfiguredChannelCredentials;
-import io.grpc.xds.client.ConfiguredChannelCredentials.ChannelCredsConfig;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -64,8 +63,7 @@ public abstract class GrpcServiceConfig {
   public String key() {
     Map<String, Object> fields = new LinkedHashMap<>();
     fields.put("target", googleGrpc().target());
-    ChannelCredsConfig channelCreds =
-        googleGrpc().configuredChannelCredentials().channelCredsConfig();
+    ConfiguredChannelCredentials channelCreds = googleGrpc().configuredChannelCredentials();
     fields.put("channelCredentials", credentialsFields(channelCreds.type(), channelCreds.data()));
     List<Object> callCreds = new ArrayList<>();
     for (ConfiguredCallCredentials creds : googleGrpc().configuredCallCredentials()) {

@@ -20,7 +20,6 @@ import com.google.auth.oauth2.AccessToken;
 import com.google.auth.oauth2.OAuth2Credentials;
 import com.google.common.collect.ImmutableList;
 import com.google.protobuf.Any;
-import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.util.Durations;
 import io.envoyproxy.envoy.config.core.v3.GrpcService;
@@ -200,10 +199,10 @@ final class GrpcServiceConfigParser {
         case GOOGLE_DEFAULT_CREDENTIALS_TYPE_URL:
           return Optional
               .of(ConfiguredChannelCredentials.create(GoogleDefaultChannelCredentials.create(),
-                  new ProtoChannelCredsConfig(typeUrl, cred)));
+                  typeUrl, cred.toByteString()));
         case INSECURE_CREDENTIALS_TYPE_URL:
           return Optional.of(ConfiguredChannelCredentials.create(
-              InsecureChannelCredentials.create(), new ProtoChannelCredsConfig(typeUrl, cred)));
+              InsecureChannelCredentials.create(), typeUrl, cred.toByteString()));
         case XDS_CREDENTIALS_TYPE_URL:
           XdsCredentials xdsConfig = cred.unpack(XdsCredentials.class);
           Optional<ConfiguredChannelCredentials> fallbackCreds =
@@ -214,7 +213,7 @@ final class GrpcServiceConfigParser {
           }
           return Optional.of(ConfiguredChannelCredentials.create(
               XdsChannelCredentials.create(fallbackCreds.get().channelCredentials()),
-              new ProtoChannelCredsConfig(typeUrl, cred)));
+              typeUrl, cred.toByteString()));
         case LOCAL_CREDENTIALS_TYPE_URL:
           throw new GrpcServiceParseException(
               "LocalCredentials are not supported in grpc-java. "
@@ -293,49 +292,6 @@ final class GrpcServiceConfigParser {
       } else {
         applier.apply(new Metadata());
       }
-    }
-  }
-
-  static final class ProtoChannelCredsConfig
-      implements ConfiguredChannelCredentials.ChannelCredsConfig {
-    private final String type;
-    private final Any configProto;
-
-    ProtoChannelCredsConfig(String type, Any configProto) {
-      this.type = type;
-      this.configProto = configProto;
-    }
-
-    @Override
-    public String type() {
-      return type;
-    }
-
-    @Override
-    public ByteString data() {
-      return configProto.toByteString();
-    }
-
-    Any configProto() {
-      return configProto;
-    }
-
-    @Override
-    public boolean equals(Object o) {
-      if (this == o) {
-        return true;
-      }
-      if (o == null || getClass() != o.getClass()) {
-        return false;
-      }
-      ProtoChannelCredsConfig that = (ProtoChannelCredsConfig) o;
-      return java.util.Objects.equals(type, that.type)
-          && java.util.Objects.equals(configProto, that.configProto);
-    }
-
-    @Override
-    public int hashCode() {
-      return java.util.Objects.hash(type, configProto);
     }
   }
 

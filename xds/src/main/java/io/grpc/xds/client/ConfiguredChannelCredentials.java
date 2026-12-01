@@ -23,21 +23,31 @@ import io.grpc.Internal;
 import java.util.Objects;
 
 /**
- * Composition of {@link ChannelCredentials} and {@link ChannelCredsConfig}.
+ * Composition of {@link ChannelCredentials} and the configuration they were built from.
  *
- * <p>Instances are equal when their configs have the same type and data. The credentials are not
- * compared, since {@link ChannelCredentials} doesn't implement {@code equals()}.
+ * <p>Instances are equal when they have the same type and data. The credentials are not compared,
+ * since {@link ChannelCredentials} doesn't implement {@code equals()}.
  */
 @Internal
 @AutoValue
 public abstract class ConfiguredChannelCredentials {
   public abstract ChannelCredentials channelCredentials();
 
-  public abstract ChannelCredsConfig channelCredsConfig();
+  /**
+   * Returns the type of the credentials, such as the type URL of a proto config or the type name
+   * in a JSON config.
+   */
+  public abstract String type();
 
-  public static ConfiguredChannelCredentials create(ChannelCredentials creds,
-      ChannelCredsConfig config) {
-    return new AutoValue_ConfiguredChannelCredentials(creds, config);
+  /**
+   * Returns the configuration the credentials were built from, such as a serialized proto config
+   * or a JSON config with sorted keys. Equal configs must have equal data.
+   */
+  public abstract ByteString data();
+
+  public static ConfiguredChannelCredentials create(
+      ChannelCredentials creds, String type, ByteString data) {
+    return new AutoValue_ConfiguredChannelCredentials(creds, type, data);
   }
 
   @Override
@@ -48,30 +58,12 @@ public abstract class ConfiguredChannelCredentials {
     if (!(o instanceof ConfiguredChannelCredentials)) {
       return false;
     }
-    ChannelCredsConfig config = channelCredsConfig();
-    ChannelCredsConfig that = ((ConfiguredChannelCredentials) o).channelCredsConfig();
-    return config.type().equals(that.type()) && config.data().equals(that.data());
+    ConfiguredChannelCredentials that = (ConfiguredChannelCredentials) o;
+    return type().equals(that.type()) && data().equals(that.data());
   }
 
   @Override
   public final int hashCode() {
-    return Objects.hash(channelCredsConfig().type(), channelCredsConfig().data());
-  }
-
-  /**
-   * Configuration for channel credentials.
-   */
-  @Internal
-  public interface ChannelCredsConfig {
-    /**
-     * Returns the type of the credentials.
-     */
-    String type();
-
-    /**
-     * Returns the configuration the credentials were built from, such as a serialized proto config
-     * or a JSON config with sorted keys. Equal configs must have equal data.
-     */
-    ByteString data();
+    return Objects.hash(type(), data());
   }
 }

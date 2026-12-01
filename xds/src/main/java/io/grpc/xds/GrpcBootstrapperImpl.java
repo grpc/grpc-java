@@ -30,7 +30,6 @@ import io.grpc.xds.client.AllowedGrpcServices.AllowedGrpcService;
 import io.grpc.xds.client.BootstrapperImpl;
 import io.grpc.xds.client.ConfiguredCallCredentials;
 import io.grpc.xds.client.ConfiguredChannelCredentials;
-import io.grpc.xds.client.ConfiguredChannelCredentials.ChannelCredsConfig;
 import io.grpc.xds.client.XdsInitializationException;
 import io.grpc.xds.client.XdsLogger;
 import java.io.IOException;
@@ -46,6 +45,8 @@ class GrpcBootstrapperImpl extends BootstrapperImpl {
   private static final String BOOTSTRAP_PATH_SYS_PROPERTY = "io.grpc.xds.bootstrap";
   private static final String BOOTSTRAP_CONFIG_SYS_ENV_VAR = "GRPC_XDS_BOOTSTRAP_CONFIG";
   private static final String BOOTSTRAP_CONFIG_SYS_PROPERTY = "io.grpc.xds.bootstrapConfig";
+  private static final Gson GSON =
+      new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
   @VisibleForTesting
   String bootstrapPathFromEnvVar = System.getenv(BOOTSTRAP_PATH_SYS_ENV_VAR);
   @VisibleForTesting
@@ -172,7 +173,7 @@ class GrpcBootstrapperImpl extends BootstrapperImpl {
         if (creds == null) {
           return null;
         }
-        return ConfiguredChannelCredentials.create(creds, new JsonChannelCredsConfig(type, config));
+        return ConfiguredChannelCredentials.create(creds, type, canonicalJson(config));
       }
     }
     return null;
@@ -224,66 +225,31 @@ class GrpcBootstrapperImpl extends BootstrapperImpl {
     return ImmutableList.of();
   }
 
-  private static final class JsonChannelCredsConfig implements ChannelCredsConfig {
-    private static final Gson GSON =
-        new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
+  /** Returns the JSON config with sorted keys, so that equal configs have equal data. */
+  private static ByteString canonicalJson(Map<String, ?> config) {
+    return ByteString.copyFromUtf8(GSON.toJson(sortKeys(config)));
+  }
 
-    private final String type;
-    private final ByteString data;
-
-    JsonChannelCredsConfig(String type, Map<String, ?> config) {
-      this.type = type;
-      this.data = ByteString.copyFromUtf8(GSON.toJson(sortKeys(config)));
-    }
-
-    @Override
-    public String type() {
-      return type;
-    }
-
-    @Override
-    public ByteString data() {
-      return data;
-    }
-
-    @Override
-    public boolean equals(Object o) {
-      if (this == o) {
-        return true;
+  /**
+   * Returns a copy of the JSON value with the keys of every object sorted, so that configs
+   * differing only in key order serialize alike.
+   */
+  private static Object sortKeys(Object value) {
+    if (value instanceof Map) {
+      Map<String, Object> sorted = new TreeMap<>();
+      for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+        sorted.put((String) entry.getKey(), sortKeys(entry.getValue()));
       }
-      if (o == null || getClass() != o.getClass()) {
-        return false;
-      }
-      JsonChannelCredsConfig that = (JsonChannelCredsConfig) o;
-      return java.util.Objects.equals(type, that.type) && data.equals(that.data);
+      return sorted;
     }
-
-    @Override
-    public int hashCode() {
-      return java.util.Objects.hash(type, data);
-    }
-
-    /**
-     * Returns a copy of the JSON value with the keys of every object sorted, so that configs
-     * differing only in key order serialize alike.
-     */
-    private static Object sortKeys(Object value) {
-      if (value instanceof Map) {
-        Map<String, Object> sorted = new TreeMap<>();
-        for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
-          sorted.put((String) entry.getKey(), sortKeys(entry.getValue()));
-        }
-        return sorted;
+    if (value instanceof List) {
+      List<Object> elements = new ArrayList<>();
+      for (Object element : (List<?>) value) {
+        elements.add(sortKeys(element));
       }
-      if (value instanceof List) {
-        List<Object> elements = new ArrayList<>();
-        for (Object element : (List<?>) value) {
-          elements.add(sortKeys(element));
-        }
-        return elements;
-      }
-      return value;
+      return elements;
     }
+    return value;
   }
 
 }
