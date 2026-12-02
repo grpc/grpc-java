@@ -38,6 +38,7 @@ dependencies {
     implementation project(':grpc-core')
     implementation libraries.guava
     testImplementation project('::grpc-okhttp')
+    testImplementation testFixtures(project(':grpc-api'))
     testImplementation libraries.androidx.test.core
     testImplementation libraries.guava.testlib
     testImplementation libraries.junit

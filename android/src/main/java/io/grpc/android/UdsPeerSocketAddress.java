@@ -32,6 +32,10 @@ final class UdsPeerSocketAddress extends SocketAddress {
     this.pid = pid;
   }
 
+  int getUid() {
+    return uid;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (!(o instanceof UdsPeerSocketAddress)) {

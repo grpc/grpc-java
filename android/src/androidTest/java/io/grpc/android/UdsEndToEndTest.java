@@ -246,6 +246,35 @@ public final class UdsEndToEndTest {
         .doesNotContain("channelz_internal_error");
   }
 
+  @Test
+  public void uidInterceptor_excludingOwnUid_rpcFailsWithPermissionDenied() throws Exception {
+    String name = newAbstractName();
+    Server server =
+        newAbstractServerBuilder(name)
+            .addService(ECHO_SERVICE)
+            .intercept(UdsServerInterceptors.anyOfUids(Process.SHELL_UID, Process.ROOT_UID))
+            .build();
+    grpcCleanup.register(server.start());
+
+    StatusRuntimeException e =
+        assertThrows(
+            StatusRuntimeException.class, () -> echo(newAbstractChannel(name), "intruder"));
+    assertThat(e.getStatus().getCode()).isEqualTo(Code.PERMISSION_DENIED);
+  }
+
+  @Test
+  public void requireSameUidOrAdb_admitsThisApp() throws Exception {
+    String name = newAbstractName();
+    Server server =
+        newAbstractServerBuilder(name)
+            .addService(ECHO_SERVICE)
+            .intercept(UdsServerInterceptors.requireSameUidOrAdb())
+            .build();
+    grpcCleanup.register(server.start());
+
+    assertThat(echo(newAbstractChannel(name), "it's me")).isEqualTo("echo: it's me");
+  }
+
   /** A pass-through interceptor that hands every call to {@code observer} first. */
   private static ServerInterceptor capturingInterceptor(Consumer<ServerCall<?, ?>> observer) {
     return new ServerInterceptor() {

@@ -54,15 +54,27 @@ import javax.net.ServerSocketFactory;
  * listens on decides who can <em>reach</em> it, and application code (interceptors and services)
  * decides what each caller may <em>do</em>.
  *
- * <p>The transport is plaintext and does not yet expose the peer's identity, so without
- * application-level authentication whoever can connect can call every method.
+ * <p>Always install one of the {@link UdsServerInterceptors}, either on the whole server or on
+ * individual services:
+ *
+ * <pre>{@code
+ * Server server = UdsServerBuilder.forPath("my.app.service", Namespace.ABSTRACT)
+ *     .addService(new MyServiceImpl())
+ *     .intercept(UdsServerInterceptors.requireSameUid())
+ *     .build()
+ *     .start();
+ * }</pre>
+ *
+ * <p>Without one, the only protection is who Android allows to connect, which is hard for an
+ * application to know.
  *
  * <p>Who can connect to an abstract name is decided by the device's SELinux policy, not by this
  * class and not by file permissions. Android's <a
  * href="https://source.android.com/docs/security/app-sandbox">application sandbox</a> normally
  * keeps out apps running under a different uid, but the exceptions vary by Android version and
  * kind of app, so do not treat it as authorization. Anyone with an authorized {@code adb} host
- * connected to the device can also connect, using {@code adb forward}.
+ * connected to the device can also connect, using {@code adb forward} or, under a debuggable
+ * app's own uid, {@code adb shell run-as}.
  *
  * <p>Do not rely on a secret abstract name for access control either: who can list bound abstract
  * names varies by Android version and kind of process, {@code adb} can list them, and a hardcoded
@@ -76,7 +88,6 @@ import javax.net.ServerSocketFactory;
  * <p>An abstract name needs no cleanup, and {@code Server.start()} fails if the name is already in
  * use.
  */
-// TODO(jdcormie): Expose LocalSocket.getPeerCredentials() for caller authorization.
 @ExperimentalApi("A stopgap. Not intended to be stabilized")
 public final class UdsServerBuilder {
   @Nullable
