@@ -54,36 +54,22 @@ import javax.net.ServerSocketFactory;
  * listens on decides who can <em>reach</em> it, and application code (interceptors and services)
  * decides what each caller may <em>do</em>.
  *
- * <p>With {@link Namespace#ABSTRACT} the server listens on a name in Linux's abstract socket
- * namespace, which has no file permissions; who can reach it is decided by SELinux, which only
- * lets a process {@code connectto} a Unix stream socket whose owner has the same SELinux label as
- * itself (or is a trusted domain):
+ * <p>The transport is plaintext and does not yet expose the peer's identity, so without
+ * application-level authentication whoever can connect can call every method.
  *
- * <ul>
- *   <li><b>Android 9+, and the app hosting the server targets API 28+:</b> <b>no other app can
- *       connect</b> (unless it shares this app's uid), whatever that app targets, because each such
- *       app has its own label. The server is reachable by this app, by {@code adbd} on any build,
- *       and by privileged system processes.
- *   <li><b>Android 9+, and the app hosting the server targets API 27 or lower:</b> <b>other apps of
- *       the same Android user targeting API 27 or lower can connect</b>, because they share a
- *       per-user label; apps targeting API 28+ still cannot.
- *   <li><b>Android 8.1 or earlier:</b> <b>other apps running as the same Android user can
- *       connect</b>, because there are no per-app labels.
- * </ul>
+ * <p>Who can connect to an abstract name is decided by the device's SELinux policy, not by this
+ * class and not by file permissions. Android's <a
+ * href="https://source.android.com/docs/security/app-sandbox">application sandbox</a> normally
+ * keeps out apps running under a different uid, but the exceptions vary by Android version and
+ * kind of app, so do not treat it as authorization. Anyone with an authorized {@code adb} host
+ * connected to the device can also connect, using {@code adb forward}.
  *
- * <p>SELinux lets {@code adbd} connect to app sockets on every build, rooted or not. Once USB (or
- * wireless) debugging is on, anyone holding the device and a previously-authorized {@code adb}
- * host, or who can get the user to accept a new host's key, can run {@code adb forward tcp:PORT
- * localabstract:NAME} and call every method the server exposes (and for a debuggable app,
- * {@code adb shell run-as} can connect as the app itself). The server does not yet expose peer
- * identity, so serve nothing that anyone with debugging access (or, on the older tiers, another app
- * of the same user) may not see.
+ * <p>Do not rely on a secret abstract name for access control either: who can list bound abstract
+ * names varies by Android version and kind of process, {@code adb} can list them, and a hardcoded
+ * name is visible in the APK.
  *
- * <p>Do not rely on a secret abstract name to keep {@code adbd} (or, before Android 10, other apps)
- * out: {@code adb shell} can list bound abstract names from {@code /proc/net/unix} (as could any
- * app before Android 10), and a hardcoded name is visible in the APK.
- *
- * <p>{@link Namespace#RESERVED} is not supported.
+ * <p>Like a TCP port, nothing reserves an abstract name: another app can bind it first. A client
+ * cannot tell, because {@link UdsChannelBuilder} does not authenticate the server either.
  *
  * <h2>Lifecycle</h2>
  *
