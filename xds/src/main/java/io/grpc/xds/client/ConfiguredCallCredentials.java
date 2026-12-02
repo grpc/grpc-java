@@ -52,12 +52,18 @@ public final class ConfiguredCallCredentials {
     return callCredentials;
   }
 
-  /** Returns the type of the credentials, such as the type URL of a proto config. */
+  /**
+   * Returns the type of the credentials, such as the type URL of a proto config or the type name
+   * in a JSON config.
+   */
   public String type() {
     return type;
   }
 
-  /** Returns the configuration the credentials were built from, such as a serialized proto. */
+  /**
+   * Returns the configuration the credentials were built from, such as a serialized proto config
+   * or a JSON config with sorted keys. Equal configs must have equal data.
+   */
   public ByteString data() {
     return data;
   }

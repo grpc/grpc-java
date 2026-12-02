@@ -756,6 +756,16 @@ public class GrpcServiceConfigParserTest {
   }
 
   @Test
+  public void key_differsWhenCallCredentialsTypeDiffers() {
+    // Parsed call credentials all have the AccessTokenCredentials type, so build the configs.
+    GrpcServiceConfig config = configWithCallCredentialsType("type");
+    GrpcServiceConfig otherType = configWithCallCredentialsType("other_type");
+
+    assertThat(config).isNotEqualTo(otherType);
+    assertThat(config.key()).isNotEqualTo(otherType.key());
+  }
+
+  @Test
   public void parse_callCredentials_keepTheirConfig() throws GrpcServiceParseException {
     Any accessTokenCreds = fullGrpcService().getGoogleGrpc().getCallCredentialsPlugin(0);
 
@@ -869,6 +879,20 @@ public class GrpcServiceConfigParserTest {
       String type, Any config) {
     return ConfiguredChannelCredentials.create(
         InsecureChannelCredentials.create(), type, config.getValue());
+  }
+
+  private static GrpcServiceConfig configWithCallCredentialsType(String type) {
+    return GrpcServiceConfig.builder()
+        .googleGrpc(GrpcServiceConfig.GoogleGrpcConfig.builder()
+            .target("test_uri")
+            .configuredChannelCredentials(configuredChannelCredentials(
+                GrpcServiceConfigParser.INSECURE_CREDENTIALS_TYPE_URL,
+                Any.pack(InsecureCredentials.getDefaultInstance())))
+            .configuredCallCredentials(ImmutableList.of(ConfiguredCallCredentials.create(
+                Mockito.mock(CallCredentials.class), type, ByteString.copyFromUtf8("data"))))
+            .build())
+        .initialMetadata(ImmutableList.of())
+        .build();
   }
 
   static class RecordingMetadataApplier extends CallCredentials.MetadataApplier {
