@@ -931,7 +931,7 @@ public class NettyClientTransportTest {
           GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE, null /* user agent */, true /* keep alive */,
           TimeUnit.MILLISECONDS.toNanos(keepAliveTimeMillis),
           TimeUnit.MILLISECONDS.toNanos(keepAliveTimeoutMillis),
-          new ReflectiveChannelFactory<>(Utils.DEFAULT_CLIENT_CHANNEL_TYPE), epollGroup);
+          Utils.DEFAULT_CLIENT_CHANNEL_FACTORY, epollGroup);
 
       callMeMaybe(transport.start(clientTransportListener));
 
@@ -957,7 +957,7 @@ public class NettyClientTransportTest {
       NettyClientTransport transport = newTransport(newNegotiator(), DEFAULT_MAX_MESSAGE_SIZE,
           GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE, null /* user agent */, false /* keep alive */,
           keepAliveTimeNanos, keepAliveTimeNanos,
-          new ReflectiveChannelFactory<>(Utils.DEFAULT_CLIENT_CHANNEL_TYPE), epollGroup);
+          Utils.DEFAULT_CLIENT_CHANNEL_FACTORY, epollGroup);
 
       callMeMaybe(transport.start(clientTransportListener));
 

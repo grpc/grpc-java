@@ -216,13 +216,13 @@ public class UtilsTest {
   }
 
   @Test
-  public void defaultClientChannelType_whenEpollIsAvailable() {
+  public void defaultClientChannelFactory_whenEpollIsAvailable() {
     assume().that(Utils.isEpollAvailable()).isTrue();
 
-    Class<? extends Channel> clientChannelType = Utils.DEFAULT_CLIENT_CHANNEL_TYPE;
+    ChannelFactory<? extends Channel> channelFactory = Utils.DEFAULT_CLIENT_CHANNEL_FACTORY;
 
-    assertThat(clientChannelType.getName())
-        .isEqualTo("io.netty.channel.epoll.EpollSocketChannel");
+    assertThat(channelFactory.toString())
+        .isEqualTo("ReflectiveChannelFactory(EpollSocketChannel.class)");
   }
 
   @Test
