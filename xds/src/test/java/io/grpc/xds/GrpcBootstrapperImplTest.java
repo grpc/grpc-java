@@ -171,20 +171,13 @@ public class GrpcBootstrapperImplTest {
   }
 
   @Test
-  public void parseBootstrap_allowedGrpcServices_channelCredsDataIsCanonical()
+  public void parseBootstrap_allowedGrpcServices_channelCredsDataIsTheJsonConfig()
       throws XdsInitializationException {
-    Map<String, ?> credsConfig =
-        jsonObject("b", ImmutableList.of(jsonObject("d", 1.0, "c", "x=y")), "a", null);
-    Map<String, ?> reorderedCredsConfig =
-        jsonObject("a", null, "b", ImmutableList.of(jsonObject("c", "x=y", "d", 1.0)));
-
-    AllowedGrpcService service = allowedTlsService(credsConfig);
-    AllowedGrpcService reorderedService = allowedTlsService(reorderedCredsConfig);
+    AllowedGrpcService service = allowedTlsService(
+        jsonObject("b", ImmutableList.of(jsonObject("d", 1.0, "c", "x=y")), "a", null));
 
     assertThat(service.configuredChannelCredentials().data().toStringUtf8())
-        .isEqualTo("{\"a\":null,\"b\":[{\"c\":\"x=y\",\"d\":1.0}]}");
-    assertThat(service).isEqualTo(reorderedService);
-    assertThat(service.hashCode()).isEqualTo(reorderedService.hashCode());
+        .isEqualTo("{\"b\":[{\"d\":1.0,\"c\":\"x=y\"}],\"a\":null}");
   }
 
   @Test

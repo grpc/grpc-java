@@ -33,11 +33,9 @@ import io.grpc.xds.client.ConfiguredChannelCredentials;
 import io.grpc.xds.client.XdsInitializationException;
 import io.grpc.xds.client.XdsLogger;
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.TreeMap;
 import javax.annotation.Nullable;
 
 class GrpcBootstrapperImpl extends BootstrapperImpl {
@@ -173,7 +171,7 @@ class GrpcBootstrapperImpl extends BootstrapperImpl {
         if (creds == null) {
           return null;
         }
-        return ConfiguredChannelCredentials.create(creds, type, canonicalJson(config));
+        return ConfiguredChannelCredentials.create(creds, type, jsonData(config));
       }
     }
     return null;
@@ -225,31 +223,9 @@ class GrpcBootstrapperImpl extends BootstrapperImpl {
     return ImmutableList.of();
   }
 
-  /** Returns the JSON config with sorted keys, so that equal configs have equal data. */
-  private static ByteString canonicalJson(Map<String, ?> config) {
-    return ByteString.copyFromUtf8(GSON.toJson(sortKeys(config)));
-  }
-
-  /**
-   * Returns a copy of the JSON value with the keys of every object sorted, so that configs
-   * differing only in key order serialize alike.
-   */
-  private static Object sortKeys(Object value) {
-    if (value instanceof Map) {
-      Map<String, Object> sorted = new TreeMap<>();
-      for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
-        sorted.put((String) entry.getKey(), sortKeys(entry.getValue()));
-      }
-      return sorted;
-    }
-    if (value instanceof List) {
-      List<Object> elements = new ArrayList<>();
-      for (Object element : (List<?>) value) {
-        elements.add(sortKeys(element));
-      }
-      return elements;
-    }
-    return value;
+  /** Returns the JSON config as credentials data, in the config's own key order. */
+  private static ByteString jsonData(Map<String, ?> config) {
+    return ByteString.copyFromUtf8(GSON.toJson(config));
   }
 
 }

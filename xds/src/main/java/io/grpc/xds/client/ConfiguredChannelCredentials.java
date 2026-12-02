@@ -62,7 +62,7 @@ public final class ConfiguredChannelCredentials {
 
   /**
    * Returns the configuration the credentials were built from, such as a serialized proto config
-   * or a JSON config with sorted keys. Equal configs must have equal data.
+   * or a JSON config.
    */
   public ByteString data() {
     return data;
