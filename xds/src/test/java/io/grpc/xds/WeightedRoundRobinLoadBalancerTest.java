@@ -1167,7 +1167,7 @@ public class WeightedRoundRobinLoadBalancerTest {
   public void metrics() {
     // Give WRR some valid addresses to work with.
     Attributes attributesWithLocality = Attributes.newBuilder()
-        .set(WeightedTargetLoadBalancer.CHILD_NAME, locality)
+        .set(NameResolver.ATTR_LOCALITY, locality)
         .set(NameResolver.ATTR_BACKEND_SERVICE, backendService)
         .build();
     syncContext.execute(() -> wrr.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
