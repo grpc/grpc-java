@@ -23,6 +23,7 @@ import static io.grpc.ConnectivityState.READY;
 import static io.grpc.ConnectivityState.TRANSIENT_FAILURE;
 
 import com.google.common.base.MoreObjects;
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.net.HostAndPort;
 import com.google.common.net.InetAddresses;
@@ -294,12 +295,15 @@ final class EndpointMap {
 
   /**
    * Returns the hostname identifying {@code endpoint}. Falls back to the endpoint's first
-   * address when the hostname attribute from gRFC A81 is absent, per gRFC A119.
+   * address when the hostname attribute from gRFC A81 is absent, per gRFC A119, or empty, which
+   * is how xDS reports an endpoint without a hostname.
    */
   private static String hostnameOf(EquivalentAddressGroup endpoint) {
     String hostname =
         endpoint.getAttributes().get(InternalEquivalentAddressGroup.ATTR_ADDRESS_NAME);
-    return hostname != null ? hostname : addressName(endpoint.getAddresses().get(0));
+    return Strings.isNullOrEmpty(hostname)
+        ? addressName(endpoint.getAddresses().get(0))
+        : hostname;
   }
 
   /**

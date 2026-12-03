@@ -175,6 +175,19 @@ public class EndpointMapTest {
     assertThat(endpointMap.indexOf("my-svc.example.com:443")).isEqualTo(0);
   }
 
+  @Test
+  public void hostnameAttributeEmpty_treatedAsAbsent() {
+    // xDS gives endpoints without a hostname an empty one, which must not merge them into one.
+    endpointMap.updateEndpoints(
+        ImmutableList.of(
+            endpointWithHostname("1.2.3.4:80", ""), endpointWithHostname("5.6.7.8:80", "")),
+        Attributes.EMPTY);
+
+    assertThat(endpointMap.size()).isEqualTo(2);
+    assertThat(endpointMap.indexOf("1.2.3.4:80")).isEqualTo(0);
+    assertThat(endpointMap.indexOf("5.6.7.8:80")).isEqualTo(1);
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Child lifecycle across resolver updates
   // ---------------------------------------------------------------------------------------------
