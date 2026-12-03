@@ -12275,6 +12275,7 @@ public class ExternalProcessorClientInterceptorTest {
 
     final AtomicReference<ClientCall.Listener<ProcessingResponse>> capturedExtProcListener =
         new AtomicReference<>();
+    final AtomicInteger extProcReceivedRequestBodies = new AtomicInteger(0);
     ExternalProcessorGrpc.ExternalProcessorImplBase extProcImpl =
         new ExternalProcessorGrpc.ExternalProcessorImplBase() {
           @Override
@@ -12288,6 +12289,8 @@ public class ExternalProcessorClientInterceptorTest {
                   responseObserver.onNext(ProcessingResponse.newBuilder()
                       .setRequestHeaders(HeadersResponse.newBuilder().build())
                       .build());
+                } else if (request.hasRequestBody()) {
+                  extProcReceivedRequestBodies.incrementAndGet();
                 }
               }
 
@@ -12374,6 +12377,7 @@ public class ExternalProcessorClientInterceptorTest {
     assertThat(closeLatch1.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(closeStatus1.get().getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
     assertThat(serverReceivedMessages.get()).isEqualTo(0);
+    assertThat(extProcReceivedRequestBodies.get()).isEqualTo(1);
 
     // Part 2: Explicit cancel() (cancelCalled == true) raced with in-flight ServerWindowUpdate
     // and BodyResponse(end_of_stream = true)
@@ -12389,12 +12393,14 @@ public class ExternalProcessorClientInterceptorTest {
     call2.sendMessage(largeMsg);
     call2.sendMessage("buffered-msg-2");
     call2.halfClose();
+    assertThat(extProcReceivedRequestBodies.get()).isEqualTo(2);
     call2.cancel("User cancelled", null);
     assertThat(closeLatch2.await(5, TimeUnit.SECONDS)).isTrue();
 
     // Deliver in-flight ServerWindowUpdate (triggers drainPendingRequestBodyMessages ->
-    // internalHalfClose) and BodyResponse (triggers handleRequestBodyResponse ->
-    // proceedWithSendMessage and proceedWithHalfClose) after cancel()
+    // short-circuits without sending buffered message or half-close to ext_proc) and
+    // BodyResponse (triggers handleRequestBodyResponse -> proceedWithSendMessage and
+    // proceedWithHalfClose) after cancel().
     capturedExtProcListener.get().onMessage(ProcessingResponse.newBuilder()
         .setServerWindowUpdate(
             ProcessingResponse.ServerWindowUpdate.newBuilder()
@@ -12412,6 +12418,54 @@ public class ExternalProcessorClientInterceptorTest {
             .build())
         .build());
     assertThat(serverReceivedMessages.get()).isEqualTo(0);
+    assertThat(extProcReceivedRequestBodies.get()).isEqualTo(2);
+
+    // Part 3: Internal abort (aborted == true) via sendMessage IOException while ext_proc stream
+    // is still open, followed by ServerWindowUpdate: buffered request body must NOT be sent to
+    // ext_proc.
+    ExternalProcessor protoKeepExtProcOpen = createBaseProto(extProcServerName)
+        .setProcessingMode(ProcessingMode.newBuilder()
+            .setRequestHeaderMode(ProcessingMode.HeaderSendMode.SEND)
+            .setRequestBodyMode(ProcessingMode.BodySendMode.GRPC)
+            .setResponseHeaderMode(ProcessingMode.HeaderSendMode.SEND)
+            .setResponseTrailerMode(ProcessingMode.HeaderSendMode.SKIP)
+            .build())
+        .build();
+    ExternalProcessorFilterConfig keepOpenConfig =
+        provider.parseFilterConfig(Any.pack(protoKeepExtProcOpen), filterContext).config;
+    ExternalProcessorClientInterceptor keepOpenInterceptor =
+        new ExternalProcessorClientInterceptor(
+            keepOpenConfig, channelManager, scheduler, FAKE_CONTEXT);
+    CallOptions rawCallOptions =
+        callOptions.withOption(XdsNameResolver.AUTO_HOST_REWRITE_KEY, false);
+    ClientCall<InputStream, InputStream> rawCall3 =
+        (ClientCall<InputStream, InputStream>) (ClientCall<?, ?>)
+            keepOpenInterceptor.interceptCall(METHOD_SAY_HELLO, rawCallOptions, dataPlaneChannel);
+    rawCall3.start(new ClientCall.Listener<InputStream>() {}, new Metadata());
+    rawCall3.sendMessage(new ByteArrayInputStream(largeMsg.getBytes(StandardCharsets.UTF_8)));
+    rawCall3.sendMessage(
+        new ByteArrayInputStream("buffered-msg-3".getBytes(StandardCharsets.UTF_8)));
+    assertThat(extProcReceivedRequestBodies.get()).isEqualTo(3);
+
+    // Trigger IOException on next sendMessage -> cancelDownstream sets aborted = true while
+    // ext_proc stream remains open waiting for response headers.
+    rawCall3.sendMessage(new InputStream() {
+      @Override
+      public int read() throws IOException {
+        throw new IOException("Simulated stream read error");
+      }
+    });
+
+    // Deliver ServerWindowUpdate: drainPendingRequestBodyMessages must short-circuit and NOT
+    // send "buffered-msg-3" to ext_proc.
+    capturedExtProcListener.get().onMessage(ProcessingResponse.newBuilder()
+        .setServerWindowUpdate(
+            ProcessingResponse.ServerWindowUpdate.newBuilder()
+                .setWindowIncrementDownstreamToSidestream(131072)
+                .build())
+        .build());
+    assertThat(extProcReceivedRequestBodies.get()).isEqualTo(3);
+    rawCall3.cancel("Cleanup", null);
 
     channelManager.close();
   }

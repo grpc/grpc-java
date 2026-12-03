@@ -1077,6 +1077,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     @GuardedBy("streamLock")
     private void drainPendingRequestBodyMessages() {
+      if (isCancelledOrAborted()) {
+        return;
+      }
       while (downstreamToSidestreamWindow > 0 && !pendingRequestBodyMessages.isEmpty()) {
         ByteString body = pendingRequestBodyMessages.poll();
         sendRequestBodyToExtProc(body);
@@ -1116,7 +1119,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     }
 
     private void internalHalfClose() {
-      if (isCancelledOrAborted()) {
+      if (aborted.get()) {
         return;
       }
       if (appHalfClosed.compareAndSet(false, true)) {
