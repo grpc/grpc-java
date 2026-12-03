@@ -1202,6 +1202,7 @@ final class XdsNameResolver extends NameResolver {
 
         @Override
         public void start(Listener<RespT> responseListener, Metadata headers) {
+          checkNotCancelled();
           rawCall.start(createRawListener(method, responseListener), headers);
         }
 
@@ -1225,6 +1226,7 @@ final class XdsNameResolver extends NameResolver {
 
         @Override
         public void start(Listener<RespT> responseListener, Metadata headers) {
+          checkNotCancelled();
           rawCall.start(responseListener, headers);
         }
 
@@ -1248,11 +1250,13 @@ final class XdsNameResolver extends NameResolver {
 
         @Override
         public void start(Listener<RespT> responseListener, Metadata headers) {
+          checkNotCancelled();
           rawCall.start(createRawListener(method, responseListener), headers);
         }
 
         @Override
         public void sendMessage(ReqT message) {
+          checkNotCancelled();
           rawCall.sendMessage(message);
         }
       };
@@ -1287,15 +1291,19 @@ final class XdsNameResolver extends NameResolver {
     private abstract static class PartialForwardingClientCall<ReqT, RespT>
         extends ClientCall<ReqT, RespT> {
       private boolean aborted;
-      private boolean cancelCalled;
+      private volatile boolean cancelCalled;
 
       protected abstract ClientCall<?, ?> delegate();
+
+      protected void checkNotCancelled() {
+        checkState(!cancelCalled, "call was cancelled");
+      }
 
       protected void sendSerializedMessage(
           ClientCall<InputStream, ?> rawCall,
           MethodDescriptor<ReqT, ?> method,
           ReqT message) {
-        checkState(!cancelCalled, "call was cancelled");
+        checkNotCancelled();
         if (aborted) {
           return;
         }
@@ -1335,7 +1343,7 @@ final class XdsNameResolver extends NameResolver {
 
       @Override
       public void halfClose() {
-        checkState(!cancelCalled, "call was cancelled");
+        checkNotCancelled();
         if (aborted) {
           return;
         }
