@@ -941,7 +941,7 @@ public class NettyClientTransportTest {
       assertThat((double) transport.channel().config().getOption(tcpUserTimeoutOption))
           .isWithin(5.0).of((double) keepAliveTimeoutMillis);
     } finally {
-      epollGroup.shutdownGracefully();
+      Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP.close(epollGroup);
     }
   }
 
@@ -966,7 +966,7 @@ public class NettyClientTransportTest {
       // default TCP_USER_TIMEOUT=0 (use the system default)
       assertThat(transport.channel().config().getOption(tcpUserTimeoutOption)).isEqualTo(0);
     } finally {
-      epollGroup.shutdownGracefully();
+      Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP.close(epollGroup);
     }
   }
 

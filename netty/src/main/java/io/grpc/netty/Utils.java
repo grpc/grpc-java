@@ -34,6 +34,7 @@ import io.grpc.InternalMetadata;
 import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.internal.GrpcUtil;
+import io.grpc.internal.SharedResourceHolder;
 import io.grpc.internal.SharedResourceHolder.Resource;
 import io.grpc.internal.TransportTracer;
 import io.grpc.netty.GrpcHttp2HeadersUtils.GrpcHttp2InboundHeaders;
@@ -554,6 +555,8 @@ class Utils {
     }
   }
 
+  // Gets the instance through SharedResourceHolder, as this is a different key than the delegate,
+  // so that without Epoll the defaults keep sharing the NIO event loop groups.
   private static final class DeferredResource<T> implements Resource<T> {
     private final Supplier<Resource<T>> resource;
 
@@ -563,12 +566,12 @@ class Utils {
 
     @Override
     public T create() {
-      return resource.get().create();
+      return SharedResourceHolder.get(resource.get());
     }
 
     @Override
     public void close(T instance) {
-      resource.get().close(instance);
+      SharedResourceHolder.release(resource.get(), instance);
     }
 
     @Override
