@@ -142,8 +142,8 @@ public class ExtAuthzFilterTest {
     GrpcServiceConfig.GoogleGrpcConfig googleGrpc = GrpcServiceConfig.GoogleGrpcConfig.builder()
         .target("test-cluster")
         .configuredChannelCredentials(io.grpc.xds.client.ConfiguredChannelCredentials.create(
-            mock(io.grpc.ChannelCredentials.class),
-            mock(io.grpc.xds.client.ConfiguredChannelCredentials.ChannelCredsConfig.class)))
+            mock(io.grpc.ChannelCredentials.class), "fake_type",
+            com.google.protobuf.ByteString.EMPTY))
         .build();
 
     GrpcServiceConfig dummyServiceConfig = GrpcServiceConfig.builder()
@@ -178,8 +178,8 @@ public class ExtAuthzFilterTest {
     GrpcServiceConfig.GoogleGrpcConfig googleGrpc = GrpcServiceConfig.GoogleGrpcConfig.builder()
         .target("test-cluster")
         .configuredChannelCredentials(io.grpc.xds.client.ConfiguredChannelCredentials.create(
-            mock(io.grpc.ChannelCredentials.class),
-            mock(io.grpc.xds.client.ConfiguredChannelCredentials.ChannelCredsConfig.class)))
+            mock(io.grpc.ChannelCredentials.class), "fake_type",
+            com.google.protobuf.ByteString.EMPTY))
         .build();
     GrpcServiceConfig serviceConfigWithTimeout = GrpcServiceConfig.builder()
         .googleGrpc(googleGrpc)
@@ -241,9 +241,11 @@ public class ExtAuthzFilterTest {
     GrpcServiceConfig.GoogleGrpcConfig googleGrpc = GrpcServiceConfig.GoogleGrpcConfig.builder()
         .target("test-cluster")
         .configuredChannelCredentials(io.grpc.xds.client.ConfiguredChannelCredentials.create(
-            mock(io.grpc.ChannelCredentials.class),
-            mock(io.grpc.xds.client.ConfiguredChannelCredentials.ChannelCredsConfig.class)))
-        .callCredentials(fakeCallCreds)
+            mock(io.grpc.ChannelCredentials.class), "fake_type",
+            com.google.protobuf.ByteString.EMPTY))
+        .configuredCallCredentials(ImmutableList.of(
+            io.grpc.xds.client.ConfiguredCallCredentials.create(
+                fakeCallCreds, "fake_type", com.google.protobuf.ByteString.EMPTY)))
         .build();
     GrpcServiceConfig serviceConfig = GrpcServiceConfig.builder()
         .googleGrpc(googleGrpc)

@@ -24,6 +24,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
+import com.google.protobuf.ByteString;
 import io.envoyproxy.envoy.service.auth.v3.AuthorizationGrpc;
 import io.envoyproxy.envoy.service.auth.v3.CheckRequest;
 import io.envoyproxy.envoy.service.auth.v3.CheckResponse;
@@ -679,9 +680,7 @@ public class ExtAuthzClientCallTest {
             .target("test-cluster")
             .configuredChannelCredentials(
                 ConfiguredChannelCredentials.create(
-                    mock(ChannelCredentials.class),
-                    mock(ConfiguredChannelCredentials
-                        .ChannelCredsConfig.class)))
+                    mock(ChannelCredentials.class), "fake_type", ByteString.EMPTY))
             .build();
     GrpcServiceConfig grpcServiceConfig =
         GrpcServiceConfig.builder()
@@ -706,9 +705,7 @@ public class ExtAuthzClientCallTest {
             .target("test-cluster")
             .configuredChannelCredentials(
                 ConfiguredChannelCredentials.create(
-                    mock(ChannelCredentials.class),
-                    mock(ConfiguredChannelCredentials
-                        .ChannelCredsConfig.class)))
+                    mock(ChannelCredentials.class), "fake_type", ByteString.EMPTY))
             .build();
     GrpcServiceConfig grpcServiceConfig =
         GrpcServiceConfig.builder()

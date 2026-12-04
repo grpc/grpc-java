@@ -463,8 +463,7 @@ public class CheckRequestBuilderTest {
     GrpcServiceConfig.GoogleGrpcConfig googleGrpc = GrpcServiceConfig.GoogleGrpcConfig.builder()
         .target("test-cluster")
         .configuredChannelCredentials(ConfiguredChannelCredentials.create(
-            mock(ChannelCredentials.class),
-            mock(ConfiguredChannelCredentials.ChannelCredsConfig.class)))
+            mock(ChannelCredentials.class), "fake_type", ByteString.EMPTY))
         .build();
 
     GrpcServiceConfig dummyServiceConfig = GrpcServiceConfig.builder()
