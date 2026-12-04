@@ -179,7 +179,7 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
       handleNameResolutionError(unavailableStatus);
       return unavailableStatus;
     }
-    String locality = resolvedAddresses.getAttributes().get(WeightedTargetLoadBalancer.CHILD_NAME);
+    String locality = resolvedAddresses.getAttributes().get(NameResolver.ATTR_LOCALITY);
     if (locality != null) {
       this.locality = locality;
     } else {
