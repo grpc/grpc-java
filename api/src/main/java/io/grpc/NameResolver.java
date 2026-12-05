@@ -334,16 +334,6 @@ public abstract class NameResolver {
       Attributes.Key.create("io.grpc.NameResolver.ATTR_BACKEND_SERVICE");
 
   /**
-   * The locality of the addresses passed to a load balancing policy. The {@code weighted_target}
-   * policy sets it to each child's name, which under xDS is the locality. Absent when no {@code
-   * weighted_target} policy is above.
-   */
-  @Internal
-  @ResolutionResultAttr
-  public static final Attributes.Key<String> ATTR_LOCALITY =
-      Attributes.Key.create("io.grpc.NameResolver.ATTR_LOCALITY");
-
-  /**
    * Information that a {@link Factory} uses to create a {@link NameResolver}.
    *
    * <p>Args applicable to all {@link NameResolver}s are defined here using ordinary setters and

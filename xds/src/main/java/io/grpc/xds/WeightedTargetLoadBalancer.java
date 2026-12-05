@@ -26,8 +26,8 @@ import com.google.common.collect.ImmutableMap;
 import io.grpc.ConnectivityState;
 import io.grpc.InternalLogId;
 import io.grpc.LoadBalancer;
-import io.grpc.NameResolver;
 import io.grpc.Status;
+import io.grpc.internal.GrpcAttributes;
 import io.grpc.util.ForwardingLoadBalancerHelper;
 import io.grpc.util.GracefulSwitchLoadBalancer;
 import io.grpc.xds.WeightedRandomPicker.WeightedChildPicker;
@@ -91,7 +91,7 @@ final class WeightedTargetLoadBalancer extends LoadBalancer {
               .setAddresses(AddressFilter.filter(resolvedAddresses.getAddresses(), targetName))
               .setLoadBalancingPolicyConfig(targets.get(targetName).childConfig)
               .setAttributes(resolvedAddresses.getAttributes().toBuilder()
-                .set(NameResolver.ATTR_LOCALITY, targetName)
+                .set(GrpcAttributes.ATTR_LOCALITY, targetName)
                 .build())
               .build());
       if (!newStatus.isOk()) {

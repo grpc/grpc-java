@@ -70,6 +70,7 @@ import io.grpc.SynchronizationContext;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.internal.FakeClock;
+import io.grpc.internal.GrpcAttributes;
 import io.grpc.internal.TestUtils;
 import io.grpc.internal.testing.StreamRecorder;
 import io.grpc.protobuf.ProtoUtils;
@@ -1167,7 +1168,7 @@ public class WeightedRoundRobinLoadBalancerTest {
   public void metrics() {
     // Give WRR some valid addresses to work with.
     Attributes attributesWithLocality = Attributes.newBuilder()
-        .set(NameResolver.ATTR_LOCALITY, locality)
+        .set(GrpcAttributes.ATTR_LOCALITY, locality)
         .set(NameResolver.ATTR_BACKEND_SERVICE, backendService)
         .build();
     syncContext.execute(() -> wrr.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
