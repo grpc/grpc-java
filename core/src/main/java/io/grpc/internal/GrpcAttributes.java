@@ -19,7 +19,6 @@ package io.grpc.internal;
 import io.grpc.Attributes;
 import io.grpc.EquivalentAddressGroup;
 import io.grpc.Grpc;
-import io.grpc.NameResolver;
 import io.grpc.SecurityLevel;
 
 /**
@@ -51,7 +50,6 @@ public final class GrpcAttributes {
    * policy sets it to each child's name, which under xDS is the locality. Absent when no {@code
    * weighted_target} policy is above.
    */
-  @NameResolver.ResolutionResultAttr
   public static final Attributes.Key<String> ATTR_LOCALITY =
       Attributes.Key.create("io.grpc.internal.GrpcAttributes.locality");
 
