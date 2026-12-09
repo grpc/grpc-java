@@ -96,6 +96,7 @@ public class AutoShardingLoadBalancerTest {
   private static final String KEY_HEADER = "x-shard-key";
   private static final String OTHER_KEY_HEADER = "x-other-shard-key";
   private static final long ASSIGNMENT_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(10);
+  private static final long INITIAL_CONNECT_DELAY_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
   private static final long POLL_TIMEOUT_SECONDS = 5;
   private static final MethodDescriptor<Void, Void> METHOD = TestMethodDescriptors.voidMethod();
 
@@ -394,7 +395,7 @@ public class AutoShardingLoadBalancerTest {
     reportReady("a");
 
     // The previous client was closed with the endpoints, and its assignment dropped.
-    assertThat(currentState).isEqualTo(IDLE);
+    assertThat(currentState).isEqualTo(CONNECTING);
     PickResult queued = pick("k");
     assertThat(queued.getStatus().isOk()).isTrue();
     assertThat(queued.getSubchannel()).isNull();
@@ -634,33 +635,33 @@ public class AutoShardingLoadBalancerTest {
   public void beforeFirstAssignment_queuesRpcs() {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
 
-    // Unlike CONNECTING, IDLE keeps a parent priority policy from failing over while the
-    // sharding service is still answering.
-    assertThat(currentState).isEqualTo(IDLE);
+    // CONNECTING lets a parent priority policy fail over if the sharding service doesn't answer
+    // in time.
+    assertThat(currentState).isEqualTo(CONNECTING);
     PickResult result = pick("anything");
     assertThat(result.getSubchannel()).isNull();
     assertThat(result.getStatus().isOk()).isTrue();
   }
 
   @Test
-  public void beforeFirstAssignment_endpointReady_staysIdleAndKeepsQueuing() {
+  public void beforeFirstAssignment_endpointReady_staysConnectingAndKeepsQueuing() {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
     activate("a");
     reportReady("a");
 
     // A READY state with a picker that only queues would misdescribe the policy.
-    assertThat(currentState).isEqualTo(IDLE);
+    assertThat(currentState).isEqualTo(CONNECTING);
     assertThat(pick("k").getSubchannel()).isNull();
   }
 
   @Test
-  public void beforeFirstAssignment_endpointsFailing_staysIdleAndKeepsQueuing() {
+  public void beforeFirstAssignment_endpointsFailing_staysConnectingAndKeepsQueuing() {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
 
     reportTransientFailure("a");
     reportTransientFailure("b");
 
-    assertThat(currentState).isEqualTo(IDLE);
+    assertThat(currentState).isEqualTo(CONNECTING);
     assertThat(pick("k").getSubchannel()).isNull();
     assertThat(pick("k").getStatus().isOk()).isTrue();
   }
@@ -671,8 +672,9 @@ public class AutoShardingLoadBalancerTest {
 
     reportTransientFailure("a");
 
-    // The policy reports IDLE, not TRANSIENT_FAILURE, so there is nothing to recover from yet.
-    assertThat(currentState).isEqualTo(IDLE);
+    // The policy waits in CONNECTING, not TRANSIENT_FAILURE, so there is nothing to recover from
+    // yet.
+    assertThat(currentState).isEqualTo(CONNECTING);
     assertThat(pick("k").getSubchannel()).isNull();
     assertThat(activatedHostnames()).containsExactly("a");
   }
@@ -717,6 +719,8 @@ public class AutoShardingLoadBalancerTest {
     assertThat(fakeClock.numPendingTasks()).isEqualTo(1);
 
     deliverAssignment(1, slice("", "a"));
+    // Lets the initial connect timer run, leaving only the client's timers.
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
 
     assertThat(fakeClock.numPendingTasks()).isEqualTo(0);
   }
@@ -740,6 +744,8 @@ public class AutoShardingLoadBalancerTest {
   public void newChannel_restartsTheInitialAssignmentTimer() throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
     deliverAssignment(1, slice("", "a"));
+    // Lets the initial connect timer run, leaving only the client's timers.
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
     assertThat(fakeClock.numPendingTasks()).isEqualTo(0);
 
     deliverAddresses(config(OTHER_CHANNEL_FACTORY_KEY, true), "a");
@@ -766,6 +772,8 @@ public class AutoShardingLoadBalancerTest {
   public void changedTarget_restartsTheInitialAssignmentTimer() throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
     deliverAssignment(1, slice("", "a"));
+    // Lets the initial connect timer run, leaving only the client's timers.
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
 
     deliverAddresses(retargetedConfig("other-target"), "a");
 
@@ -998,9 +1006,13 @@ public class AutoShardingLoadBalancerTest {
   }
 
   @Test
-  public void allEndpointsIdle_reportsIdle() throws Exception {
+  public void allEndpointsIdle_afterTheInitialConnect_reportsIdle() throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
     deliverAssignment(1, slice("", "a"));
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+
+    // The connection the timer started goes idle again.
+    syncContext.execute(() -> childForHost("a").reportIdle());
 
     assertThat(currentState).isEqualTo(IDLE);
   }
@@ -1044,18 +1056,6 @@ public class AutoShardingLoadBalancerTest {
   }
 
   @Test
-  public void requestConnection_connectsNothing() throws Exception {
-    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
-
-    syncContext.execute(loadBalancer::requestConnection);
-    deliverAssignment(1, slice("", "a"));
-    syncContext.execute(loadBalancer::requestConnection);
-
-    // Connections are made by picks, and by the wake-up on child and resolver updates.
-    assertThat(childProvider.children).isEmpty();
-  }
-
-  @Test
   public void picksOnIdleEndpointTriggerConnection() throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
     deliverAssignment(1, slice("", "a"));
@@ -1068,8 +1068,202 @@ public class AutoShardingLoadBalancerTest {
   }
 
   // ---------------------------------------------------------------------------------------------
+  // Initial connection and requests to exit IDLE
+  // ---------------------------------------------------------------------------------------------
+
+  @Test
+  public void firstAssignment_reportsConnectingUntilTheInitialConnectTimerFires()
+      throws Exception {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    deliverAssignment(1, slice("", "a"), slice("m", "b"));
+
+    // All endpoints are IDLE, but IDLE would cancel a parent priority policy's failover timer.
+    assertThat(currentState).isEqualTo(CONNECTING);
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS - 1);
+    assertThat(activatedHostnames()).isEmpty();
+
+    fakeClock.forwardNanos(1);
+
+    assertThat(activatedHostnames()).containsExactly("a");
+    assertThat(currentState).isEqualTo(CONNECTING);
+  }
+
+  @Test
+  public void firstAssignment_pickConnectsBeforeTheTimer_cancelsIt() throws Exception {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    deliverAssignment(1, slice("", "a"), slice("m", "b"));
+
+    pick("z");
+    // With the timer gone, an all-IDLE aggregate is reported as IDLE again.
+    syncContext.execute(() -> childForHost("b").reportIdle());
+    assertThat(currentState).isEqualTo(IDLE);
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+
+    // The queued RPC connected its own endpoint, so the timer had nothing left to do.
+    assertThat(activatedHostnames()).containsExactly("b");
+  }
+
+  @Test
+  public void firstResultIsAnErrorWithFallback_startsTheInitialConnectTimer() {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
+    fakeClock.forwardNanos(ASSIGNMENT_TIMEOUT_NANOS);
+
+    assertThat(currentState).isEqualTo(CONNECTING);
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+    assertThat(activatedHostnames()).containsExactly("a");
+  }
+
+  @Test
+  public void firstResultIsAnErrorWithoutFallback_connectsNothing() {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, false), "a");
+    fakeClock.forwardNanos(ASSIGNMENT_TIMEOUT_NANOS);
+
+    assertThat(currentState).isEqualTo(TRANSIENT_FAILURE);
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+    assertThat(activatedHostnames()).isEmpty();
+  }
+
+  @Test
+  public void rejectedUpdate_cancelsTheInitialConnectTimer() throws Exception {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    deliverAssignment(1, slice("", "a"));
+
+    deliverWithoutChannelFactory(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+
+    assertThat(currentState).isEqualTo(TRANSIENT_FAILURE);
+    assertThat(activatedHostnames()).isEmpty();
+  }
+
+  @Test
+  public void errorWithoutFallback_cancelsTheInitialConnectTimer() throws Exception {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, false), "a", "b");
+    deliverAssignment(1, slice("", "a"));
+
+    // The new client fails right away, and its error replaces the assignment.
+    deliverAddresses(config(UNKNOWN_CHANNEL_FACTORY_KEY, false), "a", "b");
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+
+    assertThat(currentState).isEqualTo(TRANSIENT_FAILURE);
+    assertThat(activatedHostnames()).isEmpty();
+  }
+
+  @Test
+  public void requestConnection_beforeFirstResult_connectsWhenTheFirstResultArrives()
+      throws Exception {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+
+    syncContext.execute(loadBalancer::requestConnection);
+    assertThat(activatedHostnames()).isEmpty();
+    deliverAssignment(1, slice("", "a"), slice("m", "b"));
+
+    // No timer: the channel already asked to connect.
+    assertThat(activatedHostnames()).containsExactly("a");
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+    assertThat(activatedHostnames()).containsExactly("a");
+    assertThat(currentState).isEqualTo(CONNECTING);
+  }
+
+  @Test
+  public void requestConnection_beforeFirstResult_noIdleEndpoint_publishesThePicker()
+      throws Exception {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
+    reportReady("a");
+
+    syncContext.execute(loadBalancer::requestConnection);
+    deliverAssignment(1, slice("", "a"));
+
+    // Nothing to connect, so no endpoint will report: the picker is published right away.
+    assertThat(currentState).isEqualTo(READY);
+    assertThat(pickedHost(pick("k"))).isEqualTo("a");
+  }
+
+  @Test
+  public void requestConnection_whileTheInitialConnectTimerRuns_connectsAndCancelsIt()
+      throws Exception {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    deliverAssignment(1, slice("", "a"), slice("m", "b"));
+    // The endpoint has yet to report CONNECTING when the timer would fire.
+    childProvider.reportConnectingOnRequest = false;
+
+    syncContext.execute(loadBalancer::requestConnection);
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+
+    // One attempt, from the request: the timer was cancelled rather than adding another.
+    assertThat(activatedHostnames()).containsExactly("a");
+    assertThat(childForHost("a").requestConnectionCount).isEqualTo(1);
+  }
+
+  @Test
+  public void requestConnection_whenIdle_connectsARandomIdleEndpoint() throws Exception {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    deliverAssignment(1, slice("", "a"), slice("m", "b"));
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+    syncContext.execute(() -> childForHost("a").reportIdle());
+    assertThat(currentState).isEqualTo(IDLE);
+
+    syncContext.execute(loadBalancer::requestConnection);
+
+    assertThat(childForHost("a").requestConnectionCount).isEqualTo(2);
+  }
+
+  @Test
+  public void requestConnection_whenNotIdle_isIgnored() throws Exception {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    deliverAssignment(1, slice("", "a"), slice("m", "b"));
+    reportReady("a");
+
+    syncContext.execute(loadBalancer::requestConnection);
+
+    assertThat(currentState).isEqualTo(READY);
+    assertThat(activatedHostnames()).containsExactly("a");
+  }
+
+  @Test
+  public void rejectedUpdate_discardsARequestToExitIdle() throws Exception {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    // Takes the first client's stream, so that the assignment below reaches the second client.
+    currentServerStream();
+    syncContext.execute(loadBalancer::requestConnection);
+    deliverWithoutChannelFactory(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    deliverAssignment(1, slice("", "a"));
+
+    // The request did not survive the rejection, so the first result starts the timer instead.
+    assertThat(activatedHostnames()).isEmpty();
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+    assertThat(activatedHostnames()).containsExactly("a");
+  }
+
+  // ---------------------------------------------------------------------------------------------
   // Name resolution errors and shutdown
   // ---------------------------------------------------------------------------------------------
+
+  @Test
+  public void nameResolutionError_discardsARequestToExitIdle() throws Exception {
+    syncContext.execute(loadBalancer::requestConnection);
+    syncContext.execute(
+        () -> loadBalancer.handleNameResolutionError(Status.UNAVAILABLE.withDescription("boom")));
+
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    deliverAssignment(1, slice("", "a"));
+
+    // The request did not survive the TRANSIENT_FAILURE, so the first result starts the timer.
+    assertThat(activatedHostnames()).isEmpty();
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+    assertThat(activatedHostnames()).containsExactly("a");
+  }
+
+  @Test
+  public void shutdown_cancelsTheInitialConnectTimer() throws Exception {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
+    deliverAssignment(1, slice("", "a"));
+
+    syncContext.execute(loadBalancer::shutdown);
+
+    assertThat(fakeClock.numPendingTasks()).isEqualTo(0);
+  }
 
   @Test
   public void nameResolutionError_withKnownEndpoints_keepsServing() throws Exception {
@@ -1088,6 +1282,8 @@ public class AutoShardingLoadBalancerTest {
   public void nameResolutionError_whileIdleWithAnAssignment_keepsServing() throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
     deliverAssignment(1, slice("", "a"));
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+    syncContext.execute(() -> childForHost("a").reportIdle());
     assertThat(currentState).isEqualTo(IDLE);
 
     syncContext.execute(
@@ -1098,13 +1294,15 @@ public class AutoShardingLoadBalancerTest {
     assertThat(currentState).isEqualTo(IDLE);
     PickResult result = pick("k");
     assertThat(result.getStatus().isOk()).isTrue();
-    assertThat(childProvider.children).hasSize(1);
+    assertThat(childForHost("a").requestConnectionCount).isEqualTo(2);
   }
 
   @Test
   public void nameResolutionError_whileIdleInFallback_keepsServing() {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
     fakeClock.forwardNanos(ASSIGNMENT_TIMEOUT_NANOS);
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+    syncContext.execute(() -> childForHost("a").reportIdle());
     assertThat(currentState).isEqualTo(IDLE);
 
     syncContext.execute(
@@ -1112,7 +1310,7 @@ public class AutoShardingLoadBalancerTest {
 
     assertThat(currentState).isEqualTo(IDLE);
     assertThat(pick("k").getStatus().isOk()).isTrue();
-    assertThat(childProvider.children).hasSize(1);
+    assertThat(childForHost("a").requestConnectionCount).isEqualTo(2);
   }
 
   @Test
@@ -1163,14 +1361,14 @@ public class AutoShardingLoadBalancerTest {
     // The endpoints are neither READY nor IDLE, so only the initial assignment wait can be
     // holding these RPCs.
     reportTransientFailure("a");
-    assertThat(currentState).isEqualTo(IDLE);
+    assertThat(currentState).isEqualTo(CONNECTING);
 
     syncContext.execute(
         () -> loadBalancer.handleNameResolutionError(Status.UNAVAILABLE.withDescription("boom")));
 
     // gRFC A119 holds RPCs until the initial assignment timer fires; a failed refresh of
     // endpoints we already have must not cut that short.
-    assertThat(currentState).isEqualTo(IDLE);
+    assertThat(currentState).isEqualTo(CONNECTING);
     assertThat(pick("k").getStatus().isOk()).isTrue();
     assertThat(pick("k").getSubchannel()).isNull();
   }
@@ -1648,6 +1846,9 @@ public class AutoShardingLoadBalancerTest {
   private static final class FakeChildProvider extends LoadBalancerProvider {
     final List<FakeChild> children = new ArrayList<>();
 
+    /** Whether a child reports CONNECTING as soon as it is asked to connect. */
+    boolean reportConnectingOnRequest = true;
+
     @Override
     public boolean isAvailable() {
       return true;
@@ -1665,7 +1866,7 @@ public class AutoShardingLoadBalancerTest {
 
     @Override
     public LoadBalancer newLoadBalancer(Helper childHelper) {
-      FakeChild child = new FakeChild(childHelper);
+      FakeChild child = new FakeChild(childHelper, this);
       children.add(child);
       return child;
     }
@@ -1674,13 +1875,15 @@ public class AutoShardingLoadBalancerTest {
   /** Stands in for {@code pick_first}, reporting CONNECTING as soon as it is asked to connect. */
   private static final class FakeChild extends LoadBalancer {
     private final Helper helper;
+    private final FakeChildProvider provider;
     final Subchannel subchannel = mock(Subchannel.class);
     @Nullable String hostname;
     int requestConnectionCount;
     boolean shutdown;
 
-    FakeChild(Helper helper) {
+    FakeChild(Helper helper, FakeChildProvider provider) {
       this.helper = helper;
+      this.provider = provider;
     }
 
     @Override
@@ -1700,7 +1903,9 @@ public class AutoShardingLoadBalancerTest {
     @Override
     public void requestConnection() {
       requestConnectionCount++;
-      helper.updateBalancingState(CONNECTING, new FixedResultPicker(PickResult.withNoResult()));
+      if (provider.reportConnectingOnRequest) {
+        helper.updateBalancingState(CONNECTING, new FixedResultPicker(PickResult.withNoResult()));
+      }
     }
 
     @Override
@@ -1711,6 +1916,10 @@ public class AutoShardingLoadBalancerTest {
     void reportReady() {
       helper.updateBalancingState(READY, new FixedResultPicker(PickResult.withSubchannel(
           subchannel)));
+    }
+
+    void reportIdle() {
+      helper.updateBalancingState(IDLE, new FixedResultPicker(PickResult.withNoResult()));
     }
 
     void reportTransientFailure() {

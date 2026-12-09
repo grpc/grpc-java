@@ -17,6 +17,7 @@
 package io.grpc.autosharding;
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static io.grpc.ConnectivityState.CONNECTING;
 import static io.grpc.ConnectivityState.IDLE;
 import static io.grpc.ConnectivityState.READY;
 import static io.grpc.ConnectivityState.TRANSIENT_FAILURE;
@@ -38,6 +39,7 @@ import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusOr;
 import io.grpc.SynchronizationContext;
+import io.grpc.SynchronizationContext.ScheduledHandle;
 import io.grpc.internal.BackoffPolicy;
 import io.grpc.internal.ExponentialBackoffPolicy;
 import io.grpc.internal.GrpcAttributes;
@@ -46,6 +48,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.annotation.Nullable;
@@ -56,8 +59,13 @@ import javax.annotation.Nullable;
  * sharding service. See gRFC A119.
  *
  * <p>Until its {@link AutoshardingClient} reports an assignment or an error, the policy queues
- * RPCs and reports IDLE. After an error, RPCs go to any resolved endpoint or fail, depending on
- * {@code enable_fallback}.
+ * RPCs and reports CONNECTING. After an error, RPCs go to any resolved endpoint or fail, depending
+ * on {@code enable_fallback}.
+ *
+ * <p>Endpoints are connected lazily, by picks, so all of them are IDLE when the first result
+ * arrives. For up to 500 ms after that, the policy reports CONNECTING rather than IDLE, which
+ * would cancel a parent {@code priority} policy's failover timer, so that queued RPCs get a chance
+ * to connect the endpoints they are routed to. See gRFC A119, "Initial Connection Behavior".
  *
  * <h3>Threading model</h3>
  *
@@ -78,6 +86,9 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
       new FixedResultPicker(
           PickResult.withNoResult(
               "autosharding_assignment_pending", "Waiting for initial sharding assignment"));
+
+  /** How long the first usable result leaves queued RPCs to connect endpoints, before one is. */
+  private static final long INITIAL_CONNECT_DELAY_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
 
   private final Helper helper;
   private final SynchronizationContext syncContext;
@@ -120,6 +131,21 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
    * changes; null only before the first update.
    */
   @Nullable private SliceMap sliceMap;
+
+  /**
+   * Runs from the first usable result until an endpoint leaves IDLE. While it runs, the policy
+   * reports CONNECTING instead of IDLE. Null when not running.
+   */
+  @Nullable private ScheduledHandle initialConnectTimer;
+
+  /**
+   * Whether the channel asked to exit IDLE before the first result, in which case the first
+   * usable result connects an endpoint at once.
+   */
+  private boolean seenExitIdle;
+
+  /** The state most recently reported to the channel. Requests to exit IDLE depend on it. */
+  @Nullable private ConnectivityState currentState;
 
   private boolean shutdown;
 
@@ -240,7 +266,8 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
       // No update is in effect, so there is nothing to serve with. As after a rejected update,
       // RPCs fail with the error until an update is accepted.
       resolverError = failure;
-      helper.updateBalancingState(
+      clearInitialConnect();
+      updateBalancingState(
           TRANSIENT_FAILURE, new FixedResultPicker(PickResult.withError(failure)));
       return;
     }
@@ -249,7 +276,8 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
       return;
     }
     // Not serving, so the resolver's error names the cause better than the endpoints' errors.
-    helper.updateBalancingState(
+    clearInitialConnect();
+    updateBalancingState(
         TRANSIENT_FAILURE, new FixedResultPicker(PickResult.withError(failure)));
   }
 
@@ -267,10 +295,25 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
     return state == READY || state == IDLE;
   }
 
+  /**
+   * Handles a request to exit IDLE as gRFC A119 specifies. Before the first result, the request
+   * is remembered, and the first usable result connects an endpoint at once. While the initial
+   * connect timer runs, an endpoint is connected now instead. After IDLE was reported, a random
+   * IDLE endpoint is connected. Otherwise the request is ignored.
+   */
   @Override
   public void requestConnection() {
-    // Nothing to do: picks connect the endpoint they choose, and child and resolver updates wake
-    // one when needed.
+    if (shutdown) {
+      return;
+    }
+    if (assignmentOrError == null) {
+      seenExitIdle = true;
+    } else if (initialConnectTimer != null) {
+      cancelInitialConnectTimer();
+      endpointMap.connectToRandomIdleEndpoint();
+    } else if (currentState == IDLE) {
+      endpointMap.connectToRandomIdleEndpoint();
+    }
   }
 
   @Override
@@ -279,6 +322,7 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
       return;
     }
     shutdown = true;
+    cancelInitialConnectTimer();
     closeShardingConnection();
 
     endpointMap.shutdown();
@@ -354,8 +398,7 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
       if (shutdown) {
         return;
       }
-      assignmentOrError = StatusOr.fromValue(newAssignment);
-      rebuildSliceMapAndPublish();
+      handleResult(StatusOr.fromValue(newAssignment));
     }
 
     @Override
@@ -369,8 +412,7 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
           Level.WARNING,
           "No assignment from the sharding service; proceeding {0} fallback: {1}",
           new Object[] {config != null && config.isFallbackEnabled() ? "with" : "without", error});
-      assignmentOrError = StatusOr.fromStatus(error);
-      rebuildSliceMapAndPublish();
+      handleResult(StatusOr.fromStatus(error));
     }
   }
 
@@ -383,8 +425,26 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
     publishPicker();
   }
 
-  private void rebuildSliceMapAndPublish() {
+  /**
+   * Applies a result from the current client. The first usable one, an assignment or an error
+   * with fallback enabled, starts the initial connect timer, or connects an endpoint at once if
+   * the channel already asked to exit IDLE.
+   */
+  private void handleResult(StatusOr<Assignment> result) {
+    boolean firstResult = assignmentOrError == null;
+    assignmentOrError = result;
     sliceMap = buildSliceMap();
+    if (firstResult && (result.hasValue() || config.isFallbackEnabled())) {
+      if (!seenExitIdle) {
+        startInitialConnectTimer();
+      } else {
+        seenExitIdle = false;
+        if (endpointMap.connectToRandomIdleEndpoint()) {
+          // The endpoint's report publishes the picker; publishing now would report IDLE.
+          return;
+        }
+      }
+    }
     publishPicker();
   }
 
@@ -428,27 +488,75 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
       return;
     }
     if (assignmentOrError == null) {
-      // RPCs are queued until a client reports, so the state is IDLE whatever the endpoints
-      // report. Reporting CONNECTING instead would keep a parent priority policy's failover
-      // timer running while the sharding service answers.
-      helper.updateBalancingState(IDLE, ASSIGNMENT_PENDING_PICKER);
+      // RPCs are queued until a client reports. CONNECTING, unlike IDLE, lets a parent priority
+      // policy fail over if the sharding service doesn't answer in time.
+      updateBalancingState(CONNECTING, ASSIGNMENT_PENDING_PICKER);
       return;
     }
     if (!assignmentOrError.hasValue() && !config.isFallbackEnabled()) {
       // No endpoint can be picked, so there is nothing to connect for either.
-      helper.updateBalancingState(
+      clearInitialConnect();
+      updateBalancingState(
           TRANSIENT_FAILURE,
           new FixedResultPicker(PickResult.withError(assignmentOrError.getStatus())));
       return;
     }
-    helper.updateBalancingState(
-        endpointMap.aggregateConnectivityState(),
+    ConnectivityState aggregate = endpointMap.aggregateConnectivityState();
+    SubchannelPicker picker =
         new AutoShardingPicker(
             sliceMap,
             endpointMap.toPickerEndpoints(),
             config.isFallbackEnabled(),
-            config.getKeyHeader()));
+            config.getKeyHeader());
+    if (initialConnectTimer != null) {
+      if (aggregate == IDLE) {
+        // Queued RPCs have until the timer fires to connect the endpoints they are routed to.
+        updateBalancingState(CONNECTING, picker);
+        return;
+      }
+      // An endpoint has left IDLE, typically because a pick connected it.
+      cancelInitialConnectTimer();
+    }
+    updateBalancingState(aggregate, picker);
     endpointMap.maybeWakeUpIdleEndpoint();
+  }
+
+  private void startInitialConnectTimer() {
+    if (initialConnectTimer == null) {
+      initialConnectTimer =
+          syncContext.schedule(
+              this::onInitialConnectTimer,
+              INITIAL_CONNECT_DELAY_NANOS,
+              TimeUnit.NANOSECONDS,
+              timeService);
+    }
+  }
+
+  /** No queued RPC connected an endpoint in time, so one is connected now. */
+  private void onInitialConnectTimer() {
+    initialConnectTimer = null;
+    endpointMap.connectToRandomIdleEndpoint();
+  }
+
+  private void cancelInitialConnectTimer() {
+    if (initialConnectTimer != null) {
+      initialConnectTimer.cancel();
+      initialConnectTimer = null;
+    }
+  }
+
+  /**
+   * Called when reporting TRANSIENT_FAILURE: a parent priority policy has then stopped its
+   * failover timer, so reporting IDLE later is harmless.
+   */
+  private void clearInitialConnect() {
+    seenExitIdle = false;
+    cancelInitialConnectTimer();
+  }
+
+  private void updateBalancingState(ConnectivityState state, SubchannelPicker picker) {
+    currentState = state;
+    helper.updateBalancingState(state, picker);
   }
 
   @VisibleForTesting
@@ -464,10 +572,11 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
    */
   private Status rejectUpdate(String description) {
     resolverError = Status.UNAVAILABLE.withDescription(description);
+    clearInitialConnect();
     closeShardingConnection();
     assignmentOrError = null;
     sliceMap = buildSliceMap();
-    helper.updateBalancingState(
+    updateBalancingState(
         TRANSIENT_FAILURE, new FixedResultPicker(PickResult.withError(resolverError)));
     return resolverError;
   }

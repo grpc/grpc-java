@@ -481,6 +481,33 @@ public class EndpointMapTest {
     assertThat(stateAt(1)).isEqualTo(IDLE);
   }
 
+  @Test
+  public void connectToRandomIdleEndpoint_aggregateIdle_stillConnects() {
+    setUpStates(IDLE, IDLE);
+
+    assertThat(endpointMap.connectToRandomIdleEndpoint()).isTrue();
+
+    assertThat(randomBounds).containsExactly(2);
+    assertThat(stateAt(0)).isEqualTo(IDLE);
+    assertThat(stateAt(1)).isEqualTo(CONNECTING);
+  }
+
+  @Test
+  public void connectToRandomIdleEndpoint_somethingAlreadyConnecting_doesNothing() {
+    setUpStates(CONNECTING, IDLE);
+
+    assertThat(endpointMap.connectToRandomIdleEndpoint()).isFalse();
+
+    assertThat(stateAt(1)).isEqualTo(IDLE);
+  }
+
+  @Test
+  public void connectToRandomIdleEndpoint_noIdleEndpoint_doesNothing() {
+    setUpStates(READY, TRANSIENT_FAILURE);
+
+    assertThat(endpointMap.connectToRandomIdleEndpoint()).isFalse();
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Shutdown
   // ---------------------------------------------------------------------------------------------

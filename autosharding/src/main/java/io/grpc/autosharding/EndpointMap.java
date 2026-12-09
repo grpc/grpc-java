@@ -270,26 +270,36 @@ final class EndpointMap {
    *
    * <p>Because this policy only connects in response to picks, such an aggregated state could
    * otherwise persist with nothing in flight to resolve it, so gRFC A119 has the policy nudge a
-   * single endpoint. Picking it at random spreads the load when many clients connect at once. An
-   * IDLE or READY aggregate is left alone, which keeps the policy lazy.
+   * single endpoint. An IDLE or READY aggregate is left alone, which keeps the policy lazy.
    */
   void maybeWakeUpIdleEndpoint() {
     ConnectivityState aggregate = aggregateConnectivityState();
-    if (aggregate != CONNECTING && aggregate != TRANSIENT_FAILURE) {
-      return;
+    if (aggregate == CONNECTING || aggregate == TRANSIENT_FAILURE) {
+      connectToRandomIdleEndpoint();
     }
+  }
+
+  /**
+   * Starts connecting on a random IDLE endpoint, unless an endpoint is already CONNECTING.
+   * Picking at random spreads the load when many clients connect at once.
+   *
+   * @return whether a connection attempt was requested
+   */
+  boolean connectToRandomIdleEndpoint() {
     List<EndpointHolder> idle = new ArrayList<>();
     for (EndpointHolder holder : holders) {
       if (holder.state == CONNECTING) {
-        return;
+        return false;
       }
       if (holder.state == IDLE) {
         idle.add(holder);
       }
     }
-    if (!idle.isEmpty()) {
-      idle.get(random.nextInt(idle.size())).requestConnection();
+    if (idle.isEmpty()) {
+      return false;
     }
+    idle.get(random.nextInt(idle.size())).requestConnection();
+    return true;
   }
 
   /** Shuts down every child load balancer and empties the map. Idempotent. */
