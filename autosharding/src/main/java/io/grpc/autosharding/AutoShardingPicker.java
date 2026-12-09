@@ -28,8 +28,6 @@ import io.grpc.LoadBalancer.SubchannelPicker;
 import io.grpc.Metadata;
 import io.grpc.Status;
 import java.util.List;
-import java.util.concurrent.ThreadLocalRandom;
-import javax.annotation.concurrent.ThreadSafe;
 
 /**
  * Routes each RPC to an endpoint of the slice covering its sharding key. With fallback enabled,
@@ -37,15 +35,6 @@ import javax.annotation.concurrent.ThreadSafe;
  * usable endpoint. A slice that the server assigned no endpoints fails the RPC either way.
  */
 final class AutoShardingPicker extends SubchannelPicker {
-  @ThreadSafe
-  @FunctionalInterface
-  interface ThreadSafeRandom {
-    int nextInt(int bound);
-  }
-
-  private static final ThreadSafeRandom DEFAULT_RANDOM =
-      bound -> ThreadLocalRandom.current().nextInt(bound);
-
   private static final InternalMetadata.TrustedAsciiMarshaller<byte[]> RAW_ASCII_MARSHALLER =
       new InternalMetadata.TrustedAsciiMarshaller<byte[]>() {
         @Override
@@ -85,7 +74,7 @@ final class AutoShardingPicker extends SubchannelPicker {
       List<PickerEndpoint> endpoints,
       boolean fallbackEnabled,
       Metadata.Key<byte[]> keyHeader) {
-    this(sliceMap, endpoints, fallbackEnabled, keyHeader, DEFAULT_RANDOM);
+    this(sliceMap, endpoints, fallbackEnabled, keyHeader, ThreadSafeRandom.DEFAULT);
   }
 
   @VisibleForTesting

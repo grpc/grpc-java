@@ -127,6 +127,7 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
     this(
         helper,
         LoadBalancerRegistry.getDefaultRegistry().getProvider("pick_first"),
+        ThreadSafeRandom.DEFAULT,
         new ExponentialBackoffPolicy.Provider(),
         GrpcUtil.STOPWATCH_SUPPLIER,
         UUID.randomUUID().toString());
@@ -138,11 +139,13 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
    * @param childProvider provides the per-endpoint child load balancer, {@code pick_first} in
    *     production. {@link EndpointMap} takes care of deferring its instantiation, so this must
    *     not be wrapped in a {@link io.grpc.util.LazyLoadBalancer.Factory} by the caller
+   * @param random picks which IDLE endpoint to connect when the policy connects one on its own
    */
   @VisibleForTesting
   AutoShardingLoadBalancer(
       Helper helper,
       LoadBalancerProvider childProvider,
+      ThreadSafeRandom random,
       BackoffPolicy.Provider backoffPolicyProvider,
       Supplier<Stopwatch> stopwatchSupplier,
       String clientUuid) {
@@ -153,7 +156,8 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
     this.backoffPolicyProvider = checkNotNull(backoffPolicyProvider, "backoffPolicyProvider");
     this.stopwatchSupplier = checkNotNull(stopwatchSupplier, "stopwatchSupplier");
     this.clientUuid = checkNotNull(clientUuid, "clientUuid");
-    this.endpointMap = new EndpointMap(helper, this.childProvider, this::onChildStateUpdate);
+    this.endpointMap =
+        new EndpointMap(helper, this.childProvider, random, this::onChildStateUpdate);
   }
 
   @Override

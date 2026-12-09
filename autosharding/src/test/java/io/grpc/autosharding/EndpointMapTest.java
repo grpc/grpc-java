@@ -60,12 +60,23 @@ public class EndpointMapTest {
   private final FakeChildProvider childProvider = new FakeChildProvider();
   private final List<Integer> stateUpdates = new ArrayList<>();
 
+  /** The bounds the map draws random numbers with; each draw picks the last candidate. */
+  private final List<Integer> randomBounds = new ArrayList<>();
+
   private EndpointMap endpointMap;
 
   @Before
   public void setUp() {
     when(helper.getSynchronizationContext()).thenReturn(syncContext);
-    endpointMap = new EndpointMap(helper, childProvider, () -> stateUpdates.add(1));
+    endpointMap =
+        new EndpointMap(
+            helper,
+            childProvider,
+            bound -> {
+              randomBounds.add(bound);
+              return bound - 1;
+            },
+            () -> stateUpdates.add(1));
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -418,13 +429,15 @@ public class EndpointMapTest {
   // ---------------------------------------------------------------------------------------------
 
   @Test
-  public void maybeWakeUpIdleEndpoint_connectsLowestIndexedIdleEndpoint() {
+  public void maybeWakeUpIdleEndpoint_connectsARandomIdleEndpoint() {
     setUpStates(TRANSIENT_FAILURE, IDLE, IDLE);
 
     endpointMap.maybeWakeUpIdleEndpoint();
 
-    assertThat(stateAt(1)).isEqualTo(CONNECTING);
-    assertThat(stateAt(2)).isEqualTo(IDLE);
+    // The two IDLE endpoints are the candidates, and the test's random picks the last of them.
+    assertThat(randomBounds).containsExactly(2);
+    assertThat(stateAt(1)).isEqualTo(IDLE);
+    assertThat(stateAt(2)).isEqualTo(CONNECTING);
   }
 
   @Test

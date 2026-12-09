@@ -78,6 +78,7 @@ final class EndpointMap {
 
   private final Helper helper;
   private final LoadBalancerProvider childProvider;
+  private final ThreadSafeRandom random;
   private final Runnable childStateListener;
 
   // The endpoints, in index order: an endpoint's index is its position here, never stored.
@@ -103,13 +104,19 @@ final class EndpointMap {
    * @param childProvider provides the per-endpoint child load balancer, normally {@code
    *     pick_first}. It is wrapped in a {@link LazyLoadBalancer} here, so a child is not created
    *     until it is first asked to connect
+   * @param random picks which IDLE endpoint to connect when the policy connects one on its own
    * @param childStateListener run after a child reports a new connectivity state or picker.
    *     Invoked on the synchronization context, never during {@link #updateEndpoints} or after
    *     {@link #shutdown}
    */
-  EndpointMap(Helper helper, LoadBalancerProvider childProvider, Runnable childStateListener) {
+  EndpointMap(
+      Helper helper,
+      LoadBalancerProvider childProvider,
+      ThreadSafeRandom random,
+      Runnable childStateListener) {
     this.helper = checkNotNull(helper, "helper");
     this.childProvider = checkNotNull(childProvider, "childProvider");
+    this.random = checkNotNull(random, "random");
     this.childStateListener = checkNotNull(childStateListener, "childStateListener");
   }
 
@@ -257,30 +264,31 @@ final class EndpointMap {
   }
 
   /**
-   * Starts connecting on one IDLE endpoint if the aggregated state is CONNECTING or
+   * Starts connecting on a random IDLE endpoint if the aggregated state is CONNECTING or
    * TRANSIENT_FAILURE and no endpoint is already CONNECTING; otherwise does nothing, so it can be
    * called after every child state update and resolver update.
    *
    * <p>Because this policy only connects in response to picks, such an aggregated state could
    * otherwise persist with nothing in flight to resolve it, so gRFC A119 has the policy nudge a
-   * single endpoint. An IDLE or READY aggregate is left alone, which keeps the policy lazy.
+   * single endpoint. Picking it at random spreads the load when many clients connect at once. An
+   * IDLE or READY aggregate is left alone, which keeps the policy lazy.
    */
   void maybeWakeUpIdleEndpoint() {
     ConnectivityState aggregate = aggregateConnectivityState();
     if (aggregate != CONNECTING && aggregate != TRANSIENT_FAILURE) {
       return;
     }
-    EndpointHolder firstIdle = null;
+    List<EndpointHolder> idle = new ArrayList<>();
     for (EndpointHolder holder : holders) {
       if (holder.state == CONNECTING) {
         return;
       }
-      if (firstIdle == null && holder.state == IDLE) {
-        firstIdle = holder;
+      if (holder.state == IDLE) {
+        idle.add(holder);
       }
     }
-    if (firstIdle != null) {
-      firstIdle.requestConnection();
+    if (!idle.isEmpty()) {
+      idle.get(random.nextInt(idle.size())).requestConnection();
     }
   }
 

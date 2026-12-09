@@ -148,6 +148,8 @@ public class AutoShardingLoadBalancerTest {
         new AutoShardingLoadBalancer(
             helper,
             childProvider,
+            // The first IDLE endpoint is the one connected on the policy's own initiative.
+            bound -> 0,
             () -> () -> TimeUnit.SECONDS.toNanos(1),
             fakeClock.getStopwatchSupplier(),
             "client-uuid");
