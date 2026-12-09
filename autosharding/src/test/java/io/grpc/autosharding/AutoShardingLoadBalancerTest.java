@@ -482,7 +482,7 @@ public class AutoShardingLoadBalancerTest {
   }
 
   @Test
-  public void missingKeyHeader_failsPickEvenWithFallback() throws Exception {
+  public void missingKeyHeader_dropsPickEvenWithFallback() throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
     deliverAssignment(1, slice("", "a"), slice("m", "b"));
     reportReady("a");
@@ -490,8 +490,8 @@ public class AutoShardingLoadBalancerTest {
 
     PickResult result = pick(OTHER_KEY_HEADER, "z");
 
-    assertThat(result.isDrop()).isFalse();
-    assertThat(result.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(result.isDrop()).isTrue();
+    assertThat(result.getStatus().getCode()).isEqualTo(Status.Code.INTERNAL);
     assertThat(result.getStatus().getDescription()).contains(KEY_HEADER);
   }
 
@@ -849,7 +849,7 @@ public class AutoShardingLoadBalancerTest {
   }
 
   @Test
-  public void sliceAssignedNoEndpoints_fallbackEnabled_dropsPicks() throws Exception {
+  public void sliceAssignedNoEndpoints_fallbackEnabled_failsPicks() throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
     reportReady("a");
     StreamObserver<WatchShardingAssignmentResponse> serverStream = currentServerStream();
@@ -874,7 +874,7 @@ public class AutoShardingLoadBalancerTest {
     assertThat(pickedHost(pick("alpha"))).isEqualTo("a");
     // The server assigned ["m", inf) nothing on purpose, so it does not fall back.
     PickResult result = pick("zulu");
-    assertThat(result.isDrop()).isTrue();
+    assertThat(result.isDrop()).isFalse();
     assertThat(result.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
   }
 

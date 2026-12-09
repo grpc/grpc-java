@@ -271,7 +271,7 @@ public class AutoShardingPickerTest {
   }
 
   @Test
-  public void pick_keyHeaderRepeated_routesByTheFirstValue() {
+  public void pick_keyHeaderRepeated_routesByTheValuesJoinedWithCommas() {
     PickResult fromEndpoint0 = PickResult.withError(Status.UNAVAILABLE.withDescription("ep0"));
     PickResult fromEndpoint1 = PickResult.withError(Status.UNAVAILABLE.withDescription("ep1"));
     PickerEndpoint ep0 = new PickerEndpoint(
@@ -281,7 +281,7 @@ public class AutoShardingPickerTest {
     SliceEntry s0 = new SliceEntry(
         "".getBytes(StandardCharsets.UTF_8), Collections.singletonList(0));
     SliceEntry s1 = new SliceEntry(
-        "m".getBytes(StandardCharsets.UTF_8), Collections.singletonList(1));
+        "a,".getBytes(StandardCharsets.UTF_8), Collections.singletonList(1));
     AutoShardingPicker picker = new AutoShardingPicker(
         new SliceMap(Arrays.asList(s0, s1), Arrays.asList(0, 1)),
         Arrays.asList(ep0, ep1),
@@ -293,12 +293,37 @@ public class AutoShardingPickerTest {
     headers.put(key, "a");
     headers.put(key, "z");
 
-    // The first value routes: "a" falls in the first slice, "z" in the second.
-    assertThat(picker.pickSubchannel(createArgs(headers))).isSameInstanceAs(fromEndpoint0);
+    // "a,z" falls in the second slice; the first value alone, "a", would fall in the first.
+    assertThat(picker.pickSubchannel(createArgs(headers))).isSameInstanceAs(fromEndpoint1);
   }
 
   @Test
-  public void pick_missingKeyHeader_failsWithoutConnecting() {
+  public void pick_binaryKeyHeaderRepeated_joinsTheDecodedValuesWithCommas() {
+    PickResult fromEndpoint0 = PickResult.withError(Status.UNAVAILABLE.withDescription("ep0"));
+    PickResult fromEndpoint1 = PickResult.withError(Status.UNAVAILABLE.withDescription("ep1"));
+    PickerEndpoint ep0 = new PickerEndpoint(
+        ConnectivityState.READY, new FakePicker(fromEndpoint0), NOOP_EXIT_IDLER);
+    PickerEndpoint ep1 = new PickerEndpoint(
+        ConnectivityState.READY, new FakePicker(fromEndpoint1), NOOP_EXIT_IDLER);
+    SliceEntry s0 = new SliceEntry(new byte[0], Collections.singletonList(0));
+    SliceEntry s1 = new SliceEntry(new byte[] {0x01, ','}, Collections.singletonList(1));
+    AutoShardingPicker picker = new AutoShardingPicker(
+        new SliceMap(Arrays.asList(s0, s1), Arrays.asList(0, 1)),
+        Arrays.asList(ep0, ep1),
+        false,
+        AutoShardingPicker.createKeyHeader("slice-key-bin"));
+
+    Metadata headers = new Metadata();
+    Metadata.Key<byte[]> key = Metadata.Key.of("slice-key-bin", Metadata.BINARY_BYTE_MARSHALLER);
+    headers.put(key, new byte[] {0x01});
+    headers.put(key, new byte[] {0x02});
+
+    // {0x01, ',', 0x02} falls in the second slice; {0x01} alone would fall in the first.
+    assertThat(picker.pickSubchannel(createArgs(headers))).isSameInstanceAs(fromEndpoint1);
+  }
+
+  @Test
+  public void pick_missingKeyHeader_dropsWithoutConnecting() {
     AtomicInteger connectCalls = new AtomicInteger(0);
     PickerEndpoint ep0 = new PickerEndpoint(
         ConnectivityState.IDLE,
@@ -318,9 +343,9 @@ public class AutoShardingPickerTest {
 
     PickResult result = picker.pickSubchannel(createArgs(new Metadata()));
 
-    // wait-for-ready RPCs keep waiting.
-    assertThat(result.isDrop()).isFalse();
-    assertThat(result.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    // A drop, so that wait-for-ready RPCs fail too: waiting would not supply the key.
+    assertThat(result.isDrop()).isTrue();
+    assertThat(result.getStatus().getCode()).isEqualTo(Status.Code.INTERNAL);
     assertThat(result.getStatus().getDescription()).contains("x-slice-key");
     assertThat(connectCalls.get()).isEqualTo(0);
   }
@@ -375,7 +400,7 @@ public class AutoShardingPickerTest {
   }
 
   @Test
-  public void pick_fallbackDisabledSlice_fallbackEnabled_dropsInsteadOfFallingBack() {
+  public void pick_fallbackDisabledSlice_fallbackEnabled_failsInsteadOfFallingBack() {
     PickerEndpoint ep0 = new PickerEndpoint(
         ConnectivityState.READY, new FakePicker(PickResult.withNoResult()), NOOP_EXIT_IDLER);
     SliceEntry slice = new SliceEntry(
@@ -390,14 +415,14 @@ public class AutoShardingPickerTest {
         AutoShardingPicker.createKeyHeader("x-key"));
 
     PickResult result = picker.pickSubchannel(createArgs(keyed("x-key")));
-    // A drop, so that wait-for-ready RPCs fail too rather than wait.
-    assertThat(result.isDrop()).isTrue();
+    // Not a drop: a later assignment may give the slice endpoints, so wait-for-ready RPCs wait.
+    assertThat(result.isDrop()).isFalse();
     assertThat(result.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
     assertThat(result.getStatus().getDescription()).contains("fallback disabled");
   }
 
   @Test
-  public void pick_fallbackDisabledSlice_fallbackDisabled_drops() {
+  public void pick_fallbackDisabledSlice_fallbackDisabled_fails() {
     SliceEntry slice = new SliceEntry(
         "".getBytes(StandardCharsets.UTF_8), Collections.emptyList(), true);
     SliceMap sliceMap = new SliceMap(
@@ -410,7 +435,8 @@ public class AutoShardingPickerTest {
         AutoShardingPicker.createKeyHeader("x-key"));
 
     PickResult result = picker.pickSubchannel(createArgs(keyed("x-key")));
-    assertThat(result.isDrop()).isTrue();
+    assertThat(result.isDrop()).isFalse();
+    assertThat(result.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
   }
 
   @Test

@@ -27,7 +27,10 @@ import io.grpc.LoadBalancer.PickSubchannelArgs;
 import io.grpc.LoadBalancer.SubchannelPicker;
 import io.grpc.Metadata;
 import io.grpc.Status;
+import java.io.ByteArrayOutputStream;
+import java.util.Iterator;
 import java.util.List;
+import javax.annotation.Nullable;
 
 /**
  * Routes each RPC to an endpoint of the slice covering its sharding key. With fallback enabled,
@@ -124,14 +127,11 @@ final class AutoShardingPicker extends SubchannelPicker {
 
   @Override
   public PickResult pickSubchannel(PickSubchannelArgs args) {
-    // The first value if the header was sent more than once; get() would return the last.
-    Iterable<byte[]> keys = args.getHeaders().getAll(keyHeader);
-    byte[] key = keys == null ? null : keys.iterator().next();
+    byte[] key = keyOf(args.getHeaders());
     if (key == null) {
-      // wait-for-ready RPCs keep waiting for a picker
-      // that can route them, and the others fail.
-      return PickResult.withError(
-          Status.UNAVAILABLE.withDescription(
+      // A drop, so that wait-for-ready RPCs fail too: waiting would not supply the key.
+      return PickResult.withDrop(
+          Status.INTERNAL.withDescription(
               "autosharding: request is missing the '" + keyHeader.name() + "' key header"));
     }
     int sliceIdx = sliceMap.lookup(key);
@@ -149,9 +149,9 @@ final class AutoShardingPicker extends SubchannelPicker {
 
     SliceMap.SliceEntry sliceEntry = sliceMap.getSlices().get(sliceIdx);
     if (sliceEntry.isFallbackDisabled()) {
-      // A drop, so that wait-for-ready RPCs fail too instead of waiting on a range that the
-      // server has deliberately left unassigned.
-      return PickResult.withDrop(
+      // Not a drop: a later assignment may give the slice endpoints, so wait-for-ready RPCs wait
+      // for it.
+      return PickResult.withError(
           Status.UNAVAILABLE.withDescription(
               "autosharding: matching slice has fallback disabled by the sharding server"
                   + " (no endpoints assigned)"));
@@ -164,6 +164,31 @@ final class AutoShardingPicker extends SubchannelPicker {
 
     return pickFromEndpointIndices(
         sliceEntry.getEndpoints(), args, "No valid endpoints in slice and fallback disabled");
+  }
+
+  /**
+   * Returns the sharding key in {@code headers}, or null if the key header is absent. The values
+   * of a header sent more than once are joined with {@code ','}, per gRFC A119.
+   */
+  @Nullable
+  private byte[] keyOf(Metadata headers) {
+    Iterable<byte[]> values = headers.getAll(keyHeader);
+    if (values == null) {
+      return null;
+    }
+    Iterator<byte[]> it = values.iterator();
+    byte[] first = it.next();
+    if (!it.hasNext()) {
+      return first;
+    }
+    ByteArrayOutputStream joined = new ByteArrayOutputStream();
+    joined.write(first, 0, first.length);
+    while (it.hasNext()) {
+      byte[] value = it.next();
+      joined.write(',');
+      joined.write(value, 0, value.length);
+    }
+    return joined.toByteArray();
   }
 
   private PickResult pickFromEndpointIndices(
