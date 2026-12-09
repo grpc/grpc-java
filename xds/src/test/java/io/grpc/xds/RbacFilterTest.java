@@ -228,6 +228,68 @@ public class RbacFilterTest {
   }
 
   @Test
+  public void headerParser_mixedCaseDisallowedHeaderNames() {
+    List<Permission> anyPermission = Arrays.asList(Permission.newBuilder().setAny(true).build());
+    List<Principal> anyPrincipal = Arrays.asList(Principal.newBuilder().setAny(true).build());
+
+    HeaderMatcher grpcPermissionHeader = HeaderMatcher.newBuilder()
+        .setName("GRPC-Timeout")
+        .setStringMatch(StringMatcher.newBuilder().setExact("10S").build())
+        .build();
+    ConfigOrError<RbacConfig> result = parse(
+        Arrays.asList(Permission.newBuilder().setHeader(grpcPermissionHeader).build()),
+        anyPrincipal);
+    assertThat(result.errorDetail).contains("[grpc-] prefixed header name is not allowed.");
+
+    HeaderMatcher grpcPrincipalHeader = HeaderMatcher.newBuilder()
+        .setName("Grpc-Status")
+        .setStringMatch(StringMatcher.newBuilder().setExact("0").build())
+        .build();
+    result = parseOverride(
+        anyPermission,
+        Arrays.asList(Principal.newBuilder().setHeader(grpcPrincipalHeader).build()));
+    assertThat(result.errorDetail).contains("[grpc-] prefixed header name is not allowed.");
+
+    HeaderMatcher schemePermissionHeader = HeaderMatcher.newBuilder()
+        .setName(":Scheme")
+        .setStringMatch(StringMatcher.newBuilder().setExact("http").build())
+        .build();
+    result = parse(
+        Arrays.asList(Permission.newBuilder().setHeader(schemePermissionHeader).build()),
+        anyPrincipal);
+    assertThat(result.errorDetail).contains("header name [:scheme] is not allowed.");
+
+    HeaderMatcher schemePrincipalHeader = HeaderMatcher.newBuilder()
+        .setName(":SCHEME")
+        .setStringMatch(StringMatcher.newBuilder().setExact("http").build())
+        .build();
+    result = parseOverride(
+        anyPermission,
+        Arrays.asList(Principal.newBuilder().setHeader(schemePrincipalHeader).build()));
+    assertThat(result.errorDetail).contains("header name [:scheme] is not allowed.");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void headerParser_mixedCaseHeaderName() {
+    HeaderMatcher headerMatcher = HeaderMatcher.newBuilder()
+        .setName("X-Role")
+        .setStringMatch(StringMatcher.newBuilder().setExact("blocked").build())
+        .build();
+    List<Permission> permissionList = Arrays.asList(
+        Permission.newBuilder().setHeader(headerMatcher).build());
+    List<Principal> principalList = Arrays.asList(
+        Principal.newBuilder().setAny(true).build());
+    ConfigOrError<RbacConfig> result = parse(permissionList, principalList);
+    assertThat(result.errorDetail).isNull();
+    ServerCall<Void, Void> serverCall = mock(ServerCall.class);
+    GrpcAuthorizationEngine engine =
+        new GrpcAuthorizationEngine(result.config.authConfig());
+    AuthDecision decision = engine.evaluate(metadata("x-role", "blocked"), serverCall);
+    assertThat(decision.decision()).isEqualTo(GrpcAuthorizationEngine.Action.DENY);
+  }
+
+  @Test
   @SuppressWarnings("unchecked")
   public void compositeRules() {
     MetadataMatcher metadataMatcher = MetadataMatcher.newBuilder().build();

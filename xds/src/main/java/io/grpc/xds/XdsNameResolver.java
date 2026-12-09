@@ -22,7 +22,6 @@ import static com.google.common.base.Preconditions.checkState;
 import static io.grpc.xds.client.Bootstrapper.XDSTP_SCHEME;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Joiner;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -580,7 +579,7 @@ final class XdsNameResolver extends NameResolver {
       for (HashPolicy policy : hashPolicies) {
         Long newHash = null;
         if (policy.type() == HashPolicy.Type.HEADER) {
-          String value = getHeaderValue(headers, policy.headerName());
+          String value = RoutingUtils.getHeaderValue(headers, policy.headerName());
           if (value != null) {
             if (policy.regEx() != null && policy.regExSubstitution() != null) {
               value = policy.regEx().matcher(value).replaceAll(policy.regExSubstitution());
@@ -629,24 +628,6 @@ final class XdsNameResolver extends NameResolver {
         return next.newCall(method, callOptions);
       }
     };
-  }
-
-  @Nullable
-  private static String getHeaderValue(Metadata headers, String headerName) {
-    if (headerName.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
-      return null;
-    }
-    if (headerName.equals("content-type")) {
-      return "application/grpc";
-    }
-    Metadata.Key<String> key;
-    try {
-      key = Metadata.Key.of(headerName, Metadata.ASCII_STRING_MARSHALLER);
-    } catch (IllegalArgumentException e) {
-      return null;
-    }
-    Iterable<String> values = headers.getAll(key);
-    return values == null ? null : Joiner.on(",").join(values);
   }
 
   private static String prefixedClusterName(String name) {
