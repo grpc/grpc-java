@@ -533,27 +533,31 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             if (response.getRequestDrainRequests()
                 && currentProcessingMode.getRequestBodyMode()
                     == ProcessingMode.BodySendMode.GRPC) {
-              if (!requestEosSent.get()
-                  && !requestDrainComplete.get()
-                  && requestDraining.compareAndSet(false, true)) {
-                sendToExtProc(ProcessingRequest.newBuilder()
-                    .setRequestBody(HttpBody.newBuilder()
-                        .setDrainComplete(true)
-                        .build())
-                    .build());
+              synchronized (streamLock) {
+                if (!requestEosSent.get()
+                    && !requestDrainComplete.get()
+                    && requestDraining.compareAndSet(false, true)) {
+                  sendToExtProc(ProcessingRequest.newBuilder()
+                      .setRequestBody(HttpBody.newBuilder()
+                          .setDrainComplete(true)
+                          .build())
+                      .build());
+                }
               }
             }
             if (response.getRequestDrainResponses()
                 && currentProcessingMode.getResponseBodyMode()
                     == ProcessingMode.BodySendMode.GRPC) {
-              if (!responseTrailersSent.get()
-                  && !responseDrainComplete.get()
-                  && responseDraining.compareAndSet(false, true)) {
-                sendToExtProc(ProcessingRequest.newBuilder()
-                    .setResponseBody(HttpBody.newBuilder()
-                        .setDrainComplete(true)
-                        .build())
-                    .build());
+              synchronized (streamLock) {
+                if (!responseTrailersSent.get()
+                    && !responseDrainComplete.get()
+                    && responseDraining.compareAndSet(false, true)) {
+                  sendToExtProc(ProcessingRequest.newBuilder()
+                      .setResponseBody(HttpBody.newBuilder()
+                          .setDrainComplete(true)
+                          .build())
+                      .build());
+                }
               }
             }
 
@@ -857,41 +861,36 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         return;
       }
 
-      if (outboundPassThroughMode.get()) {
-        super.sendMessage(message);
-        return;
-      }
-
-      synchronized (streamLock) {
-        if (outboundPassThroughMode.get()) {
-          super.sendMessage(message);
-          return;
-        }
-
-        ExtProcStreamState state = extProcStreamState.get();
-        if (requestDraining.get() || state.isCompleted()) {
-          if (currentProcessingMode.getRequestBodyMode() == ProcessingMode.BodySendMode.NONE) {
-            super.sendMessage(message);
-            return;
-          }
-          try {
-            ByteString copiedBody = ByteString.readFrom(message);
-            pendingDrainingMessages.add(new KnownLengthInputStream(copiedBody));
-          } catch (IOException e) {
-            rawCall.cancel("Failed to copy outbound message for buffering", e);
-          }
-          return;
-        }
-      }
-
-      if (currentProcessingMode.getRequestBodyMode() == ProcessingMode.BodySendMode.NONE) {
+      if (outboundPassThroughMode.get()
+          || currentProcessingMode.getRequestBodyMode() == ProcessingMode.BodySendMode.NONE) {
         super.sendMessage(message);
         return;
       }
 
       // Mode is GRPC
+      final ByteString bodyByteString;
       try {
-        ByteString bodyByteString = outboundStreamToByteString(message);
+        bodyByteString = outboundStreamToByteString(message);
+      } catch (IOException e) {
+        rawCall.cancel("Failed to serialize message for External Processor", e);
+        return;
+      }
+
+      synchronized (streamLock) {
+        if (requestSideClosed.get()) {
+          return;
+        }
+        if (outboundPassThroughMode.get()) {
+          super.sendMessage(new KnownLengthInputStream(bodyByteString));
+          return;
+        }
+
+        ExtProcStreamState state = extProcStreamState.get();
+        if (requestDraining.get() || state.isCompleted()) {
+          pendingDrainingMessages.add(new KnownLengthInputStream(bodyByteString));
+          return;
+        }
+
         sendToExtProc(ProcessingRequest.newBuilder()
             .setRequestBody(HttpBody.newBuilder()
                 .setBody(bodyByteString)
@@ -903,8 +902,6 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         if (config.getObservabilityMode()) {
           super.sendMessage(new KnownLengthInputStream(bodyByteString));
         }
-      } catch (IOException e) {
-        rawCall.cancel("Failed to serialize message for External Processor", e);
       }
     }
 
