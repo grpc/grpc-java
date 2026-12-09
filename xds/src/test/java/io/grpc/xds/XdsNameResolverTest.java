@@ -23,6 +23,7 @@ import static io.grpc.xds.FaultFilter.HEADER_ABORT_HTTP_STATUS_KEY;
 import static io.grpc.xds.FaultFilter.HEADER_ABORT_PERCENTAGE_KEY;
 import static io.grpc.xds.FaultFilter.HEADER_DELAY_KEY;
 import static io.grpc.xds.FaultFilter.HEADER_DELAY_PERCENTAGE_KEY;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -75,6 +76,7 @@ import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.Status.Code;
 import io.grpc.StatusOr;
+import io.grpc.StatusRuntimeException;
 import io.grpc.SynchronizationContext;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
@@ -3239,6 +3241,10 @@ public class XdsNameResolverTest {
       ClientCall.Listener<String> listener = mock(ClientCall.Listener.class);
       call.start(listener, new Metadata());
       call.sendMessage("World");
+      // Subsequent sendMessage and halfClose after internal sendMessage cancellation are no-ops
+      // and must not throw IllegalStateException.
+      call.sendMessage("World2");
+      call.halfClose();
 
       ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
       verify(listener).onClose(statusCaptor.capture(), any(Metadata.class));
@@ -3247,6 +3253,82 @@ public class XdsNameResolverTest {
       assertThat(status.getDescription())
           .isEqualTo("Failed to read message for raw message interceptor");
       assertThat(status.getCause()).isSameInstanceAs(ioException);
+
+      // Verify ClientCalls.blockingUnaryCall (which calls sendMessage followed by halfClose)
+      // surfaces StatusRuntimeException(CANCELLED) rather than IllegalStateException.
+      StatusRuntimeException sre = assertThrows(
+          StatusRuntimeException.class,
+          () -> ClientCalls.blockingUnaryCall(
+              interceptedChannel, failingRequestMethod, CallOptions.DEFAULT, "World"));
+      assertThat(sre.getStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
+      assertThat(sre.getStatus().getDescription())
+          .isEqualTo("Failed to read message for raw message interceptor");
+      assertThat(sre.getStatus().getCause()).isSameInstanceAs(ioException);
+
+      // Verify explicit application cancellation still causes subsequent sendMessage and halfClose
+      // to throw IllegalStateException.
+      ClientCall<String, String> explicitlyCancelledCall =
+          interceptedChannel.newCall(failingRequestMethod, CallOptions.DEFAULT);
+      @SuppressWarnings("unchecked")
+      ClientCall.Listener<String> explicitCancelListener = mock(ClientCall.Listener.class);
+      explicitlyCancelledCall.start(explicitCancelListener, new Metadata());
+      explicitlyCancelledCall.cancel("Application cancelled", null);
+      assertThrows(
+          IllegalStateException.class, () -> explicitlyCancelledCall.sendMessage("World"));
+      assertThrows(IllegalStateException.class, explicitlyCancelledCall::halfClose);
+    }
+  }
+
+  @Test
+  public void rawMessageClientInterceptor_explicitCancel_throwsIllegalStateException()
+      throws Exception {
+    String serverName = InProcessServerBuilder.generateName();
+    ServerServiceDefinition serviceDef = ServerServiceDefinition.builder("test.TestService")
+        .addMethod(METHOD_SAY_HELLO, new ServerCallHandler<String, String>() {
+          @Override
+          public ServerCall.Listener<String> startCall(
+              ServerCall<String, String> call, Metadata headers) {
+            call.request(1);
+            return new ServerCall.Listener<String>() {};
+          }
+        }).build();
+    grpcCleanup.register(InProcessServerBuilder.forName(serverName)
+        .directExecutor()
+        .addService(serviceDef)
+        .build()
+        .start());
+
+    boolean[][] modes = new boolean[][] {{true, true}, {true, false}, {false, true}};
+    for (boolean[] mode : modes) {
+      Channel interceptedChannel = grpcCleanup.register(InProcessChannelBuilder.forName(serverName)
+          .directExecutor()
+          .intercept(new XdsNameResolver.RawMessageClientInterceptor(mode[0], mode[1]))
+          .build());
+
+      // cancel() before start() must cause start() to throw IllegalStateException.
+      ClientCall<String, String> cancelledBeforeStart =
+          interceptedChannel.newCall(METHOD_SAY_HELLO, CallOptions.DEFAULT);
+      cancelledBeforeStart.cancel("Cancelled before start", null);
+      @SuppressWarnings("unchecked")
+      ClientCall.Listener<String> listener1 = mock(ClientCall.Listener.class);
+      IllegalStateException startEx = assertThrows(
+          IllegalStateException.class,
+          () -> cancelledBeforeStart.start(listener1, new Metadata()));
+      assertThat(startEx).hasMessageThat().isEqualTo("call was cancelled");
+
+      // cancel() after start() must cause sendMessage() and halfClose() to throw.
+      ClientCall<String, String> cancelledAfterStart =
+          interceptedChannel.newCall(METHOD_SAY_HELLO, CallOptions.DEFAULT);
+      @SuppressWarnings("unchecked")
+      ClientCall.Listener<String> listener2 = mock(ClientCall.Listener.class);
+      cancelledAfterStart.start(listener2, new Metadata());
+      cancelledAfterStart.cancel("Cancelled after start", null);
+      IllegalStateException sendEx = assertThrows(
+          IllegalStateException.class, () -> cancelledAfterStart.sendMessage("World"));
+      assertThat(sendEx).hasMessageThat().isEqualTo("call was cancelled");
+      IllegalStateException halfCloseEx = assertThrows(
+          IllegalStateException.class, cancelledAfterStart::halfClose);
+      assertThat(halfCloseEx).hasMessageThat().isEqualTo("call was cancelled");
     }
   }
 
