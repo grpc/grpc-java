@@ -330,8 +330,11 @@ public class AutoShardingLoadBalancerTest {
 
     assertThat(status.isOk()).isTrue();
     assertThat(currentState).isEqualTo(TRANSIENT_FAILURE);
-    assertThat(pick("k").getStatus().getDescription())
-        .contains("channel factory rejected key '" + UNKNOWN_CHANNEL_FACTORY_KEY + "'");
+    String description = pick("k").getStatus().getDescription();
+    assertThat(description).contains("failed to create a channel to the sharding service");
+    assertThat(description).contains("unknown channel factory key");
+    // The key may carry credentials.
+    assertThat(description).doesNotContain(UNKNOWN_CHANNEL_FACTORY_KEY);
   }
 
   @Test
@@ -343,7 +346,7 @@ public class AutoShardingLoadBalancerTest {
     assertThat(status.isOk()).isTrue();
     assertThat(channelFactory.attempts).isEqualTo(1);
     assertThat(pick("k").getStatus().getDescription())
-        .contains("channel factory rejected key '" + UNKNOWN_CHANNEL_FACTORY_KEY + "'");
+        .contains("failed to create a channel to the sharding service");
   }
 
   @Test
@@ -369,7 +372,7 @@ public class AutoShardingLoadBalancerTest {
     assertThat(channelFactory.liveCallsAtRelease).containsExactly(0);
     // The new client's error replaces the previous assignment.
     assertThat(currentState).isEqualTo(TRANSIENT_FAILURE);
-    assertThat(pick("k").getStatus().getDescription()).contains("channel factory rejected key");
+    assertThat(pick("k").getStatus().getDescription()).contains("failed to create a channel");
   }
 
   @Test
@@ -383,7 +386,7 @@ public class AutoShardingLoadBalancerTest {
     assertThat(channelFactory.released).isEmpty();
     assertThat(channelFactory.keys).containsExactly(CHANNEL_FACTORY_KEY);
     // The previous client's error stands until the new client reports.
-    assertThat(pick("k").getStatus().getDescription()).contains("channel factory rejected key");
+    assertThat(pick("k").getStatus().getDescription()).contains("failed to create a channel");
 
     deliverAssignment(1, slice("", "a"));
 

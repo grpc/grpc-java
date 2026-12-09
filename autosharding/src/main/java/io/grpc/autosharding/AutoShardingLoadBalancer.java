@@ -306,12 +306,11 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
       return factory.createChannel(channelFactoryKey);
     } catch (RuntimeException e) {
       logger.log(Level.WARNING, "Failed to create a channel to the sharding service", e);
+      // The key is left out, since it may carry credentials.
       return new LameChannel(
           Status.UNAVAILABLE
               .withDescription(
-                  "autosharding: channel factory rejected key '"
-                      + channelFactoryKey
-                      + "': "
+                  "autosharding: failed to create a channel to the sharding service: "
                       + e.getMessage())
               .withCause(e));
     }

@@ -189,6 +189,19 @@ public class AutoShardingLoadBalancerProviderTest {
         .isEqualTo("Failed parsing configuration for autosharding_experimental");
   }
 
+  @Test
+  public void parse_errorsLeaveOutTheChannelFactoryKey() throws IOException {
+    // The key may carry credentials.
+    assertThat(parseError("{\"channelFactoryKey\": \"shard-service\", \"keyHeaderName\": \"k\"}"))
+        .doesNotContain("shard-service");
+    assertThat(parseError(configJson(""))).doesNotContain("shard-service");
+    assertThat(
+            parseError(
+                configJson(
+                    "\"keyHeaderName\": \"x-shard-key\", \"initialAssignmentTimeout\": \"-1s\"")))
+        .doesNotContain("shard-service");
+  }
+
   private AutoShardingLoadBalancerConfig parseSuccessfully(String json) throws IOException {
     ConfigOrError configOrError = provider.parseLoadBalancingPolicyConfig(parseJsonObject(json));
     assertThat(configOrError.getError()).isNull();

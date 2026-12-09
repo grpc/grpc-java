@@ -45,6 +45,9 @@ public interface ChannelFactory {
    * Returns a lease on a channel to the sharding service identified by {@code channelFactoryKey}.
    * The caller must close the lease once it no longer uses the channel.
    *
+   * <p>The message of an exception thrown here can reach RPCs, so it must not include the key,
+   * which may carry credentials.
+   *
    * @throws IllegalArgumentException if the key is not recognized or not allowed
    * @throws RuntimeException if the channel cannot be created for any other reason
    */

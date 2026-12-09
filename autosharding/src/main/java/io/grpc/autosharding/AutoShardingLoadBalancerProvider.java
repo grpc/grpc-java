@@ -69,17 +69,17 @@ public final class AutoShardingLoadBalancerProvider extends LoadBalancerProvider
   private ConfigOrError parseLoadBalancingPolicyConfigInternal(Map<String, ?> rawConfig) {
     String channelFactoryKey = JsonUtil.getString(rawConfig, "channelFactoryKey");
     if (channelFactoryKey == null || channelFactoryKey.isEmpty()) {
-      return error("'channelFactoryKey' is required, LB policy config=" + rawConfig);
+      return error("'channelFactoryKey' is required");
     }
 
     String autoshardingTarget = JsonUtil.getString(rawConfig, "autoshardingTarget");
     if (autoshardingTarget == null || autoshardingTarget.isEmpty()) {
-      return error("'autoshardingTarget' is required, LB policy config=" + rawConfig);
+      return error("'autoshardingTarget' is required");
     }
 
     String keyHeaderName = JsonUtil.getString(rawConfig, "keyHeaderName");
     if (keyHeaderName == null || keyHeaderName.isEmpty()) {
-      return error("'keyHeaderName' is required, LB policy config=" + rawConfig);
+      return error("'keyHeaderName' is required");
     }
     Metadata.Key<byte[]> keyHeader;
     try {
@@ -96,8 +96,7 @@ public final class AutoShardingLoadBalancerProvider extends LoadBalancerProvider
       initialAssignmentTimeoutNanos =
           AutoShardingLoadBalancerConfig.DEFAULT_INITIAL_ASSIGNMENT_TIMEOUT_NANOS;
     } else if (initialAssignmentTimeoutNanos < 0) {
-      return error(
-          "'initialAssignmentTimeout' must not be negative, LB policy config=" + rawConfig);
+      return error("'initialAssignmentTimeout' must not be negative");
     }
 
     return ConfigOrError.fromConfig(
@@ -109,6 +108,10 @@ public final class AutoShardingLoadBalancerProvider extends LoadBalancerProvider
             initialAssignmentTimeoutNanos));
   }
 
+  /**
+   * Returns a parse error. The raw config is never included, since its channel factory key may
+   * carry credentials.
+   */
   private static ConfigOrError error(String description) {
     return ConfigOrError.fromError(
         Status.UNAVAILABLE.withDescription("autosharding: " + description));
