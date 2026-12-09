@@ -61,6 +61,7 @@ import io.grpc.MetricRecorder;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.internal.DelayedClientCall;
+import io.grpc.internal.GrpcUtil;
 import io.grpc.internal.SerializingExecutor;
 import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientResponseObserver;
@@ -1070,7 +1071,10 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       listener.setImmediateResponse(status, trailers);
       requestSideClosed.set(true);
       synchronized (streamLock) {
-        pendingDrainingMessages.clear();
+        InputStream msg;
+        while ((msg = pendingDrainingMessages.poll()) != null) {
+          GrpcUtil.closeQuietly(msg);
+        }
         requestDraining.set(false);
         responseDraining.set(false);
       }
@@ -1233,6 +1237,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     @Override
     public void onHeaders(Metadata headers) {
+      if (dataPlaneClientCall.dataPlaneCallState.get() == DataPlaneCallState.CLOSED) {
+        return;
+      }
       dataPlaneClientCall.setServerHeadersStartNanos(System.nanoTime());
       responseHeadersSent.set(true);
       boolean sendResponseHeaders =
@@ -1269,6 +1276,10 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     @Override
     public void onMessage(InputStream message) {
+      if (dataPlaneClientCall.dataPlaneCallState.get() == DataPlaneCallState.CLOSED) {
+        GrpcUtil.closeQuietly(message);
+        return;
+      }
       synchronized (savedMessages) {
         if (inboundPassThrough) {
           dataPlaneClientCall.getCallContext().run(() -> delegate().onMessage(message));
@@ -1364,6 +1375,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     }
 
     void onReadyNotify() {
+      if (dataPlaneClientCall.dataPlaneCallState.get() == DataPlaneCallState.CLOSED) {
+        return;
+      }
       if (dataPlaneClientCall.isReady()) {
         dataPlaneClientCall.getCallContext().run(() -> delegate().onReady());
       }
@@ -1417,6 +1431,13 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     }
 
     void failWithError(Status errorStatus) {
+      synchronized (savedMessages) {
+        savedHeaders = null;
+        InputStream msg;
+        while ((msg = savedMessages.poll()) != null) {
+          GrpcUtil.closeQuietly(msg);
+        }
+      }
       if (markDataPlaneCallClosed(dataPlaneClientCall.dataPlaneCallState)) {
         proceedWithClose(errorStatus, new Metadata());
       }
@@ -1444,11 +1465,11 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     void closeAfterImmediateResponse() {
       synchronized (savedMessages) {
-        if (savedHeaders != null) {
-          proceedWithHeaders(savedHeaders);
-          savedHeaders = null;
+        savedHeaders = null;
+        InputStream msg;
+        while ((msg = savedMessages.poll()) != null) {
+          GrpcUtil.closeQuietly(msg);
         }
-        proceedWithSavedMessages();
       }
       proceedWithClose();
     }
