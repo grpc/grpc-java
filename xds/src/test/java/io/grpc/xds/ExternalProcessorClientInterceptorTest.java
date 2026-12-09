@@ -704,9 +704,22 @@ public class ExternalProcessorClientInterceptorTest {
         .directExecutor()
         .build().start());
 
+    final AtomicReference<Executor> dataPlaneCapturedExecutor = new AtomicReference<>();
     ManagedChannel dataPlaneChannel =
         grpcCleanup.register(
-            InProcessChannelBuilder.forName(uniqueDataPlaneServerName).directExecutor().build());
+            InProcessChannelBuilder.forName(uniqueDataPlaneServerName)
+                .directExecutor()
+                .intercept(new ClientInterceptor() {
+                  @Override
+                  public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+                      MethodDescriptor<ReqT, RespT> method,
+                      CallOptions callOptions,
+                      Channel next) {
+                    dataPlaneCapturedExecutor.set(callOptions.getExecutor());
+                    return next.newCall(method, callOptions);
+                  }
+                })
+                .build());
 
     CallOptions callOptions = DEFAULT_CALL_OPTIONS.withExecutor(MoreExecutors.directExecutor());
     ClientCall<String, String> proxyCall =
@@ -715,6 +728,7 @@ public class ExternalProcessorClientInterceptorTest {
 
     assertThat(capturedExecutor.get()).isNotNull();
     assertThat(capturedExecutor.get().getClass().getName()).contains("SerializingExecutor");
+    assertThat(dataPlaneCapturedExecutor.get()).isSameInstanceAs(capturedExecutor.get());
     
     proxyCall.cancel("Cleanup", null);
     channelManager.close();

@@ -198,6 +198,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       MethodDescriptor<ReqT, RespT> method,
       CallOptions callOptions,
       Channel next) {
+    // TODO: Avoid tying extProcStub to a per-call executor (e.g., ThreadlessExecutor), since the
+    // ext_proc RPC can outlive the data-plane RPC and drop cleanups or fail after executor
+    // shutdown.
     SerializingExecutor serializingExecutor = new SerializingExecutor(callOptions.getExecutor());
     
     ExternalProcessorGrpc.ExternalProcessorStub extProcStub = ExternalProcessorGrpc.newStub(
@@ -240,7 +243,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         (MethodDescriptor<InputStream, InputStream>) (MethodDescriptor<?, ?>) method;
     ClientCall<InputStream, InputStream> rawCall =
         (ClientCall<InputStream, InputStream>) (ClientCall<?, ?>)
-            next.newCall(method, callOptions);
+            next.newCall(method, callOptions.withExecutor(serializingExecutor));
 
     // Create a local subclass instance to buffer outbound actions
     DataPlaneDelayedCall<InputStream, InputStream> delayedCall =
@@ -1045,23 +1048,29 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       }
 
       listener.setImmediateResponse(status, trailers);
+      requestSideClosed.set(true);
+      synchronized (streamLock) {
+        pendingDrainingMessages.clear();
+        requestDraining.set(false);
+        responseDraining.set(false);
+      }
 
-      if (isProcessingTrailers.get()) {
-        // If sent in response to a server trailers event, sets the status and optionally
-        // headers to be included in the trailers.
-        listener.unblockAfterStreamComplete();
-      } else {
+      if (!isProcessingTrailers.get()) {
         // If sent in response to any other event, it will cause the data plane RPC to
         // immediately fail with the specified status as if it were an out-of-band
         // cancellation.
         rawCall.cancel(status.getDescription(), null);
-        listener.unblockAfterStreamComplete();
       }
       closeExtProcStream();
+      listener.closeAfterImmediateResponse();
     }
 
     private void drainPendingDrainingMessages() {
       synchronized (streamLock) {
+        if (downstreamCancelled.get()) {
+          pendingDrainingMessages.clear();
+          return;
+        }
         InputStream msg;
         while ((msg = pendingDrainingMessages.poll()) != null) {
           super.sendMessage(msg);
@@ -1402,6 +1411,17 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       dataPlaneClientCall.drainPendingDrainingMessages();
       dataPlaneClientCall.requestDraining.set(false);
       onReadyNotify();
+      proceedWithClose();
+    }
+
+    void closeAfterImmediateResponse() {
+      synchronized (savedMessages) {
+        if (savedHeaders != null) {
+          proceedWithHeaders(savedHeaders);
+          savedHeaders = null;
+        }
+        proceedWithSavedMessages();
+      }
       proceedWithClose();
     }
 
