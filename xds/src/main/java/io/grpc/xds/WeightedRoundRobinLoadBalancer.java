@@ -519,6 +519,7 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
     private final List<OrcaPerRequestReportListener> reportListeners;
     private final boolean enableOobLoadReport;
     private final float errorUtilizationPenalty;
+    private final ImmutableList<ParsedMetricName> parsedMetricNamesForComputingUtilization;
     private final AtomicInteger sequence;
     private final int hashCode;
     private volatile StaticStrideScheduler scheduler;
@@ -529,6 +530,8 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
       checkNotNull(children, "children");
       Preconditions.checkArgument(!children.isEmpty(), "empty child list");
       this.children = children;
+      this.parsedMetricNamesForComputingUtilization = checkNotNull(
+          parsedMetricNamesForComputingUtilization, "parsedMetricNamesForComputingUtilization");
       List<SubchannelPicker> pickers = new ArrayList<>(children.size());
       List<OrcaPerRequestReportListener> reportListeners = new ArrayList<>(children.size());
       for (ChildLbState child : children) {
@@ -550,7 +553,8 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
       }
       this.hashCode = sum
           ^ Boolean.hashCode(enableOobLoadReport)
-          ^ Float.hashCode(errorUtilizationPenalty);
+          ^ Float.hashCode(errorUtilizationPenalty)
+          ^ parsedMetricNamesForComputingUtilization.hashCode();
     }
 
     @Override
@@ -584,6 +588,7 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
       return MoreObjects.toStringHelper(WeightedRoundRobinPicker.class)
           .add("enableOobLoadReport", enableOobLoadReport)
           .add("errorUtilizationPenalty", errorUtilizationPenalty)
+          .add("parsedMetricNamesForComputingUtilization", parsedMetricNamesForComputingUtilization)
           .add("pickers", pickers)
           .toString();
     }
@@ -612,6 +617,8 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
           && sequence == other.sequence
           && enableOobLoadReport == other.enableOobLoadReport
           && Float.compare(errorUtilizationPenalty, other.errorUtilizationPenalty) == 0
+          && parsedMetricNamesForComputingUtilization.equals(
+              other.parsedMetricNamesForComputingUtilization)
           && pickers.size() == other.pickers.size()
           && new HashSet<>(pickers).containsAll(other.pickers);
     }
