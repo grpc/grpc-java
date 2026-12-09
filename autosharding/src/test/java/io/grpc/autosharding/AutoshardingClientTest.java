@@ -34,6 +34,7 @@ import io.grpc.Channel;
 import io.grpc.ClientCall;
 import io.grpc.ClientInterceptor;
 import io.grpc.ClientInterceptors;
+import io.grpc.ForwardingClientCall.SimpleForwardingClientCall;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.SynchronizationContext;
@@ -359,6 +360,42 @@ public class AutoshardingClientTest {
 
     assertThat(assignments).isEmpty();
     assertThat(service.requests).isEmpty();
+  }
+
+  @Test
+  public void nextResponse_notRequestedUntilTheCurrentOneIsProcessed() throws Exception {
+    List<Integer> requests = new ArrayList<>();
+    Channel recordingChannel =
+        ClientInterceptors.intercept(
+            channel,
+            new ClientInterceptor() {
+              @Override
+              public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+                  MethodDescriptor<ReqT, RespT> method, CallOptions options, Channel next) {
+                return new SimpleForwardingClientCall<ReqT, RespT>(next.newCall(method, options)) {
+                  @Override
+                  public void request(int numMessages) {
+                    requests.add(numMessages);
+                    super.request(numMessages);
+                  }
+                };
+              }
+            });
+    start(newClient(recordingChannel, TARGET));
+    takeRequest();
+    StreamObserver<WatchShardingAssignmentResponse> serverStream = takeServerStream();
+    List<Integer> requestsWhileQueued = new ArrayList<>();
+
+    // The sync context is busy, so the response waits in its queue. Until it has been processed,
+    // flow control must hold back the next one.
+    syncContext.execute(
+        () -> {
+          serverStream.onNext(chunkResponse(chunkWithEndpoint("host-a", "", null, 0)));
+          requestsWhileQueued.addAll(requests);
+        });
+
+    assertThat(requestsWhileQueued).containsExactly(1);
+    assertThat(requests).containsExactly(1, 1);
   }
 
   @Test

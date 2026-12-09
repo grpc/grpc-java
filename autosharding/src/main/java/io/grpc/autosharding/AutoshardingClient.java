@@ -277,7 +277,7 @@ final class AutoshardingClient {
      */
     private final List<AssignmentChunk> bufferedChunks = new ArrayList<>();
 
-    /** The sending half of the stream, set by {@link ResponseObserver#beforeStart}. */
+    /** Sends requests and asks for each response; set by {@link ResponseObserver#beforeStart}. */
     private ClientCallStreamObserver<WatchShardingAssignmentRequest> requestStream;
 
     /**
@@ -317,6 +317,10 @@ final class AutoshardingClient {
         logger.log(Level.FINE, "Ignoring autosharding response with no field set");
       }
       // LoadReportingConfig is intentionally ignored; load reporting is not yet supported.
+
+      // The next response is requested only now that this one is processed, so that a busy sync
+      // context holds responses back through flow control instead of queueing them.
+      requestStream.request(1);
     }
 
     /**
@@ -424,6 +428,7 @@ final class AutoshardingClient {
           ClientCallStreamObserver<WatchShardingAssignmentRequest> requestStream) {
         // Called from inside start(), so still on the sync context.
         AutoshardingStream.this.requestStream = requestStream;
+        requestStream.disableAutoRequestWithInitial(1);
       }
 
       @Override
