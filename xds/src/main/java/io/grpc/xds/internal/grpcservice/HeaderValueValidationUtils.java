@@ -16,14 +16,23 @@
 
 package io.grpc.xds.internal.grpcservice;
 
+import com.google.common.base.CharMatcher;
 import com.google.protobuf.ByteString;
-import java.util.Locale;
+import io.grpc.Metadata;
 
 /**
  * Utility class for validating HTTP headers.
  */
 public final class HeaderValueValidationUtils {
   public static final int MAX_HEADER_LENGTH = 32768;
+
+  // TODO: Reuse gRPC Metadata header key and ASCII value validation once exposed internally.
+  private static final CharMatcher VALID_HEADER_KEY_CHARS =
+      CharMatcher.inRange('a', 'z')
+          .or(CharMatcher.inRange('0', '9'))
+          .or(CharMatcher.anyOf("-_."))
+          .precomputed();
+  private static final CharMatcher VALID_ASCII_VALUE_CHARS = CharMatcher.inRange(' ', '~');
 
   private HeaderValueValidationUtils() {}
 
@@ -32,43 +41,54 @@ public final class HeaderValueValidationUtils {
    * Throws {@link IllegalArgumentException} if invalid.
    */
   public static void validateHeaderKey(String key) {
-    if (key == null || key.isEmpty() || key.length() > MAX_HEADER_LENGTH) {
+    if (key.isEmpty() || key.length() > MAX_HEADER_LENGTH) {
       throw new IllegalArgumentException("Invalid header key: " + key);
     }
   }
 
   /**
-   * Validates that the header value is within allowed length and contains valid ASCII characters.
-   * Throws {@link IllegalArgumentException} if invalid.
+   * Validates an ASCII header key and string value. Rejects {@code -bin} keys, values exceeding
+   * {@link #MAX_HEADER_LENGTH}, and characters outside printable ASCII ({@code ' '} to
+   * {@code '~'}). Throws {@link IllegalArgumentException} if invalid.
    */
-  public static void validateHeaderValue(String key, String value) {
+  static void validateAsciiHeaderValue(String key, String value) {
     validateHeaderKey(key);
-    if (value == null || value.length() > MAX_HEADER_LENGTH) {
-      throw new IllegalArgumentException("Header value length exceeds maximum allowed length");
+    if (key.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
+      throw new IllegalArgumentException(
+          "Binary header must be created with binary bytes, not String: " + key);
     }
-    if (!key.endsWith("-bin") && !isValidAsciiHeaderValue(value)) {
+    if (value.length() > MAX_HEADER_LENGTH) {
+      throw new IllegalArgumentException(
+          "Header value length exceeds maximum allowed length for key: " + key);
+    }
+    if (!VALID_ASCII_VALUE_CHARS.matchesAllOf(value)) {
       throw new IllegalArgumentException(
           "Invalid ASCII characters in header value for key: " + key);
     }
   }
 
   /**
-   * Validates that the raw header value is within allowed length and contains valid ASCII
-   * characters. Throws {@link IllegalArgumentException} if invalid.
+   * Validates a binary ({@code -bin}) header key and decoded raw value. Rejects non-{@code -bin}
+   * keys and values exceeding {@link #MAX_HEADER_LENGTH}. Throws {@link IllegalArgumentException}
+   * if invalid.
    */
-  public static void validateHeaderValue(String key, ByteString rawValue) {
+  static void validateBinaryHeaderValue(String key, ByteString binaryValue) {
     validateHeaderKey(key);
-    if (rawValue == null || rawValue.size() > MAX_HEADER_LENGTH) {
-      throw new IllegalArgumentException("Header value length exceeds maximum allowed length");
-    }
-    if (!key.endsWith("-bin") && !isValidAsciiHeaderValue(rawValue.toStringUtf8())) {
+    if (!key.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
       throw new IllegalArgumentException(
-          "Invalid ASCII characters in header value for key: " + key);
+          "ASCII header must be created with String, not binary bytes: " + key);
+    }
+    if (binaryValue.size() > MAX_HEADER_LENGTH) {
+      throw new IllegalArgumentException(
+          "Header value length exceeds maximum allowed length for key: " + key);
     }
   }
 
   /**
-   * Returns true if the header key is disallowed for mutations.
+   * Returns {@code true} if the header key is syntactically invalid or reserved in xDS header
+   * configurations: empty, longer than {@link #MAX_HEADER_LENGTH}, bare {@code "-bin"}, contains
+   * characters outside lowercase {@code [0-9a-z_.-]}, or reserved ({@code "host"} or prefixed with
+   * {@code "grpc-"}).
    *
    * @param key The header key (e.g., "content-type")
    */
@@ -76,13 +96,10 @@ public final class HeaderValueValidationUtils {
     if (key.isEmpty() || key.length() > MAX_HEADER_LENGTH) {
       return true;
     }
-    if (!key.equals(key.toLowerCase(Locale.ROOT))) {
+    if (key.equals(Metadata.BINARY_HEADER_SUFFIX) || !VALID_HEADER_KEY_CHARS.matchesAllOf(key)) {
       return true;
     }
-    if (key.startsWith("grpc-")) {
-      return true;
-    }
-    if (key.startsWith(":") || key.equals("host")) {
+    if (key.startsWith("grpc-") || key.equals("host")) {
       return true;
     }
     return false;
@@ -95,20 +112,5 @@ public final class HeaderValueValidationUtils {
    */
   public static boolean isDisallowed(HeaderValue header) {
     return isDisallowed(header.key());
-  }
-
-  /**
-   * Validates that the header value contains only allowed ASCII characters as specified by
-   * {@link io.grpc.Metadata.AsciiMarshaller}: horizontal tab (0x09), space (0x20), and visible
-   * ASCII characters (0x21 - 0x7E).
-   */
-  private static boolean isValidAsciiHeaderValue(String value) {
-    for (int i = 0; i < value.length(); i++) {
-      char c = value.charAt(i);
-      if (c != 0x09 && (c < 0x20 || c > 0x7E)) {
-        return false;
-      }
-    }
-    return true;
   }
 }
