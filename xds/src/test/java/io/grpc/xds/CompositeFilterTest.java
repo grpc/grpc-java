@@ -29,13 +29,22 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.github.udpa.udpa.type.v1.TypedStruct;
+import com.github.xds.type.matcher.v3.CelMatcher;
+import com.github.xds.type.matcher.v3.HttpAttributesCelMatchInput;
 import com.github.xds.type.matcher.v3.Matcher;
+import com.github.xds.type.matcher.v3.RegexMatcher;
 import com.github.xds.type.matcher.v3.StringMatcher;
+import com.github.xds.type.v3.CelExpression;
 import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.protobuf.Any;
 import com.google.protobuf.BoolValue;
 import com.google.protobuf.ByteString;
+import dev.cel.common.CelAbstractSyntaxTree;
+import dev.cel.common.CelProtoAbstractSyntaxTree;
+import dev.cel.common.types.SimpleType;
+import dev.cel.compiler.CelCompiler;
+import dev.cel.compiler.CelCompilerFactory;
 import io.envoyproxy.envoy.config.core.v3.Address;
 import io.envoyproxy.envoy.config.core.v3.AggregatedConfigSource;
 import io.envoyproxy.envoy.config.core.v3.ConfigSource;
@@ -264,24 +273,7 @@ public class CompositeFilterTest {
     }
 
     private static Matcher.OnMatch createExecuteAction(String childName, String typeUrl) {
-      return Matcher.OnMatch.newBuilder()
-          .setAction(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
-              .setName("action_" + childName)
-              .setTypedConfig(Any.newBuilder()
-                  .setTypeUrl("type.googleapis.com/envoy.extensions.filters.http.composite.v3"
-                      + ".ExecuteFilterAction")
-                  .setValue(ExecuteFilterAction.newBuilder()
-                      .setTypedConfig(TypedExtensionConfig.newBuilder()
-                          .setName(childName)
-                          .setTypedConfig(Any.newBuilder()
-                              .setTypeUrl(typeUrl)
-                              .setValue(Composite.getDefaultInstance().toByteString())
-                              .build())
-                          .build())
-                      .build().toByteString())
-                  .build())
-              .build())
-          .build();
+      return createExecuteActionNamed("action_" + childName, childName, typeUrl);
     }
 
     /**
@@ -293,20 +285,11 @@ public class CompositeFilterTest {
       return Matcher.OnMatch.newBuilder()
           .setAction(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
               .setName(actionName)
-              .setTypedConfig(Any.newBuilder()
-                  .setTypeUrl("type.googleapis.com/envoy.extensions.filters.http.composite.v3"
-                      + ".ExecuteFilterAction")
-                  .setValue(ExecuteFilterAction.newBuilder()
-                      .setTypedConfig(TypedExtensionConfig.newBuilder()
-                          .setName(childName)
-                          .setTypedConfig(Any.newBuilder()
-                              .setTypeUrl(typeUrl)
-                              .setValue(Composite.getDefaultInstance().toByteString())
-                              .build())
-                          .build())
-                      .build().toByteString())
-                  .build())
-              .build())
+              .setTypedConfig(Any.pack(ExecuteFilterAction.newBuilder()
+                  .setTypedConfig(TypedExtensionConfig.newBuilder()
+                      .setName(childName)
+                      .setTypedConfig(Any.newBuilder().setTypeUrl(typeUrl)))
+                  .build())))
           .build();
     }
 
@@ -388,16 +371,22 @@ public class CompositeFilterTest {
     }
 
     @Test
-    public void parseFilterConfig_actionsSharingANameAreBothRetained() {
-      // An action's `name` is documentation only. The proto says it "is not used to select the
-      // extension", and nothing requires it to be unique or even set. Storing parsed delegates
-      // directly in the matcher leaves preserves every action regardless of name collisions.
-      Matcher.OnMatch first = createExecuteActionNamed("dup", "childA", FAKE_TYPE_URL);
-      Matcher.OnMatch second = createExecuteActionNamed("dup", "childB", FAKE_TYPE_URL);
+    public void parseFilterConfig_actionNamesNotRequiredOrUnique() {
+      // An action's `name` is documentation only: duplicate names, empty names, and identical
+      // action protos across branches are all preserved independently on their matcher leaves.
+      Matcher.OnMatch dupA = createExecuteActionNamed("dup", "childA", FAKE_TYPE_URL);
+      Matcher.OnMatch dupB = createExecuteActionNamed("dup", "childB", FAKE_TYPE_URL);
+      Matcher.OnMatch emptyC = createExecuteActionNamed("", "childC", FAKE_TYPE_URL);
+      Matcher.OnMatch emptyD = createExecuteActionNamed("", "childD", FAKE_TYPE_URL);
+      Matcher.OnMatch same = createExecuteActionNamed("same", "childE", FAKE_TYPE_URL);
       Matcher matcher = Matcher.newBuilder()
           .setMatcherList(Matcher.MatcherList.newBuilder()
-              .addMatchers(createHeaderFieldMatcher("foo", "a", first))
-              .addMatchers(createHeaderFieldMatcher("foo", "b", second))
+              .addMatchers(createHeaderFieldMatcher("foo", "a", dupA))
+              .addMatchers(createHeaderFieldMatcher("foo", "b", dupB))
+              .addMatchers(createHeaderFieldMatcher("foo", "c", emptyC))
+              .addMatchers(createHeaderFieldMatcher("foo", "d", emptyD))
+              .addMatchers(createHeaderFieldMatcher("foo", "e1", same))
+              .addMatchers(createHeaderFieldMatcher("foo", "e2", same))
               .build())
           .build();
 
@@ -410,7 +399,8 @@ public class CompositeFilterTest {
       for (NamedFilterConfig nested : result.config.nestedFilterConfigs()) {
         childNames.add(nested.name);
       }
-      assertThat(childNames).containsExactly("childA", "childB");
+      assertThat(childNames)
+          .containsExactly("childA", "childB", "childC", "childD", "childE", "childE");
     }
 
     @Test
@@ -449,51 +439,6 @@ public class CompositeFilterTest {
       assertThat(passthrough1).isEqualTo(passthrough2);
       assertThat(passthrough1.hashCode()).isEqualTo(passthrough2.hashCode());
       assertThat(passthrough1.toString()).isEqualTo("CompositeFilterConfig{matcher=none}");
-    }
-
-    @Test
-    public void parseFilterConfig_identicalActionsAcrossBranches_bothWork() {
-      Matcher.OnMatch action = createExecuteActionNamed("same", "child", FAKE_TYPE_URL);
-      Matcher matcher = Matcher.newBuilder()
-          .setMatcherList(Matcher.MatcherList.newBuilder()
-              .addMatchers(createHeaderFieldMatcher("foo", "a", action))
-              .addMatchers(createHeaderFieldMatcher("foo", "b", action))
-              .build())
-          .build();
-
-      ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
-          provider.parseFilterConfig(
-              Any.pack(createExtensionWithMatcher(matcher)), getFilterContext());
-
-      assertThat(result.errorDetail).isNull();
-      List<CompositeFilter.FilterDelegate> leaves = new ArrayList<>();
-      result.config.matcher.forEachAction(leaves::add);
-      assertThat(leaves).hasSize(2);
-    }
-
-    @Test
-    public void parseFilterConfig_actionsWithNoNameAreBothRetained() {
-      // gRPC-Java does not enforce min_len:1 on the action name, so an unset name is legal and
-      // would previously have collapsed every anonymous action onto the empty-string key.
-      Matcher.OnMatch first = createExecuteActionNamed("", "childA", FAKE_TYPE_URL);
-      Matcher.OnMatch second = createExecuteActionNamed("", "childB", FAKE_TYPE_URL);
-      Matcher matcher = Matcher.newBuilder()
-          .setMatcherList(Matcher.MatcherList.newBuilder()
-              .addMatchers(createHeaderFieldMatcher("foo", "a", first))
-              .addMatchers(createHeaderFieldMatcher("foo", "b", second))
-              .build())
-          .build();
-
-      ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
-          provider.parseFilterConfig(
-              Any.pack(createExtensionWithMatcher(matcher)), getFilterContext());
-
-      assertThat(result.errorDetail).isNull();
-      List<String> childNames = new ArrayList<>();
-      for (NamedFilterConfig nested : result.config.nestedFilterConfigs()) {
-        childNames.add(nested.name);
-      }
-      assertThat(childNames).containsExactly("childA", "childB");
     }
 
     @Test
@@ -539,74 +484,52 @@ public class CompositeFilterTest {
     }
 
     @Test
-    public void parseFilterConfig_withUdpaTypedStruct() {
+    public void parseFilterConfig_withTypedStruct_childAndExtensionConfig() {
       com.google.protobuf.Struct struct = com.google.protobuf.Struct.newBuilder()
           .putFields("foo", com.google.protobuf.Value.newBuilder().setStringValue("bar").build())
           .build();
-
-      TypedStruct udpaTypedStruct = TypedStruct.newBuilder()
+      Any udpaChild = Any.pack(TypedStruct.newBuilder()
           .setTypeUrl(FAKE_TYPE_URL)
           .setValue(struct)
-          .build();
+          .build());
+      Any xdsChild = Any.pack(com.github.xds.type.v3.TypedStruct.newBuilder()
+          .setTypeUrl(FAKE_TYPE_URL)
+          .setValue(struct)
+          .build());
+      Any udpaCompositeExt = Any.pack(TypedStruct.newBuilder()
+          .setTypeUrl("type.googleapis.com/envoy.extensions.filters.http.composite.v3.Composite")
+          .build());
+      Any xdsCompositeExt = Any.pack(com.github.xds.type.v3.TypedStruct.newBuilder()
+          .setTypeUrl("type.googleapis.com/envoy.extensions.filters.http.composite.v3.Composite")
+          .build());
 
-      ExecuteFilterAction action = ExecuteFilterAction.newBuilder()
-          .setTypedConfig(TypedExtensionConfig.newBuilder()
-              .setName("child")
-              .setTypedConfig(Any.pack(udpaTypedStruct))
-              .build())
-          .build();
+      Any[][] cases = {
+          {udpaCompositeExt, udpaChild},
+          {xdsCompositeExt, xdsChild},
+      };
+      for (Any[] testCase : cases) {
+        ExecuteFilterAction action = ExecuteFilterAction.newBuilder()
+            .setTypedConfig(TypedExtensionConfig.newBuilder()
+                .setName("child")
+                .setTypedConfig(testCase[1]))
+            .build();
+        Matcher matcher = matcherFallingThroughTo(Matcher.OnMatch.newBuilder()
+            .setAction(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
+                .setName("action")
+                .setTypedConfig(Any.pack(action))))
+            .build();
+        ExtensionWithMatcher proto = ExtensionWithMatcher.newBuilder()
+            .setExtensionConfig(TypedExtensionConfig.newBuilder()
+                .setName("composite")
+                .setTypedConfig(testCase[0]))
+            .setXdsMatcher(matcher)
+            .build();
 
-      Matcher.OnMatch matchAction = Matcher.OnMatch.newBuilder()
-          .setAction(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
-              .setName("action")
-              .setTypedConfig(Any.pack(action))
-              .build())
-          .build();
-
-      Matcher matcher = matcherFallingThroughTo(matchAction).build();
-      ExtensionWithMatcher proto = createExtensionWithMatcher(matcher);
-
-      ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
-          provider.parseFilterConfig(Any.pack(proto), getFilterContext());
-
-      assertThat(result.errorDetail).isNull();
-      verify(fakeProvider).parseFilterConfig(eq(struct), any());
-    }
-
-    @Test
-    public void parseFilterConfig_withXdsTypedStruct() {
-      com.google.protobuf.Struct struct = com.google.protobuf.Struct.newBuilder()
-          .putFields("foo", com.google.protobuf.Value.newBuilder().setStringValue("bar").build())
-          .build();
-
-      com.github.xds.type.v3.TypedStruct xdsTypedStruct =
-          com.github.xds.type.v3.TypedStruct.newBuilder()
-              .setTypeUrl(FAKE_TYPE_URL)
-              .setValue(struct)
-              .build();
-
-      ExecuteFilterAction action = ExecuteFilterAction.newBuilder()
-          .setTypedConfig(TypedExtensionConfig.newBuilder()
-              .setName("child")
-              .setTypedConfig(Any.pack(xdsTypedStruct))
-              .build())
-          .build();
-
-      Matcher.OnMatch matchAction = Matcher.OnMatch.newBuilder()
-          .setAction(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
-              .setName("action")
-              .setTypedConfig(Any.pack(action))
-              .build())
-          .build();
-
-      Matcher matcher = matcherFallingThroughTo(matchAction).build();
-      ExtensionWithMatcher proto = createExtensionWithMatcher(matcher);
-
-      ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
-          provider.parseFilterConfig(Any.pack(proto), getFilterContext());
-
-      assertThat(result.errorDetail).isNull();
-      verify(fakeProvider).parseFilterConfig(eq(struct), any());
+        ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
+            provider.parseFilterConfig(Any.pack(proto), getFilterContext());
+        assertThat(result.errorDetail).isNull();
+      }
+      verify(fakeProvider, times(2)).parseFilterConfig(eq(struct), any());
     }
 
     @Test
@@ -630,60 +553,57 @@ public class CompositeFilterTest {
     }
 
     @Test
-    public void parseFilterConfig_missingXdsMatcherIsAllowedAndActsAsNoOp() {
-      // Unlike in the override, an absent top-level matcher is valid; the filter becomes a
-      // passthrough and a per-route override may still supply a matcher.
+    @SuppressWarnings("deprecation")
+    public void parseFilterConfig_missingXdsMatcherIsAllowedAndOverridable() {
+      // Unlike in the override, an absent top-level matcher is valid (deprecated `matcher` is
+      // ignored per A103); the filter acts as a passthrough unless a per-route override supplies a
+      // matcher.
       ExtensionWithMatcher proto = ExtensionWithMatcher.newBuilder()
-          .setExtensionConfig(io.envoyproxy.envoy.config.core.v3.TypedExtensionConfig.newBuilder()
+          .setExtensionConfig(TypedExtensionConfig.newBuilder()
               .setName("composite")
-              .setTypedConfig(Any.pack(Composite.getDefaultInstance()))
-              .build())
+              .setTypedConfig(Any.pack(Composite.getDefaultInstance())))
+          .setMatcher(io.envoyproxy.envoy.config.common.matcher.v3.Matcher.getDefaultInstance())
           .build();
 
-      ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
+      ConfigOrError<CompositeFilter.CompositeFilterConfig> base =
           provider.parseFilterConfig(Any.pack(proto), getFilterContext());
-
-      assertThat(result.errorDetail).isNull();
-      assertThat(result.config).isNotNull();
-      assertThat(result.config.matcher).isNull();
+      assertThat(base.errorDetail).isNull();
+      assertThat(base.config.matcher).isNull();
 
       CompositeFilter filter = newFilter("composite");
       assertThat(filter.buildClientInterceptor(
-          result.config, null, mock(ScheduledExecutorService.class))).isNull();
-      assertThat(filter.buildServerInterceptor(result.config, null)).isNull();
-    }
+          base.config, null, mock(ScheduledExecutorService.class))).isNull();
+      assertThat(filter.buildServerInterceptor(base.config, null)).isNull();
+      assertThat(filter.requiresRequestPayloadAccess(base.config, null)).isFalse();
 
-    @Test
-    public void clientInterceptor_delegatesToMatchedChild() {
-      Matcher.OnMatch matchAction = createExecuteAction("child", FAKE_TYPE_URL);
-      Matcher matcher = Matcher.newBuilder()
-          .setMatcherList(Matcher.MatcherList.newBuilder()
-              .addMatchers(createHeaderFieldMatcher("foo", "bar", matchAction))
-              .build())
-          .build();
+      // Per-route override supplies a matcher on top of a null top-level matcher.
+      Matcher overrideMatcher = matcherFallingThroughTo(
+          createExecuteAction("override_child", FAKE_TYPE_URL)).build();
+      ConfigOrError<CompositeFilter.CompositeFilterConfig> override =
+          provider.parseFilterConfigOverride(
+              Any.pack(ExtensionWithMatcherPerRoute.newBuilder()
+                  .setXdsMatcher(overrideMatcher).build()),
+              getFilterContext());
+      assertThat(override.errorDetail).isNull();
 
-      ExtensionWithMatcher proto = createExtensionWithMatcher(matcher);
-      ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
-          provider.parseFilterConfig(Any.pack(proto), getFilterContext());
+      when(fakeFilter.requiresRequestPayloadAccess(any(), any())).thenReturn(true);
+      assertThat(filter.requiresRequestPayloadAccess(base.config, override.config)).isTrue();
 
-      CompositeFilter filter = newFilter("composite");
-      ClientInterceptor interceptor = filter.buildClientInterceptor(result.config, null,
-          mock(ScheduledExecutorService.class));
-
-      Channel next = mock(Channel.class);
-      MethodDescriptor<Void, Void> method = createMockMethod();
-      ClientCall<Void, Void> call = interceptor.interceptCall(method, CallOptions.DEFAULT, next);
-
+      ClientInterceptor clientInterceptor = filter.buildClientInterceptor(
+          base.config, override.config, mock(ScheduledExecutorService.class));
       ClientCall childCall = mock(ClientCall.class);
       when(fakeClientInterceptor.interceptCall(any(), any(), any())).thenReturn(childCall);
+      ClientCall<Void, Void> call = clientInterceptor.interceptCall(
+          createMockMethod(), CallOptions.DEFAULT, mock(Channel.class));
+      call.start(mock(ClientCall.Listener.class), new Metadata());
+      verify(childCall).start(any(), any());
 
-      Metadata headers = new Metadata();
-      headers.put(Metadata.Key.of("foo", Metadata.ASCII_STRING_MARSHALLER), "bar");
-
-      call.start(mock(ClientCall.Listener.class), headers);
-
-      verify(fakeClientInterceptor).interceptCall(any(), any(), any());
-      verify(childCall).start(any(), eq(headers));
+      ServerInterceptor serverInterceptor =
+          filter.buildServerInterceptor(base.config, override.config);
+      ServerCall serverCall = mock(ServerCall.class);
+      when(serverCall.getMethodDescriptor()).thenReturn(createMockMethod());
+      serverInterceptor.interceptCall(serverCall, new Metadata(), mock(ServerCallHandler.class));
+      verify(fakeServerInterceptor).interceptCall(eq(serverCall), any(), any());
     }
 
     @Test
@@ -714,6 +634,14 @@ public class CompositeFilterTest {
       assertThat(statusCaptor.getValue().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
       assertThat(statusCaptor.getValue().getDescription())
           .contains("no match found in composite filter");
+
+      // Post-failure NOOP_CALL methods must not throw IllegalStateException("Not started").
+      assertThat(call.isReady()).isFalse();
+      call.request(1);
+      call.sendMessage(null);
+      call.setMessageCompression(false);
+      call.halfClose();
+      call.cancel("cancel", null);
     }
 
     @Test
@@ -1163,38 +1091,6 @@ public class CompositeFilterTest {
     }
 
     @Test
-    public void serverInterceptor_delegatesToMatchedChild() {
-      Matcher.OnMatch matchAction = createExecuteAction("child", FAKE_TYPE_URL);
-      Matcher matcher = Matcher.newBuilder()
-          .setMatcherList(Matcher.MatcherList.newBuilder()
-              .addMatchers(createHeaderFieldMatcher("foo", "bar", matchAction))
-              .build())
-          .build();
-
-      ExtensionWithMatcher proto = createExtensionWithMatcher(matcher);
-      ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
-          provider.parseFilterConfig(Any.pack(proto), getFilterContext());
-
-      CompositeFilter filter = newFilter("composite");
-      ServerInterceptor interceptor = filter.buildServerInterceptor(result.config, null);
-
-      ServerCall call = mock(ServerCall.class);
-      when(call.getAttributes()).thenReturn(io.grpc.Attributes.EMPTY);
-      when(call.getMethodDescriptor()).thenReturn(createMockMethod());
-
-      Metadata headers = new Metadata();
-      headers.put(Metadata.Key.of("foo", Metadata.ASCII_STRING_MARSHALLER), "bar");
-
-      ServerCallHandler next = mock(ServerCallHandler.class);
-      ServerCall.Listener listener = mock(ServerCall.Listener.class);
-      when(next.startCall(any(), any())).thenReturn(listener);
-
-      interceptor.interceptCall(call, headers, next);
-
-      verify(fakeServerInterceptor).interceptCall(eq(call), eq(headers), any());
-    }
-
-    @Test
     public void serverInterceptor_noMatchFailsWithUnavailable() {
       Matcher matcher = matcherNeverMatching();
       ExtensionWithMatcher proto = createExtensionWithMatcher(matcher);
@@ -1206,7 +1102,6 @@ public class CompositeFilterTest {
       ServerInterceptor interceptor = filter.buildServerInterceptor(result.config, null);
 
       ServerCall call = mock(ServerCall.class);
-      when(call.getAttributes()).thenReturn(io.grpc.Attributes.EMPTY);
       when(call.getMethodDescriptor()).thenReturn(createMockMethod());
 
       ServerCallHandler next = mock(ServerCallHandler.class);
@@ -1243,7 +1138,6 @@ public class CompositeFilterTest {
       ServerInterceptor interceptor = filter.buildServerInterceptor(result.config, null);
 
       ServerCall call = mock(ServerCall.class);
-      when(call.getAttributes()).thenReturn(io.grpc.Attributes.EMPTY);
       when(call.getMethodDescriptor()).thenReturn(createMockMethod());
 
       ServerCallHandler next = mock(ServerCallHandler.class);
@@ -1279,7 +1173,6 @@ public class CompositeFilterTest {
       ServerInterceptor interceptor = filter.buildServerInterceptor(result.config, null);
 
       ServerCall call = mock(ServerCall.class);
-      when(call.getAttributes()).thenReturn(io.grpc.Attributes.EMPTY);
       when(call.getMethodDescriptor()).thenReturn(createMockMethod());
 
       ServerCall.Listener innerListener = mock(ServerCall.Listener.class);
@@ -1305,7 +1198,6 @@ public class CompositeFilterTest {
 
       // A second RPC reuses the same nested filter instance rather than creating a new one.
       ServerCall call2 = mock(ServerCall.class);
-      when(call2.getAttributes()).thenReturn(io.grpc.Attributes.EMPTY);
       when(call2.getMethodDescriptor()).thenReturn(createMockMethod());
       ServerCall.Listener listener2 = interceptor.interceptCall(call2, headers, next);
       listener2.onCancel();
@@ -1375,6 +1267,19 @@ public class CompositeFilterTest {
         when(mockRandom.nextInt(1_000_000)).thenReturn(600_000);
         assertThat(delegate.shouldExecute()).isFalse();
       }
+      // Numerator > denominator and unsigned uint32 values > Integer.MAX_VALUE clamp to 100%.
+      for (FractionalPercent clamped : Arrays.asList(
+          FractionalPercent.newBuilder()
+              .setNumerator(200).setDenominator(FractionalPercent.DenominatorType.HUNDRED).build(),
+          FractionalPercent.newBuilder()
+              .setNumerator(-1)
+              .setDenominator(FractionalPercent.DenominatorType.HUNDRED)
+              .build())) {
+        CompositeFilter.FilterDelegate delegate = new CompositeFilter.FilterDelegate(
+            Collections.emptyList(), null, null, clamped, mockRandom);
+        assertThat(delegate.shouldExecute()).isTrue();
+      }
+      verify(mockRandom, times(6)).nextInt(1_000_000);
     }
 
     @Test
@@ -1460,6 +1365,9 @@ public class CompositeFilterTest {
       verify(childCall).start(listenerCaptor.capture(), eq(headers));
 
       // Test streaming call methods delegation
+      when(childCall.isReady()).thenReturn(true);
+      assertThat(call.isReady()).isTrue();
+
       call.request(5);
       verify(childCall).request(5);
 
@@ -1471,6 +1379,9 @@ public class CompositeFilterTest {
 
       call.halfClose();
       verify(childCall).halfClose();
+
+      call.cancel("abort", null);
+      verify(childCall).cancel("abort", null);
 
       // Test response listener delegation
       ClientCall.Listener capturedListener = listenerCaptor.getValue();
@@ -1487,39 +1398,6 @@ public class CompositeFilterTest {
 
       // The nested filter must survive the RPC; it is shared across RPCs.
       verify(fakeFilter, never()).close();
-    }
-
-    @Test
-    public void clientInterceptor_unaryCall_methodsSafeAfterNoMatch() {
-      Matcher matcher = matcherNeverMatching();
-      ExtensionWithMatcher proto = createExtensionWithMatcher(matcher);
-
-      ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
-          provider.parseFilterConfig(Any.pack(proto), getFilterContext());
-
-      CompositeFilter filter = newFilter("composite");
-      ClientInterceptor interceptor = filter.buildClientInterceptor(result.config, null,
-          mock(ScheduledExecutorService.class));
-
-      Channel next = mock(Channel.class);
-      MethodDescriptor<Void, Void> method = createMockMethod();
-      ClientCall<Void, Void> call = interceptor.interceptCall(method, CallOptions.DEFAULT, next);
-
-      ClientCall.Listener<Void> listener = mock(ClientCall.Listener.class);
-      Metadata headers = new Metadata();
-      call.start(listener, headers);
-
-      ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
-      verify(listener).onClose(statusCaptor.capture(), any(Metadata.class));
-      assertThat(statusCaptor.getValue().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
-
-      // Stub call sequence after start() must not throw IllegalStateException("Not started")
-      assertThat(call.isReady()).isFalse();
-      call.request(1);
-      call.sendMessage(null);
-      call.setMessageCompression(false);
-      call.halfClose();
-      call.cancel("cancel", null);
     }
 
     @Test
@@ -1579,7 +1457,6 @@ public class CompositeFilterTest {
       ServerInterceptor interceptor = filter.buildServerInterceptor(result.config, null);
 
       ServerCall call = mock(ServerCall.class);
-      when(call.getAttributes()).thenReturn(io.grpc.Attributes.EMPTY);
       when(call.getMethodDescriptor()).thenReturn(createMockMethod());
 
       ServerCall.Listener childListener = mock(ServerCall.Listener.class);
@@ -1590,6 +1467,7 @@ public class CompositeFilterTest {
 
       ServerCallHandler next = mock(ServerCallHandler.class);
       ServerCall.Listener listener = interceptor.interceptCall(call, headers, next);
+      verify(fakeServerInterceptor).interceptCall(eq(call), eq(headers), eq(next));
 
       // Verify streaming message delegation
       listener.onMessage(null);
@@ -1766,6 +1644,23 @@ public class CompositeFilterTest {
               Any.pack(createExtensionWithMatcher(matcher)), getFilterContext());
       assertThat(result.errorDetail).isNull();
       assertThat(result.config.nestedFilterConfigs()).isEmpty();
+
+      CompositeFilter filter = newFilter("composite");
+      ClientInterceptor clientInterceptor = filter.buildClientInterceptor(
+          result.config, null, mock(ScheduledExecutorService.class));
+      Channel nextChannel = mock(Channel.class);
+      ClientCall nextCall = mock(ClientCall.class);
+      when(nextChannel.newCall(any(), any())).thenReturn(nextCall);
+      clientInterceptor.interceptCall(createMockMethod(), CallOptions.DEFAULT, nextChannel)
+          .start(mock(ClientCall.Listener.class), new Metadata());
+      verify(nextCall).start(any(), any());
+
+      ServerInterceptor serverInterceptor = filter.buildServerInterceptor(result.config, null);
+      ServerCall serverCall = mock(ServerCall.class);
+      when(serverCall.getMethodDescriptor()).thenReturn(createMockMethod());
+      ServerCallHandler nextHandler = mock(ServerCallHandler.class);
+      serverInterceptor.interceptCall(serverCall, new Metadata(), nextHandler);
+      verify(nextHandler).startCall(eq(serverCall), any(Metadata.class));
     }
 
     @Test
@@ -1962,9 +1857,8 @@ public class CompositeFilterTest {
           config, null, mock(ScheduledExecutorService.class));
       Channel nextChannel = mock(Channel.class);
       when(nextChannel.newCall(any(), any())).thenReturn(mock(ClientCall.class));
-      // The authority comes from the CallOptions when set, else from the channel.
       ClientCall<Void, Void> call = clientInterceptor.interceptCall(
-          createMockMethod(), CallOptions.DEFAULT.withAuthority("override-auth"), nextChannel);
+          createMockMethod(), CallOptions.DEFAULT, nextChannel);
       call.start(mock(ClientCall.Listener.class), new Metadata());
       verify(nextChannel).newCall(any(), any());
     }
@@ -2320,7 +2214,7 @@ public class CompositeFilterTest {
       Matcher topLevel = Matcher.newBuilder()
           .setMatcherList(Matcher.MatcherList.newBuilder()
               .addMatchers(createHeaderFieldMatcher("x-branch", "read",
-                  executeNestedFilter("request_reader", requestTypeUrl)))
+                  createExecuteAction("request_reader", requestTypeUrl)))
               .addMatchers(createHeaderFieldMatcher("x-branch", "skip",
                   Matcher.OnMatch.newBuilder()
                       .setAction(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
@@ -2340,7 +2234,7 @@ public class CompositeFilterTest {
           compositeProvider.parseFilterConfigOverride(
               Any.pack(ExtensionWithMatcherPerRoute.newBuilder()
                   .setXdsMatcher(matcherFallingThroughTo(
-                      executeNestedFilter("response_reader", responseTypeUrl)))
+                      createExecuteAction("response_reader", responseTypeUrl)))
                   .build()),
               getFilterContext());
       assertThat(override.errorDetail).isNull();
@@ -2380,7 +2274,7 @@ public class CompositeFilterTest {
     @Test
     public void emptyNameUnsupportedSideAndPayloadAccess_usesTypeUrlAndSkipsUnsupportedDelegate() {
       Matcher matcher = matcherFallingThroughTo(
-          executeNestedFilter("", FAKE_UNSUPPORTED_TYPE_URL)).build();
+          createExecuteAction("", FAKE_UNSUPPORTED_TYPE_URL)).build();
       ConfigOrError<CompositeFilter.CompositeFilterConfig> parsed =
           provider.parseFilterConfig(
               Any.pack(createExtensionWithMatcher(matcher)), getFilterContext());
@@ -2407,29 +2301,163 @@ public class CompositeFilterTest {
 
     @Test
     public void parseFilterConfig_flagDisabledNestedFilter_rejectedAtParseTime() {
-      System.clearProperty("GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_CLIENT");
-      String extAuthzTypeUrl =
-          "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz";
-      Matcher matcher = matcherFallingThroughTo(
-          executeNestedFilter("disabled_authz", extAuthzTypeUrl)).build();
+      String previous = System.clearProperty("GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_CLIENT");
+      try {
+        String extAuthzTypeUrl =
+            "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz";
+        Matcher matcher = matcherFallingThroughTo(
+            createExecuteAction("disabled_authz", extAuthzTypeUrl)).build();
+        ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
+            provider.parseFilterConfig(
+                Any.pack(createExtensionWithMatcher(matcher)), getFilterContext());
+        assertThat(result.config).isNull();
+        assertThat(result.errorDetail).contains("Action filter not found: " + extAuthzTypeUrl);
+      } finally {
+        if (previous != null) {
+          System.setProperty("GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_CLIENT", previous);
+        }
+      }
+    }
+
+    @Test
+    public void parseFilterConfig_invalidSafeRegex_returnsError() {
+      Matcher matcher = Matcher.newBuilder()
+          .setMatcherList(Matcher.MatcherList.newBuilder()
+              .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                  .setPredicate(Matcher.MatcherList.Predicate.newBuilder()
+                      .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
+                          .setInput(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
+                              .setName("request_headers")
+                              .setTypedConfig(Any.pack(HttpRequestHeaderMatchInput.newBuilder()
+                                  .setHeaderName("foo").build())))
+                          .setValueMatch(StringMatcher.newBuilder()
+                              .setSafeRegex(RegexMatcher.newBuilder().setRegex("[unclosed")))))
+                  .setOnMatch(createExecuteAction("child", FAKE_TYPE_URL))))
+          .build();
       ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
           provider.parseFilterConfig(
               Any.pack(createExtensionWithMatcher(matcher)), getFilterContext());
       assertThat(result.config).isNull();
-      assertThat(result.errorDetail).contains("Action filter not found: " + extAuthzTypeUrl);
+      assertThat(result.errorDetail).contains("Failed to create matcher:");
     }
 
-    /** An ExecuteFilterAction running one nested filter of {@code typeUrl}, with empty config. */
-    private static Matcher.OnMatch executeNestedFilter(String filterName, String typeUrl) {
-      return Matcher.OnMatch.newBuilder()
-          .setAction(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
-              .setName(filterName + "_action")
-              .setTypedConfig(Any.pack(ExecuteFilterAction.newBuilder()
-                  .setTypedConfig(TypedExtensionConfig.newBuilder()
-                      .setName(filterName)
-                      .setTypedConfig(Any.newBuilder().setTypeUrl(typeUrl)))
-                  .build())))
+    @Test
+    public void buildInterceptor_nullFilterLookupWithNestedFilter_throwsNpe() {
+      CompositeFilter.CompositeFilterConfig config = configWithChild("child");
+      CompositeFilter noLookup = new CompositeFilter(/* filterLookup= */ null);
+      NullPointerException e = assertThrows(NullPointerException.class, () ->
+          noLookup.buildClientInterceptor(config, null, mock(ScheduledExecutorService.class)));
+      assertThat(e).hasMessageThat().contains("FilterContext.filterLookup()");
+    }
+
+    @Test
+    public void celMatchContext_matchesPathMethodCallOptionsAndChannelAuthority() throws Exception {
+      CelCompiler compiler = CelCompilerFactory.standardCelCompilerBuilder()
+          .addVar("request", SimpleType.DYN)
           .build();
+      CelAbstractSyntaxTree ast = compiler.compile(
+          "request.method == 'POST' && request.path == '/service/method'"
+              + " && request.host == 'expected-host'").getAst();
+      CelMatcher celMatcher = CelMatcher.newBuilder()
+          .setExprMatch(CelExpression.newBuilder()
+              .setCelExprChecked(CelProtoAbstractSyntaxTree.fromCelAst(ast).toCheckedExpr()))
+          .build();
+      Matcher matcher = Matcher.newBuilder()
+          .setMatcherList(Matcher.MatcherList.newBuilder()
+              .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                  .setPredicate(Matcher.MatcherList.Predicate.newBuilder()
+                      .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
+                          .setInput(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
+                              .setTypedConfig(Any.pack(
+                                  HttpAttributesCelMatchInput.getDefaultInstance())))
+                          .setCustomMatch(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
+                              .setTypedConfig(Any.pack(celMatcher)))))
+                  .setOnMatch(createExecuteAction("child", FAKE_TYPE_URL))))
+          .build();
+      CompositeFilter.CompositeFilterConfig config = provider.parseFilterConfig(
+          Any.pack(createExtensionWithMatcher(matcher)), getFilterContext()).config;
+      CompositeFilter filter = newFilter("composite");
+
+      // Client: CallOptions authority takes precedence over channel authority.
+      ClientInterceptor clientInterceptor = filter.buildClientInterceptor(
+          config, null, mock(ScheduledExecutorService.class));
+      ClientCall childCall = mock(ClientCall.class);
+      when(fakeClientInterceptor.interceptCall(any(), any(), any())).thenReturn(childCall);
+      Channel next = mock(Channel.class);
+      when(next.authority()).thenReturn("wrong-channel-host");
+      clientInterceptor.interceptCall(
+              createMockMethod(), CallOptions.DEFAULT.withAuthority("expected-host"), next)
+          .start(mock(ClientCall.Listener.class), new Metadata());
+      verify(childCall, times(1)).start(any(), any());
+
+      // Client: falls back to channel authority when CallOptions has none.
+      when(next.authority()).thenReturn("expected-host");
+      clientInterceptor.interceptCall(createMockMethod(), CallOptions.DEFAULT, next)
+          .start(mock(ClientCall.Listener.class), new Metadata());
+      verify(childCall, times(2)).start(any(), any());
+
+      // Server: matches call.getAuthority().
+      ServerInterceptor serverInterceptor = filter.buildServerInterceptor(config, null);
+      ServerCall serverCall = mock(ServerCall.class);
+      when(serverCall.getMethodDescriptor()).thenReturn(createMockMethod());
+      when(serverCall.getAuthority()).thenReturn("expected-host");
+      serverInterceptor.interceptCall(serverCall, new Metadata(), mock(ServerCallHandler.class));
+      verify(fakeServerInterceptor).interceptCall(eq(serverCall), any(), any());
+    }
+
+    @Test
+    public void matcherTree_exactAndPrefixMatch_routesRpcsToSelectedBranch() {
+      com.github.xds.core.v3.TypedExtensionConfig headerInput =
+          com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
+              .setName("request_headers")
+              .setTypedConfig(Any.pack(
+                  HttpRequestHeaderMatchInput.newBuilder().setHeaderName("x-route").build()))
+              .build();
+      Matcher.OnMatch skip = Matcher.OnMatch.newBuilder()
+          .setAction(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
+              .setName("skip")
+              .setTypedConfig(Any.pack(SkipFilter.getDefaultInstance())))
+          .build();
+      Matcher.OnMatch runChild = createExecuteAction("child", FAKE_TYPE_URL);
+
+      Matcher exactTree = Matcher.newBuilder()
+          .setMatcherTree(Matcher.MatcherTree.newBuilder()
+              .setInput(headerInput)
+              .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                  .putMap("run", runChild)
+                  .putMap("bypass", skip)))
+          .build();
+      Matcher prefixTree = Matcher.newBuilder()
+          .setMatcherTree(Matcher.MatcherTree.newBuilder()
+              .setInput(headerInput)
+              .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                  .putMap("/admin", runChild)
+                  .putMap("/public", skip)))
+          .build();
+
+      CompositeFilter filter = newFilter("composite");
+      Metadata.Key<String> key = Metadata.Key.of("x-route", Metadata.ASCII_STRING_MARSHALLER);
+      for (Object[] tc : new Object[][] {{exactTree, "run", "bypass"},
+          {prefixTree, "/admin/users", "/public/home"}}) {
+        CompositeFilter.CompositeFilterConfig cfg = provider.parseFilterConfig(
+            Any.pack(createExtensionWithMatcher((Matcher) tc[0])), getFilterContext()).config;
+        ServerInterceptor interceptor = filter.buildServerInterceptor(cfg, null);
+
+        ServerCall matchCall = mock(ServerCall.class);
+        when(matchCall.getMethodDescriptor()).thenReturn(createMockMethod());
+        Metadata runHeaders = new Metadata();
+        runHeaders.put(key, (String) tc[1]);
+        interceptor.interceptCall(matchCall, runHeaders, mock(ServerCallHandler.class));
+        verify(fakeServerInterceptor).interceptCall(eq(matchCall), eq(runHeaders), any());
+
+        ServerCall skipCall = mock(ServerCall.class);
+        when(skipCall.getMethodDescriptor()).thenReturn(createMockMethod());
+        Metadata skipHeaders = new Metadata();
+        skipHeaders.put(key, (String) tc[2]);
+        ServerCallHandler next = mock(ServerCallHandler.class);
+        interceptor.interceptCall(skipCall, skipHeaders, next);
+        verify(next).startCall(eq(skipCall), eq(skipHeaders));
+      }
     }
   }
 
@@ -2459,6 +2487,9 @@ public class CompositeFilterTest {
 
     @Rule(order = 1)
     public DataPlaneRule dataPlane = new DataPlaneRule(controlPlane);
+
+    /** Created on first use by {@link #stub()}; {@link DataPlaneRule} shuts it down. */
+    private ManagedChannel channel;
 
     /**
      * A103: "Support for the composite filter will be guarded by the
@@ -2608,19 +2639,6 @@ public class CompositeFilterTest {
     //
     // RBAC is a server-side-only filter, nested here inside a client-side composite filter.
     // ---------------------------------------------------------------------------------------------
-
-    @Test
-    public void nestedFilterUnsupportedOnThisSide_rpcFailsWithUnavailable() {
-      pushCompositeConfig(matcherOnHeader("run",
-          executeAction("rbac", Any.pack(RBAC.getDefaultInstance()))));
-
-      StatusRuntimeException e = assertThrows(StatusRuntimeException.class,
-          () -> callWithMatchHeader());
-
-      assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
-      assertThat(e.getStatus().getDescription())
-          .contains("Filter rbac is not supported on client side");
-    }
 
     @Test
     public void multiBranchSideMismatchAndSampling_isolatesBranches() {
@@ -2773,7 +2791,9 @@ public class CompositeFilterTest {
     }
 
     private SimpleServiceGrpc.SimpleServiceBlockingStub stub() {
-      ManagedChannel channel = dataPlane.getManagedChannel();
+      if (channel == null) {
+        channel = dataPlane.getManagedChannel();
+      }
       return SimpleServiceGrpc.newBlockingStub(channel)
           .withDeadlineAfter(10, TimeUnit.SECONDS);
     }

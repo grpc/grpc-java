@@ -41,6 +41,7 @@ import com.google.protobuf.Any;
 import io.envoyproxy.envoy.config.core.v3.SocketAddress.Protocol;
 import io.envoyproxy.envoy.extensions.common.matching.v3.ExtensionWithMatcher;
 import io.envoyproxy.envoy.extensions.common.matching.v3.ExtensionWithMatcherPerRoute;
+import io.envoyproxy.envoy.extensions.filters.common.matcher.action.v3.SkipFilter;
 import io.envoyproxy.envoy.extensions.filters.http.composite.v3.Composite;
 import io.envoyproxy.envoy.extensions.filters.http.composite.v3.ExecuteFilterAction;
 import io.envoyproxy.envoy.extensions.filters.http.composite.v3.FilterChainConfiguration;
@@ -2370,6 +2371,7 @@ public class XdsServerWrapperTest {
           .containsExactly("a", "b", "a", "b", STATEFUL_1).inOrder();
       assertThat(lds1Snapshot.get(0).isShutdown()).isTrue();
       assertThat(lds1Snapshot.get(2).isShutdown()).isTrue();
+      assertThat(severeLogs).isEmpty();
     } finally {
       System.clearProperty("GRPC_EXPERIMENTAL_XDS_COMPOSITE_FILTER");
     }
@@ -2522,7 +2524,10 @@ public class XdsServerWrapperTest {
                                 .build())))
                         .setValueMatch(com.github.xds.type.matcher.v3.StringMatcher.newBuilder()
                             .setExact("never"))))
-                .setOnMatch(onNoMatch)))
+                .setOnMatch(com.github.xds.type.matcher.v3.Matcher.OnMatch.newBuilder()
+                    .setAction(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
+                        .setName("skip_unused")
+                        .setTypedConfig(Any.pack(SkipFilter.getDefaultInstance()))))))
         .setOnNoMatch(onNoMatch)
         .build();
   }

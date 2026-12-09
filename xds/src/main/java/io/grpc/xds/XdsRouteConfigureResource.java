@@ -218,9 +218,8 @@ class XdsRouteConfigureResource extends XdsResourceType<RdsUpdate> {
     Map<String, FilterConfig> overrideConfigs = new HashMap<>();
     for (String name : rawFilterConfigMap.keySet()) {
       Any anyConfig = rawFilterConfigMap.get(name);
-      String typeUrl = anyConfig.getTypeUrl();
       boolean isOptional = false;
-      if (typeUrl.equals(TYPE_URL_FILTER_CONFIG)) {
+      if (anyConfig.getTypeUrl().equals(TYPE_URL_FILTER_CONFIG)) {
         io.envoyproxy.envoy.config.route.v3.FilterConfig filterConfig;
         try {
           filterConfig =
@@ -231,7 +230,6 @@ class XdsRouteConfigureResource extends XdsResourceType<RdsUpdate> {
         }
         isOptional = filterConfig.getIsOptional();
         anyConfig = filterConfig.getConfig();
-        typeUrl = anyConfig.getTypeUrl();
       }
       Filter.UnpackedFilterConfig unpacked;
       try {
@@ -240,7 +238,7 @@ class XdsRouteConfigureResource extends XdsResourceType<RdsUpdate> {
         return StructOrError.fromError(
             "FilterConfig [" + name + "] contains invalid proto: " + e);
       }
-      typeUrl = unpacked.typeUrl;
+      String typeUrl = unpacked.typeUrl;
       Message rawConfig = unpacked.rawConfig;
       Filter.Provider provider = filterRegistry.get(typeUrl);
       // A filter disabled on both sides (e.g. behind an env flag that is off) is unsupported.

@@ -311,8 +311,9 @@ interface Filter extends Closeable {
 
     /**
      * Looks up the shared instance of a config from {@link FilterConfig#nestedFilterConfigs}.
-     * Only for filters that run other filters; only valid inside {@code build*Interceptor}; null
-     * when the instance was not created by the xDS resolver/server.
+     * Only for filters that run other filters; only valid inside {@code build*Interceptor} and
+     * {@code requires*PayloadAccess}; null when the instance was not created by the xDS
+     * resolver/server.
      */
     @Nullable
     abstract Function<NamedFilterConfig, Filter> filterLookup();

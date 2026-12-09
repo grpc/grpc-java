@@ -48,6 +48,7 @@ import com.google.protobuf.util.Durations;
 import com.google.re2j.Pattern;
 import io.envoyproxy.envoy.extensions.common.matching.v3.ExtensionWithMatcher;
 import io.envoyproxy.envoy.extensions.common.matching.v3.ExtensionWithMatcherPerRoute;
+import io.envoyproxy.envoy.extensions.filters.common.matcher.action.v3.SkipFilter;
 import io.envoyproxy.envoy.extensions.filters.http.composite.v3.Composite;
 import io.envoyproxy.envoy.extensions.filters.http.composite.v3.ExecuteFilterAction;
 import io.envoyproxy.envoy.extensions.filters.http.composite.v3.FilterChainConfiguration;
@@ -1785,28 +1786,6 @@ public class XdsNameResolverTest {
     }
   }
 
-  /** A nested filter and a top-level filter with the same name and type are one instance. */
-  @Test
-  public void filterState_nestedAndTopLevelSameNameShareInstance() {
-    System.setProperty("GRPC_EXPERIMENTAL_XDS_COMPOSITE_FILTER", "true");
-    try {
-      StatefulFilter.Provider statefulProvider = filterStateTestSetupResolverWithComposite();
-      FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
-
-      xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
-          new NamedFilterConfig("g", new StatefulFilter.Config("g")),
-          new NamedFilterConfig("c", parseComposite(
-              compositeAnyWrapping(executeStatefulChain("g")))),
-          new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG)));
-      createAndDeliverClusterUpdates(xdsClient, cluster1);
-      assertClusterResolutionResult(call1, cluster1);
-
-      assertThat(statefulFilterNames(statefulProvider)).containsExactly("g");
-    } finally {
-      System.clearProperty("GRPC_EXPERIMENTAL_XDS_COMPOSITE_FILTER");
-    }
-  }
-
   /**
    * A nested filter reachable only through an RDS override is created when the override arrives
    * and closed, once, when a later RDS drops it; nothing else is touched.
@@ -1877,9 +1856,11 @@ public class XdsNameResolverTest {
       Route baseRoute = Route.forAction(
           RouteMatch.withPathExactOnly(call1.getFullMethodNameForPath()),
           RouteAction.forCluster(cluster1, NO_HASH_POLICIES, null, null, false),
-          ImmutableMap.of(STATEFUL_1, parseCompositeOverride(executeStatefulChain("ignored"))));
+          ImmutableMap.of(
+              STATEFUL_1, parseCompositeOverride(executeStatefulChain("ignored-type")),
+              "not-in-hcm", parseCompositeOverride(executeStatefulChain("ignored-absent"))));
 
-      // RDS 1: composite override under non-composite STATEFUL_1 is ignored; "c" runs "a".
+      // RDS 1: overrides under non-composite STATEFUL_1 or an absent top-level name are ignored.
       xdsClient.deliverRdsUpdate(RDS_RESOURCE_NAME, VirtualHost.create(
           "stateful-vhost", ImmutableList.of(expectedLdsResourceName),
           ImmutableList.of(baseRoute), NO_FILTER_OVERRIDES));
@@ -2161,38 +2142,6 @@ public class XdsNameResolverTest {
     }
   }
 
-  /**
-   * An override for a filter name the HCM does not have is never applied, so the nested filter it
-   * declares is not created; the same override under the composite's name creates it.
-   */
-  @Test
-  public void filterState_overrideOfAbsentTopLevelFilter_nestedFilterNotCreated() {
-    System.setProperty("GRPC_EXPERIMENTAL_XDS_COMPOSITE_FILTER", "true");
-    try {
-      StatefulFilter.Provider statefulProvider = filterStateTestSetupResolverWithComposite();
-      FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
-      xdsClient.deliverLdsUpdateForRdsNameWithFilters(RDS_RESOURCE_NAME, ImmutableList.of(
-          new NamedFilterConfig("c", parseComposite(
-              compositeAnyWrapping(executeStatefulChain("a")))),
-          new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG)));
-      CompositeFilter.CompositeFilterConfig override =
-          parseCompositeOverride(executeStatefulChain("x"));
-
-      xdsClient.deliverRdsUpdate(RDS_RESOURCE_NAME,
-          filterStateTestTwoRouteVhost(ImmutableMap.of("not-in-hcm", override)));
-      createAndDeliverClusterUpdates(xdsClient, cluster1);
-      assertClusterResolutionResult(call1, cluster1);
-      assertThat(statefulFilterNames(statefulProvider)).containsExactly("a");
-
-      xdsClient.deliverRdsUpdate(RDS_RESOURCE_NAME,
-          filterStateTestTwoRouteVhost(ImmutableMap.of("c", override)));
-      assertClusterResolutionResult(call1, cluster1);
-      assertThat(statefulFilterNames(statefulProvider)).containsExactly("a", "x");
-    } finally {
-      System.clearProperty("GRPC_EXPERIMENTAL_XDS_COMPOSITE_FILTER");
-    }
-  }
-
   private StatefulFilter.Provider filterStateTestSetupResolverWithComposite(
       Filter.Provider... extraProviders) {
     StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
@@ -2321,7 +2270,10 @@ public class XdsNameResolverTest {
                                 .build())))
                         .setValueMatch(com.github.xds.type.matcher.v3.StringMatcher.newBuilder()
                             .setExact("never"))))
-                .setOnMatch(onNoMatch)))
+                .setOnMatch(com.github.xds.type.matcher.v3.Matcher.OnMatch.newBuilder()
+                    .setAction(com.github.xds.core.v3.TypedExtensionConfig.newBuilder()
+                        .setName("skip_unused")
+                        .setTypedConfig(Any.pack(SkipFilter.getDefaultInstance()))))))
         .setOnNoMatch(onNoMatch)
         .build();
   }
@@ -3958,20 +3910,24 @@ public class XdsNameResolverTest {
 
   /**
    * A filter nested in a composite reads payloads through the same raw-message interceptor as a
-   * top-level one, so the composite has to report what its nested filters need.
+   * top-level one, so the composite has to report what its nested filters need (including via
+   * per-route overrides and for response payloads).
    */
   @Test
-  public void rawMessageClientInterceptor_nestedFilterRequiresRequestPayloadAccess() {
+  public void rawMessageClientInterceptor_nestedFilterRequiresPayloadAccess() {
     System.setProperty("GRPC_EXPERIMENTAL_XDS_COMPOSITE_FILTER", "true");
     try {
-      String payloadTypeUrl = "type.googleapis.com/grpc.test.RequestPayloadStatefulFilter";
+      String reqTypeUrl = "type.googleapis.com/grpc.test.RequestPayloadStatefulFilter";
+      String respTypeUrl = "type.googleapis.com/grpc.test.ResponsePayloadStatefulFilter";
       filterStateTestSetupResolverWithComposite(
-          new StatefulFilter.Provider(payloadTypeUrl, true, false));
+          new StatefulFilter.Provider(reqTypeUrl, true, false),
+          new StatefulFilter.Provider(respTypeUrl, false, true));
       FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
 
+      // Top-level composite requests request-payload access.
       xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
           new NamedFilterConfig("composite", parseComposite(compositeAnyWrapping(
-              executeChain(statefulTypedConfig("reader", payloadTypeUrl))))),
+              executeChain(statefulTypedConfig("req-reader", reqTypeUrl))))),
           new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG)));
       createAndDeliverClusterUpdates(xdsClient, cluster1);
 
@@ -3980,6 +3936,26 @@ public class XdsNameResolverTest {
           .isNotSameInstanceAs(call1.methodDescriptor.getRequestMarshaller());
       assertThat(testCall.methodDescriptor.getResponseMarshaller())
           .isSameInstanceAs(call1.methodDescriptor.getResponseMarshaller());
+
+      // Per-route override swaps to response-payload access only.
+      VirtualHost respOverrideVhost = VirtualHost.create(
+          "stateful-vhost", ImmutableList.of(expectedLdsResourceName),
+          ImmutableList.of(Route.forAction(
+              RouteMatch.withPathExactOnly(call1.getFullMethodNameForPath()),
+              RouteAction.forCluster(cluster1, NO_HASH_POLICIES, null, null, false),
+              ImmutableMap.of("composite", parseCompositeOverride(
+                  executeChain(statefulTypedConfig("resp-reader", respTypeUrl)))))),
+          NO_FILTER_OVERRIDES);
+      xdsClient.deliverLdsUpdateWithFilters(respOverrideVhost, ImmutableList.of(
+          new NamedFilterConfig("composite", parseComposite(compositeAnyWrapping(
+              executeChain(statefulTypedConfig("req-reader", reqTypeUrl))))),
+          new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG)));
+
+      assertClusterResolutionResult(call1, cluster1);
+      assertThat(testCall.methodDescriptor.getRequestMarshaller())
+          .isSameInstanceAs(call1.methodDescriptor.getRequestMarshaller());
+      assertThat(testCall.methodDescriptor.getResponseMarshaller())
+          .isNotSameInstanceAs(call1.methodDescriptor.getResponseMarshaller());
     } finally {
       System.clearProperty("GRPC_EXPERIMENTAL_XDS_COMPOSITE_FILTER");
     }

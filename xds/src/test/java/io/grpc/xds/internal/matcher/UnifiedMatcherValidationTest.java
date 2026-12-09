@@ -120,6 +120,35 @@ public class UnifiedMatcherValidationTest {
     MatchResult<String> result = matcher.match(MatchContext.newBuilder().build());
     assertThat(result.matched).isTrue();
     assertThat(result.actions).containsExactly("top-fallback");
+
+    // MatcherList + onNoMatch traversal.
+    Matcher listProto = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                .setPredicate(Matcher.MatcherList.Predicate.newBuilder()
+                    .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
+                        .setInput(headerInput)
+                        .setValueMatch(com.github.xds.type.matcher.v3.StringMatcher.newBuilder()
+                            .setExact("v"))))
+                .setOnMatch(Matcher.OnMatch.newBuilder()
+                    .setAction(TypedExtensionConfig.newBuilder().setName("list-action")))))
+        .setOnNoMatch(Matcher.OnMatch.newBuilder()
+            .setAction(TypedExtensionConfig.newBuilder().setName("list-fallback")))
+        .build();
+    List<String> listVisited = new ArrayList<>();
+    UnifiedMatcher.fromProto(listProto, false, false, TypedExtensionConfig::getName)
+        .forEachAction(listVisited::add);
+    assertThat(listVisited).containsExactly("list-action", "list-fallback").inOrder();
+
+    // NoOpMatcher traversal.
+    Matcher noopProto = Matcher.newBuilder()
+        .setOnNoMatch(Matcher.OnMatch.newBuilder()
+            .setAction(TypedExtensionConfig.newBuilder().setName("noop-action")))
+        .build();
+    List<String> noopVisited = new ArrayList<>();
+    UnifiedMatcher.fromProto(noopProto, true, true, TypedExtensionConfig::getName)
+        .forEachAction(noopVisited::add);
+    assertThat(noopVisited).containsExactly("noop-action");
   }
 
   @Test

@@ -438,7 +438,7 @@ final class XdsServerWrapper extends Server {
     @Nullable
     private FilterChain defaultFilterChain;
     private boolean stopped;
-    private final Map<FilterChain, AtomicReference<ServerRoutingConfig>> savedRdsRoutingConfigRef
+    private final Map<FilterChain, AtomicReference<ServerRoutingConfig>> savedRdsRoutingConfigRef 
         = new HashMap<>();
 
     private DiscoveryState(String resourceName) {
@@ -904,14 +904,6 @@ final class XdsServerWrapper extends Server {
 
   @VisibleForTesting
   final class ConfigApplyingInterceptor implements ServerInterceptor {
-    private final ServerInterceptor noopInterceptor = new ServerInterceptor() {
-      @Override
-      public <ReqT, RespT> Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
-          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
-        return next.startCall(call, headers);
-      }
-    };
-
     @Override
     public <ReqT, RespT> Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
         Metadata headers, ServerCallHandler<ReqT, RespT> next) {
@@ -952,7 +944,7 @@ final class XdsServerWrapper extends Server {
             + "route: only Route.non_forwarding_action should be allowed."), new Metadata());
         return new ServerCall.Listener<ReqT>() {};
       }
-      ServerInterceptor routeInterceptor = noopInterceptor;
+      ServerInterceptor routeInterceptor = NOOP_SERVER_INTERCEPTOR;
       Map<Route, ServerInterceptor> perRouteInterceptors = routingConfig.interceptors();
       if (perRouteInterceptors != null && perRouteInterceptors.get(selectedRoute) != null) {
         routeInterceptor = perRouteInterceptors.get(selectedRoute);

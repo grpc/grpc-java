@@ -47,7 +47,7 @@ public abstract class UnifiedMatcher<A> {
    * Parses a proto Matcher into a UnifiedMatcher, retaining raw {@link TypedExtensionConfig}
    * actions.
    */
-  public static UnifiedMatcher<TypedExtensionConfig> fromProto(Matcher proto) {
+  static UnifiedMatcher<TypedExtensionConfig> fromProto(Matcher proto) {
     return fromProto(proto, /* allowKeepMatching= */ true, /* allowEmptyMatcher= */ true,
         Function.identity());
   }

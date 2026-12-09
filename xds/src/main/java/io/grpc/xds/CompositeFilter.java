@@ -28,7 +28,6 @@ import com.google.re2j.PatternSyntaxException;
 import io.envoyproxy.envoy.extensions.common.matching.v3.ExtensionWithMatcher;
 import io.envoyproxy.envoy.extensions.common.matching.v3.ExtensionWithMatcherPerRoute;
 import io.envoyproxy.envoy.extensions.filters.common.matcher.action.v3.SkipFilter;
-import io.envoyproxy.envoy.extensions.filters.http.composite.v3.Composite;
 import io.envoyproxy.envoy.extensions.filters.http.composite.v3.ExecuteFilterAction;
 import io.envoyproxy.envoy.type.v3.FractionalPercent;
 import io.grpc.CallOptions;
@@ -65,7 +64,7 @@ import javax.annotation.Nullable;
  * The composite filter of gRFC A103: a matcher tree that selects which nested filters to run for
  * each RPC.
  *
- * <p>The composite holds no instance state of its own. Nested filter instances are owned by the
+ * <p>The composite holds no per-config state of its own. Nested filter instances are owned by the
  * same registry in the resolver or server that owns the top-level filters, keyed by filter name
  * and type. Filters with the same name and type share one instance, whether nested or top-level.
  * The config declares them through {@link FilterConfig#nestedFilterConfigs()} and the composite
@@ -77,6 +76,8 @@ final class CompositeFilter implements Filter {
       "type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcher";
   static final String TYPE_URL_EXTENSION_WITH_MATCHER_PER_ROUTE =
       "type.googleapis.com/envoy.extensions.common.matching.v3.ExtensionWithMatcherPerRoute";
+  private static final String TYPE_URL_COMPOSITE =
+      "type.googleapis.com/envoy.extensions.filters.http.composite.v3.Composite";
   private static final Logger logger = Logger.getLogger(CompositeFilter.class.getName());
 
   @Nullable
@@ -131,9 +132,18 @@ final class CompositeFilter implements Filter {
         return ConfigOrError.fromError(unpacked.errorDetail);
       }
       ExtensionWithMatcher proto = unpacked.config;
-      if (!proto.hasExtensionConfig()
-          || !proto.getExtensionConfig().hasTypedConfig()
-          || !proto.getExtensionConfig().getTypedConfig().is(Composite.class)) {
+      if (!proto.hasExtensionConfig() || !proto.getExtensionConfig().hasTypedConfig()) {
+        return ConfigOrError.fromError(
+            "ExtensionWithMatcher.extension_config must contain an empty Composite proto");
+      }
+      Filter.UnpackedFilterConfig extensionConfig;
+      try {
+        extensionConfig = Filter.unpackTypedStruct(proto.getExtensionConfig().getTypedConfig());
+      } catch (InvalidProtocolBufferException e) {
+        return ConfigOrError.fromError(
+            "Invalid ExtensionWithMatcher.extension_config proto: " + e);
+      }
+      if (!TYPE_URL_COMPOSITE.equals(extensionConfig.typeUrl)) {
         return ConfigOrError.fromError(
             "ExtensionWithMatcher.extension_config must contain an empty Composite proto");
       }
@@ -532,32 +542,25 @@ final class CompositeFilter implements Filter {
     // Keyed by FilterDelegate instance identity (FilterDelegate does not override equals/hashCode).
     Map<FilterDelegate, StatusOr<I>> resolved = new HashMap<>();
     effective.matcher.forEachAction(delegate -> {
-      if (delegate != FilterDelegate.SKIP) {
-        resolved.put(
-            delegate, resolveDelegate(delegate, isServer, buildInterceptor, combineInterceptors));
+      if (delegate == FilterDelegate.SKIP) {
+        return;
       }
+      Status unsupportedError = delegate.unsupportedError(isServer);
+      if (unsupportedError != null) {
+        resolved.put(delegate, StatusOr.fromStatus(unsupportedError));
+        return;
+      }
+      List<I> interceptors = new ArrayList<>(delegate.configs.size());
+      for (NamedFilterConfig nested : delegate.configs) {
+        I interceptor = buildInterceptor.apply(nestedFilter(nested), nested.filterConfig);
+        if (interceptor != null) {
+          interceptors.add(interceptor);
+        }
+      }
+      I combined = interceptors.isEmpty() ? null : combineInterceptors.apply(interceptors);
+      resolved.put(delegate, StatusOr.fromValue(combined));
     });
     return Collections.unmodifiableMap(resolved);
-  }
-
-  private <I> StatusOr<I> resolveDelegate(
-      FilterDelegate delegate,
-      boolean isServer,
-      BiFunction<Filter, FilterConfig, I> buildInterceptor,
-      Function<List<I>, I> combineInterceptors) {
-    Status unsupportedError = delegate.unsupportedError(isServer);
-    if (unsupportedError != null) {
-      return StatusOr.fromStatus(unsupportedError);
-    }
-    List<I> interceptors = new ArrayList<>(delegate.configs.size());
-    for (NamedFilterConfig nested : delegate.configs) {
-      I interceptor = buildInterceptor.apply(nestedFilter(nested), nested.filterConfig);
-      if (interceptor != null) {
-        interceptors.add(interceptor);
-      }
-    }
-    I combined = interceptors.isEmpty() ? null : combineInterceptors.apply(interceptors);
-    return StatusOr.fromValue(combined);
   }
 
   private Filter nestedFilter(NamedFilterConfig nested) {
@@ -597,7 +600,7 @@ final class CompositeFilter implements Filter {
     }
     if (matchResult.actions.size() != 1) {
       return StatusOr.fromStatus(Status.INTERNAL.withDescription(
-          "no filter chain found for matched composite filter action"));
+          "composite filter: matcher succeeded but did not return actions"));
     }
     FilterDelegate delegate = matchResult.actions.get(0);
     if (delegate == FilterDelegate.SKIP) {
@@ -617,10 +620,10 @@ final class CompositeFilter implements Filter {
   }
 
   /**
-   * Relies on the {@link ClientCall} contract: {@code start()} must complete before any method
-   * other than {@code cancel()} is called, so a {@code cancel()} racing {@code start()} from
-   * another thread is outside the contract. The delegate is published before it is started, so
-   * whatever the listener sends from inside {@code start()} already reaches it.
+   * Relies on the {@link ClientCall} contract: calls are not thread-safe except {@code request()},
+   * and {@code start()} completes before other methods are invoked. The delegate is published
+   * before it is started, so whatever the listener sends from inside {@code start()} already
+   * reaches it.
    */
   private static final class CompositeClientCall<ReqT, RespT>
       extends ForwardingClientCall<ReqT, RespT> {
@@ -631,7 +634,7 @@ final class CompositeFilter implements Filter {
     private final Map<FilterDelegate, StatusOr<ClientInterceptor>> interceptorsMap;
     // Null until start().
     private volatile ClientCall<ReqT, RespT> delegate;
-    // cancel() is the only method allowed before start(); it is recorded and reported from start().
+    // Records a pre-start cancel() so a subsequent start() fails cleanly without opening a call.
     private volatile Status cancelledBeforeStart;
 
     CompositeClientCall(MethodDescriptor<ReqT, RespT> method, CallOptions callOptions,

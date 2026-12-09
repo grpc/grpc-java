@@ -115,7 +115,7 @@ final class MatcherTree<A> extends UnifiedMatcher<A> {
       for (OnMatch<A> onMatch : exactMatchMap.values()) {
         onMatch.forEachAction(actionConsumer);
       }
-    } else if (prefixTrie != null) {
+    } else {
       prefixTrie.forEachOnMatch(onMatch -> onMatch.forEachAction(actionConsumer));
     }
     if (onNoMatch != null) {
