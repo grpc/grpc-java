@@ -60,6 +60,7 @@ import io.grpc.SynchronizationContext;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.internal.FakeClock;
+import io.grpc.internal.GrpcAttributes;
 import io.grpc.internal.PickSubchannelArgsImpl;
 import io.grpc.stub.StreamObserver;
 import io.grpc.testing.GrpcCleanupRule;
@@ -558,13 +559,8 @@ public class AutoShardingLoadBalancerTest {
   }
 
   @Test
-  public void targetWithLocalityToken_allEndpointsInOneLocality_isSubstituted()
-      throws Exception {
-    // What a child of weighted_target sees under xDS: only its own locality's endpoints.
-    deliverEndpoints(
-        retargetedConfig("target/%s"),
-        endpointInLocality("a", "us-central1-a"),
-        endpointInLocality("b", "us-central1-a"));
+  public void targetWithLocalityToken_isSubstitutedWithTheLocalityAttribute() throws Exception {
+    deliverAddressesInLocality(retargetedConfig("target/%s"), "us-central1-a", "a", "b");
 
     assertThat(takeRequest().getInitialClientConfig().getTarget())
         .isEqualTo("target/us-central1-a");
@@ -572,7 +568,7 @@ public class AutoShardingLoadBalancerTest {
 
   @Test
   public void targetWithTwoLocalityTokens_substitutesOnlyTheFirst() throws Exception {
-    deliverEndpoints(retargetedConfig("target/%s/%s"), endpointInLocality("a", "us-central1-a"));
+    deliverAddressesInLocality(retargetedConfig("target/%s/%s"), "us-central1-a", "a");
 
     assertThat(takeRequest().getInitialClientConfig().getTarget())
         .isEqualTo("target/us-central1-a/%s");
@@ -581,10 +577,10 @@ public class AutoShardingLoadBalancerTest {
   @Test
   public void changedLocality_createsANewClientEvenThoughTheConfigIsUnchanged() throws Exception {
     AutoShardingLoadBalancerConfig localityConfig = retargetedConfig("target/%s");
-    deliverEndpoints(localityConfig, endpointInLocality("a", "us-central1-a"));
+    deliverAddressesInLocality(localityConfig, "us-central1-a", "a");
     takeRequest();
 
-    deliverEndpoints(localityConfig, endpointInLocality("a", "us-central1-b"));
+    deliverAddressesInLocality(localityConfig, "us-central1-b", "a");
 
     assertThat(channelFactory.keys).containsExactly(CHANNEL_FACTORY_KEY);
     assertThat(service.streamCount.get()).isEqualTo(2);
@@ -593,43 +589,16 @@ public class AutoShardingLoadBalancerTest {
   }
 
   @Test
-  public void targetWithLocalityToken_someEndpointsWithoutLocality_substitutesEmptyString()
-      throws Exception {
-    deliverEndpoints(
-        retargetedConfig("target/%s"),
-        endpointInLocality("a", "us-central1-a"),
-        endpoints("b").get(0));
-
-    assertThat(takeRequest().getInitialClientConfig().getTarget()).isEqualTo("target/");
-  }
-
-  @Test
-  public void targetWithLocalityToken_endpointsRetracted_neverTargetsTheEmptyLocality()
-      throws Exception {
-    AutoShardingLoadBalancerConfig localityConfig = retargetedConfig("target/%s");
-    deliverEndpoints(localityConfig, endpointInLocality("a", "us-central1-a"));
-    takeRequest();
-
-    // An empty update carries no locality, and is rejected before a target is resolved from it.
-    deliverEndpoints(localityConfig);
-    deliverEndpoints(localityConfig, endpointInLocality("a", "us-central1-a"));
-
-    assertThat(service.streamCount.get()).isEqualTo(2);
-    assertThat(takeRequest().getInitialClientConfig().getTarget())
-        .isEqualTo("target/us-central1-a");
-  }
-
-  @Test
   public void targetChangedWhileEndpointsRetracted_appliesOnceEndpointsReturn()
       throws Exception {
-    deliverEndpoints(retargetedConfig("target/%s"), endpointInLocality("a", "us-central1-a"));
+    deliverAddressesInLocality(retargetedConfig("target/%s"), "us-central1-a", "a");
     takeRequest();
 
-    deliverEndpoints(retargetedConfig("other/%s"));
+    deliverAddressesInLocality(retargetedConfig("other/%s"), "us-central1-a");
 
     assertThat(service.streamCount.get()).isEqualTo(1);
 
-    deliverEndpoints(retargetedConfig("other/%s"), endpointInLocality("a", "us-central1-a"));
+    deliverAddressesInLocality(retargetedConfig("other/%s"), "us-central1-a", "a");
 
     assertThat(takeRequest().getInitialClientConfig().getTarget())
         .isEqualTo("other/us-central1-a");
@@ -643,37 +612,16 @@ public class AutoShardingLoadBalancerTest {
   }
 
   @Test
-  public void targetWithLocalityToken_endpointsSpanLocalities_substitutesEmptyString()
+  public void targetWithLocalityToken_noLocalityAttribute_ignoresEndpointLocalities()
       throws Exception {
-    // The policy is doing its own locality picking, so it sees endpoints from every locality.
-    // gRFC A119 says the token is not meant to be used here; the target must not end up depending
-    // on which endpoint the resolver happened to list first.
+    // No weighted_target above, as when the policy picks the locality itself, on a cluster whose
+    // endpoints are all in one locality.
     deliverEndpoints(
         retargetedConfig("target/%s"),
         endpointInLocality("a", "us-central1-a"),
-        endpointInLocality("b", "us-central1-b"));
+        endpointInLocality("b", "us-central1-a"));
 
     assertThat(takeRequest().getInitialClientConfig().getTarget()).isEqualTo("target/");
-  }
-
-  @Test
-  public void targetWithLocalityToken_endpointReordering_doesNotRecreateTheClient()
-      throws Exception {
-    AutoShardingLoadBalancerConfig localityConfig = retargetedConfig("target/%s");
-    deliverEndpoints(
-        localityConfig,
-        endpointInLocality("a", "us-central1-a"),
-        endpointInLocality("b", "us-central1-b"));
-    takeRequest();
-
-    // Same endpoints, other order. Sourcing the locality from the first endpoint would change the
-    // target here and reconnect the client to a different sharding resource.
-    deliverEndpoints(
-        localityConfig,
-        endpointInLocality("b", "us-central1-b"),
-        endpointInLocality("a", "us-central1-a"));
-
-    assertThat(service.streamCount.get()).isEqualTo(1);
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -1328,6 +1276,20 @@ public class AutoShardingLoadBalancerTest {
         ResolvedAddresses.newBuilder()
             .setAddresses(endpoints(hostnames))
             .setAttributes(attributesWithChannelFactory())
+            .setLoadBalancingPolicyConfig(config)
+            .build());
+  }
+
+  /** Delivers endpoints with the locality that {@code weighted_target} gives its children. */
+  private Status deliverAddressesInLocality(
+      AutoShardingLoadBalancerConfig config, String locality, String... hostnames) {
+    return acceptAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(endpoints(hostnames))
+            .setAttributes(
+                attributesWithChannelFactory().toBuilder()
+                    .set(GrpcAttributes.ATTR_LOCALITY, locality)
+                    .build())
             .setLoadBalancingPolicyConfig(config)
             .build());
   }

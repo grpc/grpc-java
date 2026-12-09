@@ -40,6 +40,7 @@ import io.grpc.StatusOr;
 import io.grpc.SynchronizationContext;
 import io.grpc.internal.BackoffPolicy;
 import io.grpc.internal.ExponentialBackoffPolicy;
+import io.grpc.internal.GrpcAttributes;
 import io.grpc.internal.GrpcUtil;
 import java.util.ArrayList;
 import java.util.List;
@@ -183,13 +184,16 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
     }
 
     // Decide what changes. The key identifies the channel, so a different factory under the same
-    // key changes nothing. The target depends on the locality of the endpoints, so it can change
-    // while the configuration does not. With no client, as before the first update or after a
-    // rejected one, both are new.
+    // key changes nothing. The target depends on the locality a parent policy supplies, so it can
+    // change while the configuration does not. With no client, as before the first update or
+    // after a rejected one, both are new.
     boolean channelFactoryKeyChanged =
         shardingConnection == null
             || !config.getChannelFactoryKey().equals(newConfig.getChannelFactoryKey());
-    String target = resolveTarget(newConfig.getAutoshardingTarget(), sharedLocality(endpoints));
+    String target =
+        resolveTarget(
+            newConfig.getAutoshardingTarget(),
+            resolvedAddresses.getAttributes().get(GrpcAttributes.ATTR_LOCALITY));
     boolean targetChanged =
         shardingConnection == null || !target.equals(shardingConnection.client.getTarget());
 
@@ -316,24 +320,6 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
             new AssignmentWatcherImpl());
     client.start();
     return client;
-  }
-
-  /**
-   * Returns the locality every endpoint is in, or null if any endpoint has none or they differ.
-   * Under xDS this is the {@code weighted_target_experimental} child name.
-   */
-  @Nullable
-  private static String sharedLocality(List<EquivalentAddressGroup> endpoints) {
-    String shared = null;
-    for (EquivalentAddressGroup endpoint : endpoints) {
-      String endpointLocality =
-          endpoint.getAttributes().get(EquivalentAddressGroup.ATTR_LOCALITY_NAME);
-      if (endpointLocality == null || (shared != null && !shared.equals(endpointLocality))) {
-        return null;
-      }
-      shared = endpointLocality;
-    }
-    return shared;
   }
 
   /**

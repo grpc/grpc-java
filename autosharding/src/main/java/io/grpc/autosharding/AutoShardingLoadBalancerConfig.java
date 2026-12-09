@@ -40,8 +40,9 @@ final class AutoShardingLoadBalancerConfig {
    * Identifies the assignments this client should receive.
    *
    * <p>May contain a single {@code %s} token. Before sending the target to the sharding service,
-   * the LB policy replaces it with the {@link io.grpc.EquivalentAddressGroup#ATTR_LOCALITY_NAME}
-   * that all endpoints share, or with the empty string when they don't share one.
+   * the LB policy replaces it with the locality that a parent {@code weighted_target} policy
+   * supplies in {@link io.grpc.internal.GrpcAttributes#ATTR_LOCALITY}, or with the empty string
+   * when there is none.
    */
   private final String autoshardingTarget;
 
