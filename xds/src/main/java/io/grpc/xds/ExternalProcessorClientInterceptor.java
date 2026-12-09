@@ -28,6 +28,7 @@ import static io.grpc.xds.internal.extproc.ExternalProcessorUtil.toHeaderMap;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Struct;
 import io.envoyproxy.envoy.extensions.filters.http.ext_proc.v3.ProcessingMode;
@@ -778,20 +779,15 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       wrappedListener.onReadyNotify();
     }
 
-    private boolean isRequestSidecarCompletedOrReady() {
-      ExtProcStreamState state = extProcStreamState.get();
-      // requestDraining being false only means it is not currently draining; if draining in this
-      // direction has already completed, the sidecar will not be used again for requests.
-      if (state.isCompleted() || requestDrainComplete.get()) {
-        return true;
-      }
-      if (requestDraining.get()) {
+    @GuardedBy("streamLock")
+    private boolean isRequestSidecarReady() {
+      if (extProcStreamState.get().isCompleted()
+          || requestDraining.get()
+          || requestDrainComplete.get()) {
         return false;
       }
-      synchronized (streamLock) {
-        ClientCallStreamObserver<ProcessingRequest> observer = extProcClientCallRequestObserver;
-        return observer != null && observer.isReady();
-      }
+      return extProcClientCallRequestObserver != null
+          && extProcClientCallRequestObserver.isReady();
     }
 
     private boolean isResponseSidecarCompletedOrReady() {
@@ -812,20 +808,19 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     @Override
     public boolean isReady() {
-      if (outboundPassThroughMode.get()) {
-        return super.isReady();
+      synchronized (streamLock) {
+        if (outboundPassThroughMode.get() || extProcStreamState.get().isCompleted()) {
+          return super.isReady();
+        }
+        if (dataPlaneCallState.get() == DataPlaneCallState.IDLE && !config.getObservabilityMode()) {
+          return false;
+        }
+        boolean sidecarReady = isRequestSidecarReady();
+        if (config.getObservabilityMode()) {
+          return super.isReady() && sidecarReady;
+        }
+        return sidecarReady;
       }
-      if (extProcStreamState.get().isCompleted()) {
-        return super.isReady();
-      }
-      if (dataPlaneCallState.get() == DataPlaneCallState.IDLE && !config.getObservabilityMode()) {
-        return false;
-      }
-      boolean sidecarReady = isRequestSidecarCompletedOrReady();
-      if (config.getObservabilityMode()) {
-        return super.isReady() && sidecarReady;
-      }
-      return sidecarReady;
     }
 
     @Override
