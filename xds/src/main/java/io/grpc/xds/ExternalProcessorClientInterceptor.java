@@ -533,8 +533,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             if (response.getRequestDrainRequests()
                 && currentProcessingMode.getRequestBodyMode()
                     == ProcessingMode.BodySendMode.GRPC) {
-              if (!requestEosSent.get() && requestDraining.compareAndSet(false, true)) {
-                activateCall();
+              if (!requestEosSent.get()
+                  && !requestDrainComplete.get()
+                  && requestDraining.compareAndSet(false, true)) {
                 sendToExtProc(ProcessingRequest.newBuilder()
                     .setRequestBody(HttpBody.newBuilder()
                         .setDrainComplete(true)
@@ -545,8 +546,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             if (response.getRequestDrainResponses()
                 && currentProcessingMode.getResponseBodyMode()
                     == ProcessingMode.BodySendMode.GRPC) {
-              if (!responseTrailersSent.get() && responseDraining.compareAndSet(false, true)) {
-                activateCall();
+              if (!responseTrailersSent.get()
+                  && !responseDrainComplete.get()
+                  && responseDraining.compareAndSet(false, true)) {
                 sendToExtProc(ProcessingRequest.newBuilder()
                     .setResponseBody(HttpBody.newBuilder()
                         .setDrainComplete(true)

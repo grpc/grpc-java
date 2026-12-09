@@ -9814,6 +9814,434 @@ public class ExternalProcessorClientInterceptorTest {
     channelManager.close();
   }
 
+  @Test
+  @SuppressWarnings("unchecked")
+  public void duplicateDrainRequestsAfterDrainComplete_areIgnored() throws Exception {
+    ExternalProcessor proto = ExternalProcessor.newBuilder()
+        .setGrpcService(GrpcService.newBuilder()
+            .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+                .setTargetUri("in-process:///" + extProcServerName)
+                .addChannelCredentialsPlugin(Any.newBuilder()
+                    .setTypeUrl("type.googleapis.com/envoy.extensions.grpc_service."
+                        + "channel_credentials.insecure.v3.InsecureCredentials")
+                    .build())
+                .build())
+            .build())
+        .setProcessingMode(ProcessingMode.newBuilder()
+            .setRequestBodyMode(ProcessingMode.BodySendMode.GRPC)
+            .setResponseBodyMode(ProcessingMode.BodySendMode.GRPC)
+            .setResponseHeaderMode(ProcessingMode.HeaderSendMode.SEND)
+            .setResponseTrailerMode(ProcessingMode.HeaderSendMode.SEND)
+            .build())
+        .build();
+    ConfigOrError<ExternalProcessorFilterConfig> configOrError =
+        provider.parseFilterConfig(Any.pack(proto), filterContext);
+    assertThat(configOrError.errorDetail).isNull();
+    ExternalProcessorFilterConfig filterConfig = configOrError.config;
+
+    final CountDownLatch headersHandledLatch = new CountDownLatch(1);
+    final CountDownLatch reqDrainSentLatch = new CountDownLatch(1);
+    final CountDownLatch respDrainSentLatch = new CountDownLatch(1);
+    final CountDownLatch extProcStreamCompletedLatch = new CountDownLatch(1);
+    final AtomicInteger requestDrainCompleteCount = new AtomicInteger(0);
+    final AtomicInteger responseDrainCompleteCount = new AtomicInteger(0);
+    final AtomicReference<StreamObserver<ProcessingResponse>> extProcResponseObserverRef =
+        new AtomicReference<>();
+
+    ExternalProcessorGrpc.ExternalProcessorImplBase extProcImpl =
+        new ExternalProcessorGrpc.ExternalProcessorImplBase() {
+          @Override
+          public StreamObserver<ProcessingRequest> process(
+              StreamObserver<ProcessingResponse> responseObserver) {
+            extProcResponseObserverRef.set(responseObserver);
+            return new StreamObserver<ProcessingRequest>() {
+              @Override
+              public void onNext(ProcessingRequest request) {
+                if (request.hasRequestHeaders()) {
+                  synchronized (responseObserver) {
+                    responseObserver.onNext(ProcessingResponse.newBuilder()
+                        .setRequestHeaders(HeadersResponse.newBuilder().build())
+                        .build());
+                  }
+                  headersHandledLatch.countDown();
+                } else if (request.hasRequestBody()
+                    && request.getRequestBody().getDrainComplete()) {
+                  requestDrainCompleteCount.incrementAndGet();
+                  reqDrainSentLatch.countDown();
+                } else if (request.hasResponseBody()
+                    && request.getResponseBody().getDrainComplete()) {
+                  responseDrainCompleteCount.incrementAndGet();
+                  respDrainSentLatch.countDown();
+                }
+              }
+
+              @Override
+              public void onError(Throwable t) {}
+
+              @Override
+              public void onCompleted() {
+                synchronized (responseObserver) {
+                  responseObserver.onCompleted();
+                }
+                extProcStreamCompletedLatch.countDown();
+              }
+            };
+          }
+        };
+    grpcCleanup.register(InProcessServerBuilder.forName(extProcServerName)
+        .addService(extProcImpl)
+        .directExecutor()
+        .build().start());
+
+    CachedChannelManager channelManager = new CachedChannelManager(config ->
+        grpcCleanup.register(
+            InProcessChannelBuilder.forName(extProcServerName).directExecutor().build()));
+
+    ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
+        filterConfig, channelManager, scheduler, FAKE_CONTEXT);
+
+    final List<String> serverReceivedMessages =
+        new java.util.concurrent.CopyOnWriteArrayList<>();
+    dataPlaneServiceRegistry.addService(ServerServiceDefinition.builder("test.TestService")
+        .addMethod(METHOD_BIDI_STREAMING, ServerCalls.asyncBidiStreamingCall(
+            new ServerCalls.BidiStreamingMethod<String, String>() {
+              @Override
+              public StreamObserver<String> invoke(StreamObserver<String> responseObserver) {
+                return new StreamObserver<String>() {
+                  @Override
+                  public void onNext(String value) {
+                    serverReceivedMessages.add(value);
+                    responseObserver.onNext("Echo: " + value);
+                  }
+
+                  @Override
+                  public void onError(Throwable t) {}
+
+                  @Override
+                  public void onCompleted() {
+                    responseObserver.onCompleted();
+                  }
+                };
+              }
+            }))
+        .build());
+
+    ManagedChannel dataPlaneChannel = grpcCleanup.register(
+        InProcessChannelBuilder.forName(dataPlaneServerName).directExecutor().build());
+
+    final List<String> appReceivedMessages = new java.util.concurrent.CopyOnWriteArrayList<>();
+    final AtomicReference<Status> appReceivedStatus = new AtomicReference<>();
+    final CountDownLatch appCloseLatch = new CountDownLatch(1);
+    ClientCall.Listener<String> appListener = new ClientCall.Listener<String>() {
+      @Override
+      public void onMessage(String message) {
+        appReceivedMessages.add(message);
+      }
+
+      @Override
+      public void onClose(Status status, Metadata trailers) {
+        appReceivedStatus.set(status);
+        appCloseLatch.countDown();
+      }
+    };
+
+    CallOptions callOptions = DEFAULT_CALL_OPTIONS.withExecutor(MoreExecutors.directExecutor());
+    ClientCall<String, String> proxyCall =
+        interceptCall(interceptor, METHOD_BIDI_STREAMING, callOptions, dataPlaneChannel);
+    proxyCall.start(appListener, new Metadata());
+    proxyCall.request(10);
+
+    assertThat(headersHandledLatch.await(5, TimeUnit.SECONDS)).isTrue();
+
+    // 1. Initiate and complete draining in both directions.
+    StreamObserver<ProcessingResponse> extProcResp = extProcResponseObserverRef.get();
+    synchronized (extProcResp) {
+      extProcResp.onNext(ProcessingResponse.newBuilder()
+          .setRequestDrainRequests(true)
+          .setRequestDrainResponses(true)
+          .build());
+    }
+    assertThat(reqDrainSentLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(respDrainSentLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(requestDrainCompleteCount.get()).isEqualTo(1);
+    assertThat(responseDrainCompleteCount.get()).isEqualTo(1);
+
+    synchronized (extProcResp) {
+      extProcResp.onNext(ProcessingResponse.newBuilder()
+          .setRequestBody(BodyResponse.newBuilder()
+              .setResponse(CommonResponse.newBuilder()
+                  .setBodyMutation(BodyMutation.newBuilder()
+                      .setStreamedResponse(StreamedBodyResponse.newBuilder()
+                          .setDrainComplete(true)
+                          .build())
+                      .build())
+                  .build())
+              .build())
+          .build());
+      extProcResp.onNext(ProcessingResponse.newBuilder()
+          .setResponseBody(BodyResponse.newBuilder()
+              .setResponse(CommonResponse.newBuilder()
+                  .setBodyMutation(BodyMutation.newBuilder()
+                      .setStreamedResponse(StreamedBodyResponse.newBuilder()
+                          .setDrainComplete(true)
+                          .build())
+                      .build())
+                  .build())
+              .build())
+          .build());
+    }
+    assertThat(proxyCall.isReady()).isTrue();
+
+    // 2. Ext-proc erroneously sends a 2nd drain request in both directions (without ever acking
+    //    a 2nd drain_complete). Both must be ignored.
+    synchronized (extProcResp) {
+      extProcResp.onNext(ProcessingResponse.newBuilder()
+          .setRequestDrainRequests(true)
+          .setRequestDrainResponses(true)
+          .build());
+    }
+
+    assertThat(requestDrainCompleteCount.get()).isEqualTo(1);
+    assertThat(responseDrainCompleteCount.get()).isEqualTo(1);
+    assertThat(proxyCall.isReady()).isTrue();
+
+    // 3. Subsequent request/response traffic and close complete normally without hanging.
+    proxyCall.sendMessage("After Duplicate Drain");
+    proxyCall.halfClose();
+
+    assertThat(appCloseLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(extProcStreamCompletedLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(serverReceivedMessages).containsExactly("After Duplicate Drain");
+    assertThat(appReceivedMessages).containsExactly("Echo: After Duplicate Drain");
+    assertThat(appReceivedStatus.get().isOk()).isTrue();
+
+    proxyCall.cancel("Cleanup", null);
+    channelManager.close();
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void
+      drainingStartsBeforeRequestHeadersResponse_mutationsInSubsequentRequestHeadersAreApplied()
+      throws Exception {
+    ExternalProcessor proto = ExternalProcessor.newBuilder()
+        .setGrpcService(GrpcService.newBuilder()
+            .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+                .setTargetUri("in-process:///" + extProcServerName)
+                .addChannelCredentialsPlugin(Any.newBuilder()
+                    .setTypeUrl("type.googleapis.com/envoy.extensions.grpc_service."
+                        + "channel_credentials.insecure.v3.InsecureCredentials")
+                    .build())
+                .build())
+            .build())
+        .setProcessingMode(ProcessingMode.newBuilder()
+            .setRequestBodyMode(ProcessingMode.BodySendMode.GRPC)
+            .setResponseBodyMode(ProcessingMode.BodySendMode.GRPC)
+            .setResponseHeaderMode(ProcessingMode.HeaderSendMode.SEND)
+            .setResponseTrailerMode(ProcessingMode.HeaderSendMode.SEND)
+            .build())
+        .build();
+    ConfigOrError<ExternalProcessorFilterConfig> configOrError =
+        provider.parseFilterConfig(Any.pack(proto), filterContext);
+    assertThat(configOrError.errorDetail).isNull();
+    ExternalProcessorFilterConfig filterConfig = configOrError.config;
+
+    final CountDownLatch reqHeadersReceivedLatch = new CountDownLatch(1);
+    final CountDownLatch reqDrainSentLatch = new CountDownLatch(1);
+    final CountDownLatch respDrainSentLatch = new CountDownLatch(1);
+    final CountDownLatch extProcStreamCompletedLatch = new CountDownLatch(1);
+    final AtomicReference<StreamObserver<ProcessingResponse>> extProcResponseObserverRef =
+        new AtomicReference<>();
+
+    ExternalProcessorGrpc.ExternalProcessorImplBase extProcImpl =
+        new ExternalProcessorGrpc.ExternalProcessorImplBase() {
+          @Override
+          public StreamObserver<ProcessingRequest> process(
+              StreamObserver<ProcessingResponse> responseObserver) {
+            extProcResponseObserverRef.set(responseObserver);
+            return new StreamObserver<ProcessingRequest>() {
+              @Override
+              public void onNext(ProcessingRequest request) {
+                if (request.hasRequestHeaders()) {
+                  reqHeadersReceivedLatch.countDown();
+                } else if (request.hasRequestBody()
+                    && request.getRequestBody().getDrainComplete()) {
+                  reqDrainSentLatch.countDown();
+                } else if (request.hasResponseBody()
+                    && request.getResponseBody().getDrainComplete()) {
+                  respDrainSentLatch.countDown();
+                }
+              }
+
+              @Override
+              public void onError(Throwable t) {}
+
+              @Override
+              public void onCompleted() {
+                synchronized (responseObserver) {
+                  responseObserver.onCompleted();
+                }
+                extProcStreamCompletedLatch.countDown();
+              }
+            };
+          }
+        };
+    grpcCleanup.register(InProcessServerBuilder.forName(extProcServerName)
+        .addService(extProcImpl)
+        .directExecutor()
+        .build().start());
+
+    CachedChannelManager channelManager = new CachedChannelManager(config ->
+        grpcCleanup.register(
+            InProcessChannelBuilder.forName(extProcServerName).directExecutor().build()));
+
+    ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
+        filterConfig, channelManager, scheduler, FAKE_CONTEXT);
+
+    final AtomicBoolean dataPlaneStarted = new AtomicBoolean(false);
+    final AtomicReference<Metadata> capturedHeaders = new AtomicReference<>();
+    final CountDownLatch dataPlaneStartedLatch = new CountDownLatch(1);
+    dataPlaneServiceRegistry.addService(ServerInterceptors.intercept(
+        ServerServiceDefinition.builder("test.TestService")
+            .addMethod(METHOD_BIDI_STREAMING, ServerCalls.asyncBidiStreamingCall(
+                new ServerCalls.BidiStreamingMethod<String, String>() {
+                  @Override
+                  public StreamObserver<String> invoke(StreamObserver<String> responseObserver) {
+                    return new StreamObserver<String>() {
+                      @Override
+                      public void onNext(String value) {
+                        responseObserver.onNext("Echo: " + value);
+                      }
+
+                      @Override
+                      public void onError(Throwable t) {}
+
+                      @Override
+                      public void onCompleted() {
+                        responseObserver.onCompleted();
+                      }
+                    };
+                  }
+                }))
+            .build(),
+        new ServerInterceptor() {
+          @Override
+          public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+              ServerCall<ReqT, RespT> call,
+              Metadata headers,
+              ServerCallHandler<ReqT, RespT> next) {
+            dataPlaneStarted.set(true);
+            capturedHeaders.set(headers);
+            dataPlaneStartedLatch.countDown();
+            return next.startCall(call, headers);
+          }
+        }));
+
+    ManagedChannel dataPlaneChannel = grpcCleanup.register(
+        InProcessChannelBuilder.forName(dataPlaneServerName).directExecutor().build());
+
+    final List<String> appReceivedMessages = new java.util.concurrent.CopyOnWriteArrayList<>();
+    final AtomicReference<Status> appReceivedStatus = new AtomicReference<>();
+    final CountDownLatch appCloseLatch = new CountDownLatch(1);
+    ClientCall.Listener<String> appListener = new ClientCall.Listener<String>() {
+      @Override
+      public void onMessage(String message) {
+        appReceivedMessages.add(message);
+      }
+
+      @Override
+      public void onClose(Status status, Metadata trailers) {
+        appReceivedStatus.set(status);
+        appCloseLatch.countDown();
+      }
+    };
+
+    CallOptions callOptions = DEFAULT_CALL_OPTIONS.withExecutor(MoreExecutors.directExecutor());
+    ClientCall<String, String> proxyCall =
+        interceptCall(interceptor, METHOD_BIDI_STREAMING, callOptions, dataPlaneChannel);
+    proxyCall.start(appListener, new Metadata());
+    proxyCall.request(10);
+
+    assertThat(reqHeadersReceivedLatch.await(5, TimeUnit.SECONDS)).isTrue();
+
+    // 1. Ext-proc initiates draining BEFORE sending request_headers response.
+    StreamObserver<ProcessingResponse> extProcResp = extProcResponseObserverRef.get();
+    synchronized (extProcResp) {
+      extProcResp.onNext(ProcessingResponse.newBuilder()
+          .setRequestDrainRequests(true)
+          .setRequestDrainResponses(true)
+          .build());
+    }
+    assertThat(reqDrainSentLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(respDrainSentLatch.await(5, TimeUnit.SECONDS)).isTrue();
+
+    // Call must NOT have been eagerly activated yet so subsequent header mutations are not lost.
+    assertThat(dataPlaneStarted.get()).isFalse();
+    assertThat(proxyCall.isReady()).isFalse();
+
+    // 2. Ext-proc now sends request_headers response with a header mutation.
+    synchronized (extProcResp) {
+      extProcResp.onNext(ProcessingResponse.newBuilder()
+          .setRequestHeaders(HeadersResponse.newBuilder()
+              .setResponse(CommonResponse.newBuilder()
+                  .setHeaderMutation(HeaderMutation.newBuilder()
+                      .addSetHeaders(
+                          io.envoyproxy.envoy.config.core.v3.HeaderValueOption.newBuilder()
+                              .setHeader(
+                                  io.envoyproxy.envoy.config.core.v3.HeaderValue.newBuilder()
+                                      .setKey("x-mutated-after-drain")
+                                      .setValue("true")
+                                      .build())
+                              .build())
+                      .build())
+                  .build())
+              .build())
+          .build());
+    }
+
+    assertThat(dataPlaneStartedLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    Metadata.Key<String> mutatedKey =
+        Metadata.Key.of("x-mutated-after-drain", Metadata.ASCII_STRING_MARSHALLER);
+    assertThat(capturedHeaders.get().get(mutatedKey)).isEqualTo("true");
+
+    // 3. Complete both drains and finish the RPC.
+    synchronized (extProcResp) {
+      extProcResp.onNext(ProcessingResponse.newBuilder()
+          .setRequestBody(BodyResponse.newBuilder()
+              .setResponse(CommonResponse.newBuilder()
+                  .setBodyMutation(BodyMutation.newBuilder()
+                      .setStreamedResponse(StreamedBodyResponse.newBuilder()
+                          .setDrainComplete(true)
+                          .build())
+                      .build())
+                  .build())
+              .build())
+          .build());
+      extProcResp.onNext(ProcessingResponse.newBuilder()
+          .setResponseBody(BodyResponse.newBuilder()
+              .setResponse(CommonResponse.newBuilder()
+                  .setBodyMutation(BodyMutation.newBuilder()
+                      .setStreamedResponse(StreamedBodyResponse.newBuilder()
+                          .setDrainComplete(true)
+                          .build())
+                      .build())
+                  .build())
+              .build())
+          .build());
+    }
+
+    proxyCall.sendMessage("Hello");
+    proxyCall.halfClose();
+
+    assertThat(appCloseLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(extProcStreamCompletedLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(appReceivedMessages).containsExactly("Echo: Hello");
+    assertThat(appReceivedStatus.get().isOk()).isTrue();
+
+    proxyCall.cancel("Cleanup", null);
+    channelManager.close();
+  }
+
   // --- Category 15: Inbound Backpressure (request(n) / pendingRequests) ---
 
   @Test
@@ -10022,6 +10450,7 @@ public class ExternalProcessorClientInterceptorTest {
                   sendDrainLatch.await();
                   synchronized (responseObserver) {
                     responseObserver.onNext(ProcessingResponse.newBuilder()
+                        .setRequestHeaders(HeadersResponse.newBuilder().build())
                         .setRequestDrainResponses(true)
                         .build());
                   }
