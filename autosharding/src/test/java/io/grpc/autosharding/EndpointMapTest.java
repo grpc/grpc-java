@@ -231,6 +231,22 @@ public class EndpointMapTest {
   }
 
   @Test
+  public void updateEndpoints_childrenRejectTheirAddresses_returnsTheLastRejection() {
+    assertThat(endpointMap.updateEndpoints(endpoints("a", "b", "c"), Attributes.EMPTY).isOk())
+        .isTrue();
+    activate(0);
+    activate(1);
+    activate(2);
+    childForHost("a").acceptStatus = Status.UNAVAILABLE.withDescription("rejected by a");
+    childForHost("b").acceptStatus = Status.UNAVAILABLE.withDescription("rejected by b");
+
+    Status status = endpointMap.updateEndpoints(endpoints("a", "b", "c"), Attributes.EMPTY);
+
+    assertThat(status.getDescription()).isEqualTo("rejected by b");
+    assertThat(childForHost("c").acceptCount).isEqualTo(2);
+  }
+
+  @Test
   public void updateEndpoints_removedHostname_shutsDownChild() {
     endpointMap.updateEndpoints(endpoints("a", "b"), Attributes.EMPTY);
     activate(0);
@@ -702,6 +718,7 @@ public class EndpointMapTest {
     private final Helper helper;
     private final FakeChildProvider provider;
     ResolvedAddresses lastAddresses;
+    Status acceptStatus = Status.OK;
     int acceptCount;
     int requestConnectionCount;
     boolean shutdown;
@@ -718,7 +735,7 @@ public class EndpointMapTest {
       if (provider.onAccept != null) {
         provider.onAccept.run();
       }
-      return Status.OK;
+      return acceptStatus;
     }
 
     @Override

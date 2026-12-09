@@ -188,7 +188,7 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
     // this tears the children down, so that in-flight picks stop resolving to endpoints the
     // resolver has retracted.
     List<EquivalentAddressGroup> endpoints = resolvedAddresses.getAddresses();
-    endpointMap.updateEndpoints(endpoints, resolvedAddresses.getAttributes());
+    Status childStatus = endpointMap.updateEndpoints(endpoints, resolvedAddresses.getAttributes());
     // The slice map indexes into the endpoints, so it is rebuilt with them.
     sliceMap = buildSliceMap();
     if (endpointMap.size() == 0) {
@@ -223,7 +223,7 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
     }
     config = newConfig;
     publishPicker();
-    return Status.OK;
+    return childStatus;
   }
 
   @Override

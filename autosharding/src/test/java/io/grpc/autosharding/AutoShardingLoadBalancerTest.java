@@ -491,6 +491,21 @@ public class AutoShardingLoadBalancerTest {
   }
 
   @Test
+  public void childRejectsItsAddresses_returnsItsStatusAndStillAppliesTheUpdate()
+      throws Exception {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
+    deliverAssignment(1, slice("", "a"), slice("m", "b"));
+    reportReady("a");
+    childForHost("a").acceptStatus = Status.UNAVAILABLE.withDescription("rejected by a");
+
+    Status status = deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    reportReady("b");
+
+    assertThat(status.getDescription()).isEqualTo("rejected by a");
+    assertThat(pickedHost(pick("z"))).isEqualTo("b");
+  }
+
+  @Test
   public void missingKeyHeader_dropsPickEvenWithFallback() throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
     deliverAssignment(1, slice("", "a"), slice("m", "b"));
@@ -1897,6 +1912,7 @@ public class AutoShardingLoadBalancerTest {
     private final FakeChildProvider provider;
     final Subchannel subchannel = mock(Subchannel.class);
     @Nullable String hostname;
+    Status acceptStatus = Status.OK;
     int requestConnectionCount;
     boolean shutdown;
 
@@ -1913,7 +1929,7 @@ public class AutoShardingLoadBalancerTest {
               .get(0)
               .getAttributes()
               .get(InternalEquivalentAddressGroup.ATTR_ADDRESS_NAME);
-      return Status.OK;
+      return acceptStatus;
     }
 
     @Override

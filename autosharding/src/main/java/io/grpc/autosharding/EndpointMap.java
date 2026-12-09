@@ -139,8 +139,10 @@ final class EndpointMap {
    *
    * @param endpoints the endpoints from the resolver, in the order the resolver supplied them
    * @param attributes the resolver attributes, forwarded to every child load balancer
+   * @return OK if every child load balancer accepted its addresses, otherwise the status of the
+   *     last one that did not. Every endpoint is updated either way
    */
-  void updateEndpoints(List<EquivalentAddressGroup> endpoints, Attributes attributes) {
+  Status updateEndpoints(List<EquivalentAddressGroup> endpoints, Attributes attributes) {
     Map<String, EquivalentAddressGroup> addressesByHostname = new LinkedHashMap<>();
     for (EquivalentAddressGroup endpoint : endpoints) {
       String hostname = hostnameOf(endpoint);
@@ -170,14 +172,20 @@ final class EndpointMap {
       holders.add(survivor != null ? survivor : new EndpointHolder(hostname));
     }
 
+    Status status = Status.OK;
     rebuilding = true;
     try {
       for (EndpointHolder holder : holders) {
-        holder.updateAddresses(addressesByHostname.get(holder.hostname), attributes);
+        Status childStatus =
+            holder.updateAddresses(addressesByHostname.get(holder.hostname), attributes);
+        if (!childStatus.isOk()) {
+          status = childStatus;
+        }
       }
     } finally {
       rebuilding = false;
     }
+    return status;
   }
 
   /** Returns the number of endpoints currently held. */
@@ -367,22 +375,12 @@ final class EndpointMap {
       return new PickerEndpoint(state, picker, this::exitIdle);
     }
 
-    void updateAddresses(EquivalentAddressGroup endpoint, Attributes attributes) {
-      Status status =
-          childLb.acceptResolvedAddresses(
-              ResolvedAddresses.newBuilder()
-                  .setAddresses(ImmutableList.of(endpoint))
-                  .setAttributes(attributes)
-                  .build());
-      if (!status.isOk()) {
-        // pick_first only rejects an address list it cannot use at all, which should not happen
-        // for the single well-formed endpoint we pass. Report it rather than silently dropping
-        // it; the endpoint simply stays in whatever state it was already in.
-        logger.log(
-            Level.WARNING,
-            "Child load balancer for endpoint {0} rejected its addresses: {1}",
-            new Object[] {hostname, status});
-      }
+    Status updateAddresses(EquivalentAddressGroup endpoint, Attributes attributes) {
+      return childLb.acceptResolvedAddresses(
+          ResolvedAddresses.newBuilder()
+              .setAddresses(ImmutableList.of(endpoint))
+              .setAttributes(attributes)
+              .build());
     }
 
     /** Starts connecting if this endpoint is IDLE. */
