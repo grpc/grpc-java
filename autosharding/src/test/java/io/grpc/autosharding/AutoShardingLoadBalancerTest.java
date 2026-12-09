@@ -178,7 +178,7 @@ public class AutoShardingLoadBalancerTest {
   }
 
   @Test
-  public void missingConfig_afterValidConfig_closesTheClientAndChannel() throws Exception {
+  public void missingConfig_afterValidConfig_keepsTheClientAndChannel() throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
     deliverAssignment(1, slice("", "a"));
     reportReady("a");
@@ -187,10 +187,14 @@ public class AutoShardingLoadBalancerTest {
     syncContext.execute(() -> childForHost("a").reportReady());
 
     assertThat(status.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
-    assertThat(channelFactory.isReleased(0)).isTrue();
-    assertThat(channelFactory.liveCallsAtRelease).containsExactly(0);
+    assertThat(channelFactory.released).isEmpty();
     assertThat(currentState).isEqualTo(TRANSIENT_FAILURE);
     assertThat(pick("k").getStatus().getDescription()).contains("no load balancing config");
+
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
+
+    assertThat(service.streamCount.get()).isEqualTo(1);
+    assertThat(pickedHost(pick("k"))).isEqualTo("a");
   }
 
   @Test
@@ -213,13 +217,29 @@ public class AutoShardingLoadBalancerTest {
   }
 
   @Test
-  public void missingChannelFactory_closesTheClientAndChannel() throws Exception {
+  public void missingChannelFactory_keyAndTargetUnchanged_appliesTheUpdate() throws Exception {
+    deliverAddresses(configWithKeyHeader(KEY_HEADER), "a");
+    deliverAssignment(1, slice("", "a"), slice("m", "b"));
+    reportReady("a");
+
+    // Only a new client needs the factory, and this update needs none.
+    Status status = deliverWithoutChannelFactory(configWithKeyHeader(OTHER_KEY_HEADER), "a", "b");
+    reportReady("b");
+
+    assertThat(status.isOk()).isTrue();
+    assertThat(service.streamCount.get()).isEqualTo(1);
+    assertThat(channelFactory.released).isEmpty();
+    assertThat(currentState).isEqualTo(READY);
+    assertThat(pickedHost(pick(OTHER_KEY_HEADER, "z"))).isEqualTo("b");
+  }
+
+  @Test
+  public void missingChannelFactory_keyChanged_closesTheClientAndChannel() throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, false), "a");
     deliverAssignment(1, slice("", "a"));
     reportReady("a");
 
-    // The factory is required on every update, even when the key is unchanged.
-    Status status = deliverWithoutChannelFactory(config(CHANNEL_FACTORY_KEY, false), "a");
+    Status status = deliverWithoutChannelFactory(config(OTHER_CHANNEL_FACTORY_KEY, false), "a");
 
     assertThat(status.isOk()).isFalse();
     // The stream is cancelled before its channel is handed back.
@@ -230,41 +250,37 @@ public class AutoShardingLoadBalancerTest {
   }
 
   @Test
-  public void missingChannelFactory_thenSuppliedAgain_startsAfresh() throws Exception {
+  public void missingChannelFactory_thenSupplied_keepsServingThePreviousAssignment()
+      throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, false), "a");
     deliverAssignment(1, slice("", "a"));
     reportReady("a");
-    deliverWithoutChannelFactory(config(CHANNEL_FACTORY_KEY, false), "a");
+    deliverWithoutChannelFactory(config(OTHER_CHANNEL_FACTORY_KEY, false), "a");
 
-    Status status = deliverAddresses(config(CHANNEL_FACTORY_KEY, false), "a");
+    Status status = deliverAddresses(config(OTHER_CHANNEL_FACTORY_KEY, false), "a");
 
-    // A new channel and client under the same key, and the previous assignment is not reused.
+    // A new client under the new key, and the previous assignment is served until it reports.
     assertThat(status.isOk()).isTrue();
-    assertThat(channelFactory.keys).containsExactly(CHANNEL_FACTORY_KEY, CHANNEL_FACTORY_KEY);
+    assertThat(channelFactory.keys)
+        .containsExactly(CHANNEL_FACTORY_KEY, OTHER_CHANNEL_FACTORY_KEY)
+        .inOrder();
     assertThat(service.streamCount.get()).isEqualTo(2);
-    PickResult queued = pick("k");
-    assertThat(queued.getStatus().isOk()).isTrue();
-    assertThat(queued.getSubchannel()).isNull();
-
-    deliverAssignment(1, slice("", "a"));
-
+    assertThat(currentState).isEqualTo(READY);
     assertThat(pickedHost(pick("k"))).isEqualTo("a");
   }
 
   @Test
-  public void missingChannelFactory_inFallback_thenSuppliedAgain_queuesInsteadOfFallingBack() {
+  public void missingChannelFactory_inFallback_thenSupplied_keepsFallingBack() {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
     fakeClock.forwardNanos(ASSIGNMENT_TIMEOUT_NANOS);
     reportReady("a");
     assertThat(pickedHost(pick("k"))).isEqualTo("a");
-    deliverWithoutChannelFactory(config(CHANNEL_FACTORY_KEY, true), "a");
+    deliverWithoutChannelFactory(config(OTHER_CHANNEL_FACTORY_KEY, true), "a");
 
-    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
+    deliverAddresses(config(OTHER_CHANNEL_FACTORY_KEY, true), "a");
 
-    // The previous client's error is dropped with it, so the new client gets its own wait.
-    PickResult queued = pick("k");
-    assertThat(queued.getStatus().isOk()).isTrue();
-    assertThat(queued.getSubchannel()).isNull();
+    // The previous client's error is kept, so RPCs keep falling back while the new client waits.
+    assertThat(pickedHost(pick("k"))).isEqualTo("a");
   }
 
   @Test
@@ -394,14 +410,9 @@ public class AutoShardingLoadBalancerTest {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
     reportReady("a");
 
-    // The previous client was closed with the endpoints, and its assignment dropped.
-    assertThat(currentState).isEqualTo(CONNECTING);
-    PickResult queued = pick("k");
-    assertThat(queued.getStatus().isOk()).isTrue();
-    assertThat(queued.getSubchannel()).isNull();
-
-    deliverAssignment(1, slice("", "a"));
-
+    // The client and its assignment were kept, so RPCs are routed at once.
+    assertThat(service.streamCount.get()).isEqualTo(1);
+    assertThat(channelFactory.released).isEmpty();
     assertThat(currentState).isEqualTo(READY);
     assertThat(pickedHost(pick("k"))).isEqualTo("a");
   }
@@ -420,17 +431,15 @@ public class AutoShardingLoadBalancerTest {
   }
 
   @Test
-  public void endpointsRetracted_closesTheClientAndChannel() throws Exception {
+  public void keyChangedWhileEndpointsRetracted_appliesOnceEndpointsReturn() throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
     deliverAssignment(1, slice("", "a"));
 
     deliverAddresses(config(OTHER_CHANNEL_FACTORY_KEY, true));
 
-    // The stream is cancelled before its channel is handed back, so no later assignment can
-    // revive the policy. Nothing is leased for the new key until an update is accepted.
-    assertThat(channelFactory.isReleased(0)).isTrue();
-    assertThat(channelFactory.liveCallsAtRelease).containsExactly(0);
+    // An update rejected for having no endpoints changes nothing else.
     assertThat(channelFactory.keys).containsExactly(CHANNEL_FACTORY_KEY);
+    assertThat(channelFactory.released).isEmpty();
     assertThat(pick("k").getStatus().getDescription()).contains("no endpoints");
 
     deliverAddresses(config(OTHER_CHANNEL_FACTORY_KEY, true), "a");
@@ -438,6 +447,7 @@ public class AutoShardingLoadBalancerTest {
     assertThat(channelFactory.keys)
         .containsExactly(CHANNEL_FACTORY_KEY, OTHER_CHANNEL_FACTORY_KEY)
         .inOrder();
+    assertThat(channelFactory.isReleased(0)).isTrue();
   }
 
   @Test
@@ -445,7 +455,7 @@ public class AutoShardingLoadBalancerTest {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, false), "a");
     reportReady("a");
 
-    Status status = deliverWithoutChannelFactory(config(CHANNEL_FACTORY_KEY, false), "b");
+    Status status = deliverWithoutChannelFactory(config(OTHER_CHANNEL_FACTORY_KEY, false), "b");
 
     assertThat(status.isOk()).isFalse();
     assertThat(childForHost("a").shutdown).isTrue();
@@ -457,7 +467,7 @@ public class AutoShardingLoadBalancerTest {
     deliverAssignment(1, slice("", "a"));
     reportReady("a");
 
-    deliverWithoutChannelFactory(config(CHANNEL_FACTORY_KEY, true), "a");
+    deliverWithoutChannelFactory(config(OTHER_CHANNEL_FACTORY_KEY, true), "a");
     syncContext.execute(() -> childForHost("a").reportReady());
 
     // The failure stands until an update is accepted, whatever the endpoints report meanwhile.
@@ -472,8 +482,6 @@ public class AutoShardingLoadBalancerTest {
 
     deliverAddresses(configWithKeyHeader(OTHER_KEY_HEADER));
     deliverAddresses(configWithKeyHeader(OTHER_KEY_HEADER), "a", "b");
-    // The update without endpoints closed the previous client, so the new one reports afresh.
-    deliverAssignment(1, slice("", "a"), slice("m", "b"));
     reportReady("a");
     reportReady("b");
 
@@ -548,15 +556,17 @@ public class AutoShardingLoadBalancerTest {
   }
 
   @Test
-  public void changedTarget_restartsStreamWithoutNewChannel() throws Exception {
+  public void changedTarget_restartsStreamOnANewLease() throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
     takeRequest();
 
     deliverAddresses(retargetedConfig("other-target"), "a");
 
-    assertThat(channelFactory.keys).containsExactly(CHANNEL_FACTORY_KEY);
-    // The new client streams on the same channel, so its lease stays open.
-    assertThat(channelFactory.released).isEmpty();
+    // Every new client takes a lease of its own before the previous one is closed, so that a
+    // factory sharing one channel per key keeps the channel open.
+    assertThat(channelFactory.keys).containsExactly(CHANNEL_FACTORY_KEY, CHANNEL_FACTORY_KEY);
+    assertThat(channelFactory.isReleased(0)).isTrue();
+    assertThat(channelFactory.openLeasesAtRelease).containsExactly(1);
     assertThat(service.streamCount.get()).isEqualTo(2);
     assertThat(takeRequest().getInitialClientConfig().getTarget()).isEqualTo("other-target");
   }
@@ -585,7 +595,7 @@ public class AutoShardingLoadBalancerTest {
 
     deliverAddressesInLocality(localityConfig, "us-central1-b", "a");
 
-    assertThat(channelFactory.keys).containsExactly(CHANNEL_FACTORY_KEY);
+    assertThat(channelFactory.keys).containsExactly(CHANNEL_FACTORY_KEY, CHANNEL_FACTORY_KEY);
     assertThat(service.streamCount.get()).isEqualTo(2);
     assertThat(takeRequest().getInitialClientConfig().getTarget())
         .isEqualTo("target/us-central1-b");
@@ -635,8 +645,6 @@ public class AutoShardingLoadBalancerTest {
   public void beforeFirstAssignment_queuesRpcs() {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
 
-    // CONNECTING lets a parent priority policy fail over if the sharding service doesn't answer
-    // in time.
     assertThat(currentState).isEqualTo(CONNECTING);
     PickResult result = pick("anything");
     assertThat(result.getSubchannel()).isNull();
@@ -1011,7 +1019,6 @@ public class AutoShardingLoadBalancerTest {
     deliverAssignment(1, slice("", "a"));
     fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
 
-    // The connection the timer started goes idle again.
     syncContext.execute(() -> childForHost("a").reportIdle());
 
     assertThat(currentState).isEqualTo(IDLE);
@@ -1077,7 +1084,6 @@ public class AutoShardingLoadBalancerTest {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
     deliverAssignment(1, slice("", "a"), slice("m", "b"));
 
-    // All endpoints are IDLE, but IDLE would cancel a parent priority policy's failover timer.
     assertThat(currentState).isEqualTo(CONNECTING);
     fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS - 1);
     assertThat(activatedHostnames()).isEmpty();
@@ -1099,7 +1105,6 @@ public class AutoShardingLoadBalancerTest {
     assertThat(currentState).isEqualTo(IDLE);
     fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
 
-    // The queued RPC connected its own endpoint, so the timer had nothing left to do.
     assertThat(activatedHostnames()).containsExactly("b");
   }
 
@@ -1128,7 +1133,7 @@ public class AutoShardingLoadBalancerTest {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
     deliverAssignment(1, slice("", "a"));
 
-    deliverWithoutChannelFactory(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    deliverWithoutConfig("a", "b");
     fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
 
     assertThat(currentState).isEqualTo(TRANSIENT_FAILURE);
@@ -1157,7 +1162,6 @@ public class AutoShardingLoadBalancerTest {
     assertThat(activatedHostnames()).isEmpty();
     deliverAssignment(1, slice("", "a"), slice("m", "b"));
 
-    // No timer: the channel already asked to connect.
     assertThat(activatedHostnames()).containsExactly("a");
     fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
     assertThat(activatedHostnames()).containsExactly("a");
@@ -1173,7 +1177,6 @@ public class AutoShardingLoadBalancerTest {
     syncContext.execute(loadBalancer::requestConnection);
     deliverAssignment(1, slice("", "a"));
 
-    // Nothing to connect, so no endpoint will report: the picker is published right away.
     assertThat(currentState).isEqualTo(READY);
     assertThat(pickedHost(pick("k"))).isEqualTo("a");
   }
@@ -1189,7 +1192,6 @@ public class AutoShardingLoadBalancerTest {
     syncContext.execute(loadBalancer::requestConnection);
     fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
 
-    // One attempt, from the request: the timer was cancelled rather than adding another.
     assertThat(activatedHostnames()).containsExactly("a");
     assertThat(childForHost("a").requestConnectionCount).isEqualTo(1);
   }
@@ -1222,18 +1224,28 @@ public class AutoShardingLoadBalancerTest {
   @Test
   public void rejectedUpdate_discardsARequestToExitIdle() throws Exception {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
-    // Takes the first client's stream, so that the assignment below reaches the second client.
-    currentServerStream();
     syncContext.execute(loadBalancer::requestConnection);
-    deliverWithoutChannelFactory(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    deliverWithoutConfig("a", "b");
 
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
     deliverAssignment(1, slice("", "a"));
 
-    // The request did not survive the rejection, so the first result starts the timer instead.
     assertThat(activatedHostnames()).isEmpty();
     fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
     assertThat(activatedHostnames()).containsExactly("a");
+  }
+
+  @Test
+  public void firstResultAfterRejectedUpdate_startsNoInitialConnectTimer() throws Exception {
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    deliverWithoutConfig("a", "b");
+
+    deliverAssignment(1, slice("", "a"));
+    deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
+    fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
+
+    assertThat(currentState).isEqualTo(IDLE);
+    assertThat(activatedHostnames()).isEmpty();
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -1249,7 +1261,6 @@ public class AutoShardingLoadBalancerTest {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a", "b");
     deliverAssignment(1, slice("", "a"));
 
-    // The request did not survive the TRANSIENT_FAILURE, so the first result starts the timer.
     assertThat(activatedHostnames()).isEmpty();
     fakeClock.forwardNanos(INITIAL_CONNECT_DELAY_NANOS);
     assertThat(activatedHostnames()).containsExactly("a");
@@ -1327,7 +1338,7 @@ public class AutoShardingLoadBalancerTest {
     deliverAddresses(config(CHANNEL_FACTORY_KEY, true), "a");
     deliverAssignment(1, slice("", "a"));
     reportReady("a");
-    deliverWithoutChannelFactory(config(CHANNEL_FACTORY_KEY, true), "a");
+    deliverWithoutConfig("a");
 
     syncContext.execute(
         () -> loadBalancer.handleNameResolutionError(Status.UNAVAILABLE.withDescription("boom")));
@@ -1738,6 +1749,11 @@ public class AutoShardingLoadBalancerTest {
     // Every createChannel() call, including the ones that throw.
     int attempts;
 
+    // Leases still open right after each release. A factory sharing one channel per key shuts the
+    // channel down when this drops to zero.
+    final List<Integer> openLeasesAtRelease = new ArrayList<>();
+    private int openLeases;
+
     // Calls on each released channel that had not been cancelled when it was released.
     final List<Integer> liveCallsAtRelease = new ArrayList<>();
 
@@ -1748,6 +1764,7 @@ public class AutoShardingLoadBalancerTest {
         throw new IllegalArgumentException("unknown channel factory key");
       }
       keys.add(channelFactoryKey);
+      openLeases++;
       WrappedChannel channel = new WrappedChannel(shardingChannel);
       created.add(channel);
       return new ChannelLease() {
@@ -1766,6 +1783,8 @@ public class AutoShardingLoadBalancerTest {
           closed = true;
           released.add(channel);
           liveCallsAtRelease.add(channel.liveCalls);
+          openLeases--;
+          openLeasesAtRelease.add(openLeases);
         }
       };
     }

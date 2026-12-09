@@ -62,11 +62,6 @@ import javax.annotation.Nullable;
  * RPCs and reports CONNECTING. After an error, RPCs go to any resolved endpoint or fail, depending
  * on {@code enable_fallback}.
  *
- * <p>Endpoints are connected lazily, by picks, so all of them are IDLE when the first result
- * arrives. For up to 500 ms after that, the policy reports CONNECTING rather than IDLE, which
- * would cancel a parent {@code priority} policy's failover timer, so that queued RPCs get a chance
- * to connect the endpoints they are routed to. See gRFC A119, "Initial Connection Behavior".
- *
  * <h3>Threading model</h3>
  *
  * <p>Every method, and every callback from the client and from the endpoints' child policies,
@@ -87,7 +82,6 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
           PickResult.withNoResult(
               "autosharding_assignment_pending", "Waiting for initial sharding assignment"));
 
-  /** How long the first usable result leaves queued RPCs to connect endpoints, before one is. */
   private static final long INITIAL_CONNECT_DELAY_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
 
   private final Helper helper;
@@ -107,21 +101,20 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
 
   /**
    * The client streaming assignments, and the lease on the channel it streams on. Null until an
-   * update is accepted, and again after one is rejected.
+   * update is accepted, and again after an update that needs a new client has no channel factory.
    */
   @Nullable private ShardingConnection shardingConnection;
 
   /**
    * Set when an update is rejected, or when the name resolver reports an error while no update is
-   * in effect; cleared when an update is accepted. While set there is no client, and every RPC
-   * fails with this error.
+   * in effect; cleared when an update is accepted. While set, every RPC fails with this error.
    */
   @Nullable private Status resolverError;
 
   /**
-   * The last assignment or error reported by an {@link AutoshardingClient}. Survives client
-   * replacement, so what the previous client reported stays in use until the new one reports.
-   * Null until a client reports, which queues RPCs, and cleared when an update is rejected.
+   * The last assignment or error reported by an {@link AutoshardingClient}. Kept when the client
+   * is replaced or closed, so that RPCs are not queued again while a new client starts. Null until
+   * a client first reports, which queues RPCs.
    */
   @Nullable private StatusOr<Assignment> assignmentOrError;
 
@@ -132,19 +125,11 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
    */
   @Nullable private SliceMap sliceMap;
 
-  /**
-   * Runs from the first usable result until an endpoint leaves IDLE. While it runs, the policy
-   * reports CONNECTING instead of IDLE. Null when not running.
-   */
+  /** While running, an all-IDLE aggregate is reported as CONNECTING. */
   @Nullable private ScheduledHandle initialConnectTimer;
 
-  /**
-   * Whether the channel asked to exit IDLE before the first result, in which case the first
-   * usable result connects an endpoint at once.
-   */
   private boolean seenExitIdle;
 
-  /** The state most recently reported to the channel. Requests to exit IDLE depend on it. */
   @Nullable private ConnectivityState currentState;
 
   private boolean shutdown;
@@ -197,58 +182,46 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
       return rejectUpdate("autosharding: no load balancing config");
     }
     AutoShardingLoadBalancerConfig newConfig = (AutoShardingLoadBalancerConfig) rawConfig;
+    resolverError = null;
 
     // The endpoints are applied even when a check below rejects the update. When the set is empty
     // this tears the children down, so that in-flight picks stop resolving to endpoints the
     // resolver has retracted.
     List<EquivalentAddressGroup> endpoints = resolvedAddresses.getAddresses();
     endpointMap.updateEndpoints(endpoints, resolvedAddresses.getAttributes());
-
+    // The slice map indexes into the endpoints, so it is rebuilt with them.
+    sliceMap = buildSliceMap();
     if (endpointMap.size() == 0) {
       return rejectUpdate("autosharding: name resolver returned no endpoints");
     }
-    ChannelFactory factory =
-        resolvedAddresses.getAttributes().get(AutoShardingAttributes.ATTR_CHANNEL_FACTORY);
-    if (factory == null) {
-      return rejectUpdate("autosharding: no channel factory supplied to the LB policy");
-    }
 
-    // Decide what changes. The key identifies the channel, so a different factory under the same
-    // key changes nothing. The target depends on the locality a parent policy supplies, so it can
-    // change while the configuration does not. With no client, as before the first update or
-    // after a rejected one, both are new.
-    boolean channelFactoryKeyChanged =
-        shardingConnection == null
-            || !config.getChannelFactoryKey().equals(newConfig.getChannelFactoryKey());
+    // The key identifies the channel, so a different factory under the same key changes nothing.
+    // The target depends on the locality a parent policy supplies, so it can change while the
+    // configuration does not.
     String target =
         resolveTarget(
             newConfig.getAutoshardingTarget(),
             resolvedAddresses.getAttributes().get(GrpcAttributes.ATTR_LOCALITY));
-    boolean targetChanged =
-        shardingConnection == null || !target.equals(shardingConnection.client.getTarget());
-
-    // Then apply it. The new client starts before the previous one is shut down, and the previous
-    // channel is closed last, so no client is ever left streaming on a closed channel.
-    resolverError = null;
-    config = newConfig;
-    if (channelFactoryKeyChanged || targetChanged) {
-      ShardingConnection previous = shardingConnection;
+    if (shardingConnection == null
+        || !config.getChannelFactoryKey().equals(newConfig.getChannelFactoryKey())
+        || !target.equals(shardingConnection.client.getTarget())) {
+      ChannelFactory factory =
+          resolvedAddresses.getAttributes().get(AutoShardingAttributes.ATTR_CHANNEL_FACTORY);
+      if (factory == null) {
+        // The current client streams for a key or target this update replaces.
+        closeShardingConnection();
+        return rejectUpdate("autosharding: no channel factory supplied to the LB policy");
+      }
+      // The new client starts before the previous one is closed, so that a channel the factory
+      // shares between them stays open.
       ChannelFactory.ChannelLease channelLease =
-          channelFactoryKeyChanged
-              ? leaseChannel(factory, newConfig.getChannelFactoryKey())
-              : previous.channelLease;
+          leaseChannel(factory, newConfig.getChannelFactoryKey());
       AutoshardingClient client =
           startClient(channelLease.channel(), target, newConfig.getInitialAssignmentTimeoutNanos());
+      closeShardingConnection();
       shardingConnection = new ShardingConnection(channelLease, client);
-      if (previous != null) {
-        previous.client.shutdown();
-        if (channelFactoryKeyChanged) {
-          previous.channelLease.close();
-        }
-      }
     }
-    // The slice map indexes into the endpoints, so it is rebuilt with them.
-    sliceMap = buildSliceMap();
+    config = newConfig;
     publishPicker();
     return Status.OK;
   }
@@ -262,9 +235,9 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
         error.isOk()
             ? Status.UNAVAILABLE.withDescription("autosharding: name resolution failed")
             : error;
-    if (shardingConnection == null) {
-      // No update is in effect, so there is nothing to serve with. As after a rejected update,
-      // RPCs fail with the error until an update is accepted.
+    if (config == null || resolverError != null) {
+      // No update is in effect: none has been accepted, or the last one was rejected. RPCs fail
+      // with the newest error until an update is accepted.
       resolverError = failure;
       clearInitialConnect();
       updateBalancingState(
@@ -295,12 +268,7 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
     return state == READY || state == IDLE;
   }
 
-  /**
-   * Handles a request to exit IDLE as gRFC A119 specifies. Before the first result, the request
-   * is remembered, and the first usable result connects an endpoint at once. While the initial
-   * connect timer runs, an endpoint is connected now instead. After IDLE was reported, a random
-   * IDLE endpoint is connected. Otherwise the request is ignored.
-   */
+  /** Handles a request to exit IDLE. */
   @Override
   public void requestConnection() {
     if (shutdown) {
@@ -425,11 +393,6 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
     publishPicker();
   }
 
-  /**
-   * Applies a result from the current client. The first usable one, an assignment or an error
-   * with fallback enabled, starts the initial connect timer, or connects an endpoint at once if
-   * the channel already asked to exit IDLE.
-   */
   private void handleResult(StatusOr<Assignment> result) {
     boolean firstResult = assignmentOrError == null;
     assignmentOrError = result;
@@ -481,15 +444,18 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
   }
 
   private void publishPicker() {
-    // Before the first accepted update there is nothing to publish. After a rejected one, or a
-    // resolver error with no update in effect, the TRANSIENT_FAILURE already reported stands
-    // until an update is accepted.
-    if (shutdown || config == null || resolverError != null) {
+    // Before the first accepted update there is nothing to publish.
+    if (shutdown || config == null) {
+      return;
+    }
+    if (resolverError != null) {
+      // The TRANSIENT_FAILURE reported with the error stands until an update is accepted, and
+      // there is nothing to connect for meanwhile.
+      clearInitialConnect();
       return;
     }
     if (assignmentOrError == null) {
-      // RPCs are queued until a client reports. CONNECTING, unlike IDLE, lets a parent priority
-      // policy fail over if the sharding service doesn't answer in time.
+      // CONNECTING, unlike IDLE, lets a parent priority policy fail over.
       updateBalancingState(CONNECTING, ASSIGNMENT_PENDING_PICKER);
       return;
     }
@@ -510,11 +476,9 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
             config.getKeyHeader());
     if (initialConnectTimer != null) {
       if (aggregate == IDLE) {
-        // Queued RPCs have until the timer fires to connect the endpoints they are routed to.
         updateBalancingState(CONNECTING, picker);
         return;
       }
-      // An endpoint has left IDLE, typically because a pick connected it.
       cancelInitialConnectTimer();
     }
     updateBalancingState(aggregate, picker);
@@ -532,7 +496,6 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
     }
   }
 
-  /** No queued RPC connected an endpoint in time, so one is connected now. */
   private void onInitialConnectTimer() {
     initialConnectTimer = null;
     endpointMap.connectToRandomIdleEndpoint();
@@ -545,10 +508,6 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
     }
   }
 
-  /**
-   * Called when reporting TRANSIENT_FAILURE: a parent priority policy has then stopped its
-   * failover timer, so reporting IDLE later is harmless.
-   */
   private void clearInitialConnect() {
     seenExitIdle = false;
     cancelInitialConnectTimer();
@@ -567,15 +526,12 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
   /**
    * Rejects an update the policy cannot use, returning the error for {@link
    * #acceptResolvedAddresses} to hand back to the channel. Every RPC fails with it until an update
-   * is accepted. The client is shut down, its channel lease closed and what it reported dropped,
-   * so the next accepted update starts afresh, queueing RPCs until its client reports.
+   * is accepted. The client and its last assignment or error are left as they are, so the next
+   * accepted update can serve right away instead of queueing RPCs.
    */
   private Status rejectUpdate(String description) {
     resolverError = Status.UNAVAILABLE.withDescription(description);
     clearInitialConnect();
-    closeShardingConnection();
-    assignmentOrError = null;
-    sliceMap = buildSliceMap();
     updateBalancingState(
         TRANSIENT_FAILURE, new FixedResultPicker(PickResult.withError(resolverError)));
     return resolverError;
