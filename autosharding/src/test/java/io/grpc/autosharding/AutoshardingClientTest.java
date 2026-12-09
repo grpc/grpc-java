@@ -540,7 +540,7 @@ public class AutoshardingClientTest {
   }
 
   @Test
-  public void initialAssignmentTimer_notCancelledByARejectedAssignment() throws Exception {
+  public void initialAssignmentTimer_cancelledByARejectedAssignment() throws Exception {
     start(client);
     takeRequest();
     StreamObserver<WatchShardingAssignmentResponse> serverStream = takeServerStream();
@@ -548,8 +548,22 @@ public class AutoshardingClientTest {
     serverStream.onNext(metadataResponse(1));
     takeError();
 
+    assertThat(fakeClock.numPendingTasks()).isEqualTo(0);
     fakeClock.forwardNanos(ASSIGNMENT_TIMEOUT_NANOS);
-    assertThat(takeError().getDescription()).contains("timed out");
+    assertThat(errors).isEmpty();
+  }
+
+  @Test
+  public void initialAssignmentTimer_cancelledByAStreamFailure() throws Exception {
+    start(client);
+    takeRequest();
+
+    takeServerStream().onError(Status.UNAVAILABLE.asRuntimeException());
+    takeError();
+
+    // The retried stream stays open, so a later error could only come from the timer.
+    fakeClock.forwardNanos(ASSIGNMENT_TIMEOUT_NANOS);
+    assertThat(errors).isEmpty();
   }
 
   @Test

@@ -111,8 +111,8 @@ final class AutoshardingClient {
    * @param channel the channel to the sharding service, leased from the {@link ChannelFactory}
    *     by the parent load balancer
    * @param target the autosharding target, with any {@code %s} token already substituted
-   * @param initialAssignmentTimeoutNanos how long to wait for the first assignment before
-   *     reporting an error
+   * @param initialAssignmentTimeoutNanos how long to wait for the first assignment or error
+   *     before reporting a timeout
    * @param watcher receives validated assignments and errors
    */
   AutoshardingClient(
@@ -146,7 +146,7 @@ final class AutoshardingClient {
   void start() {
     syncContext.throwIfNotInThisSynchronizationContext();
     checkState(stream == null, "already started");
-    // Armed before the stream opens, so that an assignment delivered right away cancels it.
+    // Armed before the stream opens, so that a result delivered right away cancels it.
     initialAssignmentTimer =
         syncContext.schedule(
             this::onInitialAssignmentTimeout,
@@ -201,12 +201,14 @@ final class AutoshardingClient {
 
   /**
    * Reports an error unless this client has already reported an assignment, which gRFC A119 has
-   * the load balancer keep using in preference to any later error.
+   * the load balancer keep using in preference to any later error. Like an assignment, an error
+   * ends the wait for a first result, so the initial assignment timer is cancelled.
    */
   private void reportError(Status error) {
     if (shutdown || latestGeneration > 0) {
       return;
     }
+    cancelInitialAssignmentTimer();
     watcher.onError(error);
   }
 
