@@ -7812,7 +7812,6 @@ public class ExternalProcessorClientInterceptorTest {
     assertThat(extProcReceivedBodyCount.get()).isEqualTo(0);
 
     // Now let sidecar complete
-    System.out.println("JetskiTest: completing drain from test");
     StreamObserver<ProcessingResponse> extProcRespObserver = extProcResponseObserverRef.get();
     assertThat(extProcRespObserver).isNotNull();
     synchronized (extProcRespObserver) {
@@ -8024,7 +8023,6 @@ public class ExternalProcessorClientInterceptorTest {
     assertThat(dataPlaneReceivedMessages).containsExactly("Mutated Message 1");
 
     // Now let sidecar complete
-    System.out.println("JetskiTest: completing drain from test");
     StreamObserver<ProcessingResponse> extProcRespObserver = extProcResponseObserverRef.get();
     assertThat(extProcRespObserver).isNotNull();
     synchronized (extProcRespObserver) {
@@ -8104,9 +8102,7 @@ public class ExternalProcessorClientInterceptorTest {
         return new StreamObserver<ProcessingRequest>() {
           @Override
           public void onNext(ProcessingRequest request) {
-            System.out.println("JetskiMock: Received request: " + request);
             if (request.hasRequestHeaders()) {
-              System.out.println("JetskiMock: Received request headers, triggering drain");
               new Thread(() -> {
                 synchronized (responseObserver) {
                   responseObserver.onNext(ProcessingResponse.newBuilder()
@@ -8117,7 +8113,6 @@ public class ExternalProcessorClientInterceptorTest {
               }).start();
             } else if (request.hasResponseBody()) {
               if (request.getResponseBody().getDrainComplete()) {
-                System.out.println("JetskiMock: Received drain_complete from filter");
                 filterSentDrainLatch.countDown();
               }
             }
@@ -8213,32 +8208,25 @@ public class ExternalProcessorClientInterceptorTest {
     proxyCall.request(10);
 
     // Wait for drain to be processed
-    System.out.println("JetskiTest: waiting for filterSentDrainLatch");
     assertThat(filterSentDrainLatch.await(5, TimeUnit.SECONDS)).isTrue();
-    System.out.println("JetskiTest: filterSentDrainLatch counted down");
     assertThat(proxyCall.isReady()).isTrue();
 
     // Verify the data plane call has started
-    System.out.println("JetskiTest: waiting for dataPlaneCallStartedLatch");
     assertThat(dataPlaneCallStartedLatch.await(5, TimeUnit.SECONDS)).isTrue();
-    System.out.println("JetskiTest: dataPlaneCallStartedLatch counted down");
     StreamObserver<String> dataPlaneResponseObserver = dataPlaneResponseObserverRef.get();
     assertThat(dataPlaneResponseObserver).isNotNull();
 
     // Upstream server sends response headers, response message, and closes call during drain
-    System.out.println("JetskiTest: sending response headers/message");
     dataPlaneResponseObserver.onNext("Response Message During Drain");
     dataPlaneResponseObserver.onCompleted();
 
     // Verify app listener has NOT received headers, messages, or close yet because the drain
     // is active
-    System.out.println("JetskiTest: verifying app hasn't received anything");
     assertThat(appReceivedHeaders.get()).isNull();
     assertThat(appReceivedMessages).isEmpty();
     assertThat(appReceivedStatus.get()).isNull();
 
     // Now let sidecar complete the drain
-    System.out.println("JetskiTest: completing drain from test");
     StreamObserver<ProcessingResponse> extProcRespObserver = extProcResponseObserverRef.get();
     assertThat(extProcRespObserver).isNotNull();
     synchronized (extProcRespObserver) {
@@ -8530,7 +8518,6 @@ public class ExternalProcessorClientInterceptorTest {
     assertThat(appReceivedMessages).containsExactly("Mutated Message 1", "Mutated Message 2");
 
     // 5. Complete sidecar stream to finish the drain
-    System.out.println("JetskiTest: completing drain from test");
     StreamObserver<ProcessingResponse> extProcRespObserver = extProcResponseObserverRef.get();
     assertThat(extProcRespObserver).isNotNull();
     synchronized (extProcRespObserver) {
@@ -8605,9 +8592,7 @@ public class ExternalProcessorClientInterceptorTest {
             return new StreamObserver<ProcessingRequest>() {
               @Override
               public void onNext(ProcessingRequest request) {
-                System.out.println("JetskiMock1: Received request: " + request);
                 if (request.hasRequestHeaders()) {
-                  System.out.println("JetskiMock1: Received request headers");
                   synchronized (responseObserver) {
                     responseObserver.onNext(ProcessingResponse.newBuilder()
                         .setRequestHeaders(HeadersResponse.newBuilder().build())
@@ -8616,10 +8601,8 @@ public class ExternalProcessorClientInterceptorTest {
                 } else if (request.hasRequestBody()) {
                   if (request.getRequestBody().getEndOfStreamWithoutMessage()
                       || request.getRequestBody().getEndOfStream()) {
-                    System.out.println("JetskiMock1: Received request EOS");
                     reqEosReceivedLatch.countDown();
                   } else if (request.getRequestBody().getDrainComplete()) {
-                    System.out.println("JetskiMock1: Received drain_complete");
                     filterSentDrainLatch.countDown();
                   } else {
                     synchronized (responseObserver) {
@@ -8786,30 +8769,24 @@ public class ExternalProcessorClientInterceptorTest {
             return new StreamObserver<ProcessingRequest>() {
               @Override
               public void onNext(ProcessingRequest request) {
-                System.out.println("JetskiMock2: Received request: " + request);
                 if (request.hasRequestHeaders()) {
-                  System.out.println("JetskiMock2: Received request headers");
                   synchronized (responseObserver) {
                     responseObserver.onNext(ProcessingResponse.newBuilder()
                         .setRequestHeaders(HeadersResponse.newBuilder().build())
                         .build());
                   }
                 } else if (request.hasResponseHeaders()) {
-                  System.out.println("JetskiMock2: Received response headers");
                   synchronized (responseObserver) {
                     responseObserver.onNext(ProcessingResponse.newBuilder()
                         .setResponseHeaders(HeadersResponse.newBuilder().build())
                         .build());
                   }
                 } else if (request.hasResponseTrailers()) {
-                  System.out.println("JetskiMock2: Received response trailers");
                   trailersReceivedLatch.countDown();
                 } else if (request.hasResponseBody()) {
                   if (request.getResponseBody().getDrainComplete()) {
-                    System.out.println("JetskiMock2: Received drain_complete");
                     filterSentDrainLatch.countDown();
                   } else {
-                    System.out.println("JetskiMock2: Received response body chunk, echoing");
                     synchronized (responseObserver) {
                       responseObserver.onNext(ProcessingResponse.newBuilder()
                           .setResponseBody(BodyResponse.newBuilder()
@@ -10710,6 +10687,283 @@ public class ExternalProcessorClientInterceptorTest {
     channelManager.close();
   }
 
+  @Test
+  @SuppressWarnings("unchecked")
+  public void unexpectedRequestDrainComplete_treatedAsStreamFailure() throws Exception {
+    ExternalProcessor proto = ExternalProcessor.newBuilder()
+        .setGrpcService(GrpcService.newBuilder()
+            .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+                .setTargetUri("in-process:///" + extProcServerName)
+                .addChannelCredentialsPlugin(Any.newBuilder()
+                    .setTypeUrl("type.googleapis.com/envoy.extensions.grpc_service."
+                        + "channel_credentials.insecure.v3.InsecureCredentials")
+                    .build())
+                .build())
+            .build())
+        .setFailureModeAllow(false)
+        .setProcessingMode(ProcessingMode.newBuilder()
+            .setRequestBodyMode(ProcessingMode.BodySendMode.GRPC)
+            .setResponseBodyMode(ProcessingMode.BodySendMode.NONE)
+            .build())
+        .build();
+    ConfigOrError<ExternalProcessorFilterConfig> configOrError =
+        provider.parseFilterConfig(Any.pack(proto), filterContext);
+    assertThat(configOrError.errorDetail).isNull();
+    ExternalProcessorFilterConfig filterConfig = configOrError.config;
+
+    final CountDownLatch headersHandledLatch = new CountDownLatch(1);
+    final CountDownLatch extProcErrorLatch = new CountDownLatch(1);
+    final AtomicReference<StreamObserver<ProcessingResponse>> extProcResponseObserverRef =
+        new AtomicReference<>();
+
+    ExternalProcessorGrpc.ExternalProcessorImplBase extProcImpl =
+        new ExternalProcessorGrpc.ExternalProcessorImplBase() {
+          @Override
+          public StreamObserver<ProcessingRequest> process(
+              StreamObserver<ProcessingResponse> responseObserver) {
+            extProcResponseObserverRef.set(responseObserver);
+            return new StreamObserver<ProcessingRequest>() {
+              @Override
+              public void onNext(ProcessingRequest request) {
+                if (request.hasRequestHeaders()) {
+                  synchronized (responseObserver) {
+                    responseObserver.onNext(ProcessingResponse.newBuilder()
+                        .setRequestHeaders(HeadersResponse.newBuilder().build())
+                        .build());
+                  }
+                  headersHandledLatch.countDown();
+                }
+              }
+
+              @Override
+              public void onError(Throwable t) {
+                extProcErrorLatch.countDown();
+              }
+
+              @Override
+              public void onCompleted() {}
+            };
+          }
+        };
+    grpcCleanup.register(InProcessServerBuilder.forName(extProcServerName)
+        .addService(extProcImpl)
+        .directExecutor()
+        .build().start());
+
+    CachedChannelManager channelManager = new CachedChannelManager(config ->
+        grpcCleanup.register(
+            InProcessChannelBuilder.forName(extProcServerName).directExecutor().build()));
+
+    ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
+        filterConfig, channelManager, scheduler, FAKE_CONTEXT);
+
+    dataPlaneServiceRegistry.addService(ServerServiceDefinition.builder("test.TestService")
+        .addMethod(METHOD_CLIENT_STREAMING, ServerCalls.asyncClientStreamingCall(
+            new ServerCalls.ClientStreamingMethod<String, String>() {
+              @Override
+              public StreamObserver<String> invoke(StreamObserver<String> responseObserver) {
+                return new StreamObserver<String>() {
+                  @Override
+                  public void onNext(String value) {}
+
+                  @Override
+                  public void onError(Throwable t) {}
+
+                  @Override
+                  public void onCompleted() {
+                    responseObserver.onNext("Done");
+                    responseObserver.onCompleted();
+                  }
+                };
+              }
+            }))
+        .build());
+
+    ManagedChannel dataPlaneChannel = grpcCleanup.register(
+        InProcessChannelBuilder.forName(dataPlaneServerName).directExecutor().build());
+
+    final AtomicReference<Status> appReceivedStatus = new AtomicReference<>();
+    final CountDownLatch appCloseLatch = new CountDownLatch(1);
+    ClientCall.Listener<String> appListener = new ClientCall.Listener<String>() {
+      @Override
+      public void onClose(Status status, Metadata trailers) {
+        appReceivedStatus.set(status);
+        appCloseLatch.countDown();
+      }
+    };
+
+    CallOptions callOptions = DEFAULT_CALL_OPTIONS.withExecutor(MoreExecutors.directExecutor());
+    ClientCall<String, String> proxyCall =
+        interceptCall(interceptor, METHOD_CLIENT_STREAMING, callOptions, dataPlaneChannel);
+    proxyCall.start(appListener, new Metadata());
+    proxyCall.request(1);
+
+    assertThat(headersHandledLatch.await(5, TimeUnit.SECONDS)).isTrue();
+
+    // Ext-proc sends request drain_complete without ever requesting a drain.
+    synchronized (extProcResponseObserverRef.get()) {
+      extProcResponseObserverRef.get().onNext(ProcessingResponse.newBuilder()
+          .setRequestBody(BodyResponse.newBuilder()
+              .setResponse(CommonResponse.newBuilder()
+                  .setBodyMutation(BodyMutation.newBuilder()
+                      .setStreamedResponse(StreamedBodyResponse.newBuilder()
+                          .setDrainComplete(true)
+                          .build())
+                      .build())
+                  .build())
+              .build())
+          .build());
+    }
+
+    assertThat(appCloseLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(extProcErrorLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(appReceivedStatus.get().getCode()).isEqualTo(Status.Code.INTERNAL);
+    assertThat(appReceivedStatus.get().getCause()).isNotNull();
+    assertThat(appReceivedStatus.get().getCause().getMessage())
+        .contains("Received unexpected request drain_complete");
+
+    proxyCall.cancel("Cleanup", null);
+    channelManager.close();
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void unexpectedResponseDrainComplete_treatedAsStreamFailure() throws Exception {
+    ExternalProcessor proto = ExternalProcessor.newBuilder()
+        .setGrpcService(GrpcService.newBuilder()
+            .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+                .setTargetUri("in-process:///" + extProcServerName)
+                .addChannelCredentialsPlugin(Any.newBuilder()
+                    .setTypeUrl("type.googleapis.com/envoy.extensions.grpc_service."
+                        + "channel_credentials.insecure.v3.InsecureCredentials")
+                    .build())
+                .build())
+            .build())
+        .setFailureModeAllow(false)
+        .setProcessingMode(ProcessingMode.newBuilder()
+            .setRequestBodyMode(ProcessingMode.BodySendMode.NONE)
+            .setResponseHeaderMode(ProcessingMode.HeaderSendMode.SEND)
+            .setResponseBodyMode(ProcessingMode.BodySendMode.GRPC)
+            .setResponseTrailerMode(ProcessingMode.HeaderSendMode.SEND)
+            .build())
+        .build();
+    ConfigOrError<ExternalProcessorFilterConfig> configOrError =
+        provider.parseFilterConfig(Any.pack(proto), filterContext);
+    assertThat(configOrError.errorDetail).isNull();
+    ExternalProcessorFilterConfig filterConfig = configOrError.config;
+
+    final CountDownLatch headersHandledLatch = new CountDownLatch(1);
+    final CountDownLatch extProcErrorLatch = new CountDownLatch(1);
+    final AtomicReference<StreamObserver<ProcessingResponse>> extProcResponseObserverRef =
+        new AtomicReference<>();
+
+    ExternalProcessorGrpc.ExternalProcessorImplBase extProcImpl =
+        new ExternalProcessorGrpc.ExternalProcessorImplBase() {
+          @Override
+          public StreamObserver<ProcessingRequest> process(
+              StreamObserver<ProcessingResponse> responseObserver) {
+            extProcResponseObserverRef.set(responseObserver);
+            return new StreamObserver<ProcessingRequest>() {
+              @Override
+              public void onNext(ProcessingRequest request) {
+                if (request.hasRequestHeaders()) {
+                  synchronized (responseObserver) {
+                    responseObserver.onNext(ProcessingResponse.newBuilder()
+                        .setRequestHeaders(HeadersResponse.newBuilder().build())
+                        .build());
+                  }
+                  headersHandledLatch.countDown();
+                }
+              }
+
+              @Override
+              public void onError(Throwable t) {
+                extProcErrorLatch.countDown();
+              }
+
+              @Override
+              public void onCompleted() {}
+            };
+          }
+        };
+    grpcCleanup.register(InProcessServerBuilder.forName(extProcServerName)
+        .addService(extProcImpl)
+        .directExecutor()
+        .build().start());
+
+    CachedChannelManager channelManager = new CachedChannelManager(config ->
+        grpcCleanup.register(
+            InProcessChannelBuilder.forName(extProcServerName).directExecutor().build()));
+
+    ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
+        filterConfig, channelManager, scheduler, FAKE_CONTEXT);
+
+    dataPlaneServiceRegistry.addService(ServerServiceDefinition.builder("test.TestService")
+        .addMethod(METHOD_BIDI_STREAMING, ServerCalls.asyncBidiStreamingCall(
+            new ServerCalls.BidiStreamingMethod<String, String>() {
+              @Override
+              public StreamObserver<String> invoke(StreamObserver<String> responseObserver) {
+                return new StreamObserver<String>() {
+                  @Override
+                  public void onNext(String value) {}
+
+                  @Override
+                  public void onError(Throwable t) {}
+
+                  @Override
+                  public void onCompleted() {}
+                };
+              }
+            }))
+        .build());
+
+    ManagedChannel dataPlaneChannel = grpcCleanup.register(
+        InProcessChannelBuilder.forName(dataPlaneServerName).directExecutor().build());
+
+    final AtomicReference<Status> appReceivedStatus = new AtomicReference<>();
+    final CountDownLatch appCloseLatch = new CountDownLatch(1);
+    ClientCall.Listener<String> appListener = new ClientCall.Listener<String>() {
+      @Override
+      public void onClose(Status status, Metadata trailers) {
+        appReceivedStatus.set(status);
+        appCloseLatch.countDown();
+      }
+    };
+
+    CallOptions callOptions = DEFAULT_CALL_OPTIONS.withExecutor(MoreExecutors.directExecutor());
+    ClientCall<String, String> proxyCall =
+        interceptCall(interceptor, METHOD_BIDI_STREAMING, callOptions, dataPlaneChannel);
+    proxyCall.start(appListener, new Metadata());
+    proxyCall.request(1);
+
+    assertThat(headersHandledLatch.await(5, TimeUnit.SECONDS)).isTrue();
+
+    // Ext-proc sends response drain_complete without ever requesting a drain.
+    synchronized (extProcResponseObserverRef.get()) {
+      extProcResponseObserverRef.get().onNext(ProcessingResponse.newBuilder()
+          .setResponseBody(BodyResponse.newBuilder()
+              .setResponse(CommonResponse.newBuilder()
+                  .setBodyMutation(BodyMutation.newBuilder()
+                      .setStreamedResponse(StreamedBodyResponse.newBuilder()
+                          .setDrainComplete(true)
+                          .build())
+                      .build())
+                  .build())
+              .build())
+          .build());
+    }
+
+    assertThat(appCloseLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(extProcErrorLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(appReceivedStatus.get().getCode()).isEqualTo(Status.Code.INTERNAL);
+    assertThat(appReceivedStatus.get().getCause()).isNotNull();
+    assertThat(appReceivedStatus.get().getCause().getMessage())
+        .contains("Received unexpected response drain_complete");
+
+    proxyCall.cancel("Cleanup", null);
+    channelManager.close();
+  }
+
   // --- Category 15: Inbound Backpressure (request(n) / pendingRequests) ---
 
   @Test
@@ -10923,8 +11177,8 @@ public class ExternalProcessorClientInterceptorTest {
                         .build());
                   }
                   drainSentLatch.countDown();
-                } catch (Exception e) {
-                  System.out.println("JetskiDebug: error in mock server: " + e);
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
                 }
               }).start();
             } else if (request.hasResponseBody()) {

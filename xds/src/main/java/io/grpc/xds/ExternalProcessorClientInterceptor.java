@@ -1026,7 +1026,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         if (mutation.hasStreamedResponse()) {
           StreamedBodyResponse streamed = mutation.getStreamedResponse();
           if (streamed.getDrainComplete()) {
-            handleRequestDrainComplete();
+            if (!handleRequestDrainComplete()) {
+              return;
+            }
           } else if (!streamed.getEndOfStreamWithoutMessage()) {
             outstandingRequestBodyMessages.updateAndGet(c -> c > 0 ? c - 1 : 0);
             super.sendMessage(new KnownLengthInputStream(streamed.getBody()));
@@ -1108,22 +1110,34 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       }
     }
 
-    private void handleRequestDrainComplete() {
+    private boolean handleRequestDrainComplete() {
+      boolean unexpected = false;
       synchronized (streamLock) {
         if (!requestDraining.get()) {
-          return;
+          unexpected = true;
+        } else {
+          drainPendingDrainingMessages();
+          requestDrainComplete.set(true);
+          requestDraining.set(false);
         }
-        drainPendingDrainingMessages();
-        requestDrainComplete.set(true);
-        requestDraining.set(false);
+      }
+      if (unexpected) {
+        internalOnError(Status.UNAVAILABLE
+            .withDescription("Received unexpected request drain_complete from external processor")
+            .asRuntimeException());
+        return false;
       }
       if (wrappedListener != null) {
         wrappedListener.onReadyNotify();
       }
+      return true;
     }
 
     private void handleResponseDrainComplete() {
       if (!responseDraining.get()) {
+        internalOnError(Status.UNAVAILABLE
+            .withDescription("Received unexpected response drain_complete from external processor")
+            .asRuntimeException());
         return;
       }
       wrappedListener.unblockAfterResponseDrain();
