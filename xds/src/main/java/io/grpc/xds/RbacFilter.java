@@ -59,6 +59,7 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.logging.Level;
@@ -322,11 +323,12 @@ final class RbacFilter implements Filter {
 
   private static AuthHeaderMatcher parseHeaderMatcher(
           io.envoyproxy.envoy.config.route.v3.HeaderMatcher proto) {
-    if (proto.getName().startsWith("grpc-")) {
+    String headerName = proto.getName().toLowerCase(Locale.ROOT);
+    if (headerName.startsWith("grpc-")) {
       throw new IllegalArgumentException("Invalid header matcher config: [grpc-] prefixed "
           + "header name is not allowed.");
     }
-    if (":scheme".equals(proto.getName())) {
+    if (":scheme".equals(headerName)) {
       throw new IllegalArgumentException("Invalid header matcher config: header name [:scheme] "
           + "is not allowed.");
     }

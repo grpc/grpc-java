@@ -962,6 +962,87 @@ public class XdsNameResolverTest {
   }
 
   @Test
+  public void resolved_rpcHashingByHeader_mixedCaseContentType() {
+    when(mockRandom.nextLong()).thenReturn(123L);
+    resolver.start(mockListener);
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+    xdsClient.deliverLdsUpdate(
+        Collections.singletonList(
+            Route.forAction(
+                RouteMatch.withPathExactOnly(
+                    "/" + TestMethodDescriptors.voidMethod().getFullMethodName()),
+                RouteAction.forCluster(
+                    cluster1,
+                    Collections.singletonList(
+                        HashPolicy.forHeader(false, "content-type", null, null)),
+                    null,
+                    null,
+                    false),
+                ImmutableMap.of())));
+    verify(mockListener).onResult2(resolutionResultCaptor.capture());
+    InternalConfigSelector configSelector =
+        resolutionResultCaptor.getValue().getAttributes().get(InternalConfigSelector.KEY);
+
+    startNewCall(TestMethodDescriptors.voidMethod(), configSelector,
+        Collections.emptyMap(), CallOptions.DEFAULT);
+    long lowerCaseHash = testCall.callOptions.getOption(XdsNameResolver.RPC_HASH_KEY);
+
+    xdsClient.deliverLdsUpdate(
+        Collections.singletonList(
+            Route.forAction(
+                RouteMatch.withPathExactOnly(
+                    "/" + TestMethodDescriptors.voidMethod().getFullMethodName()),
+                RouteAction.forCluster(
+                    cluster1,
+                    Collections.singletonList(
+                        HashPolicy.forHeader(false, "Content-Type", null, null)),
+                    null,
+                    null,
+                    false),
+                ImmutableMap.of())));
+    startNewCall(TestMethodDescriptors.voidMethod(), configSelector,
+        Collections.emptyMap(), CallOptions.DEFAULT);
+    long mixedCaseHash = testCall.callOptions.getOption(XdsNameResolver.RPC_HASH_KEY);
+
+    assertThat(mixedCaseHash).isEqualTo(lowerCaseHash);
+    assertThat(mixedCaseHash).isNotEqualTo(123L);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void resolved_rpcHashingByHeader_mixedCaseBinaryHeader() {
+    when(mockRandom.nextLong()).thenReturn(123L);
+    resolver.start(mockListener);
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+    xdsClient.deliverLdsUpdate(
+        Collections.singletonList(
+            Route.forAction(
+                RouteMatch.withPathExactOnly(
+                    "/" + TestMethodDescriptors.voidMethod().getFullMethodName()),
+                RouteAction.forCluster(
+                    cluster1,
+                    Collections.singletonList(
+                        HashPolicy.forHeader(false, "Custom-BIN", null, null)),
+                    null,
+                    null,
+                    false),
+                ImmutableMap.of())));
+    verify(mockListener).onResult2(resolutionResultCaptor.capture());
+    InternalConfigSelector configSelector =
+        resolutionResultCaptor.getValue().getAttributes().get(InternalConfigSelector.KEY);
+
+    Metadata metadata = new Metadata();
+    metadata.put(Metadata.Key.of("custom-bin", Metadata.BINARY_BYTE_MARSHALLER), new byte[] {1, 2});
+    Result result = configSelector.selectConfig(
+        newPickSubchannelArgs(TestMethodDescriptors.voidMethod(), metadata, CallOptions.DEFAULT));
+    ClientCall<Void, Void> call = ClientInterceptors.intercept(channel, result.getInterceptor())
+        .newCall(TestMethodDescriptors.voidMethod(), CallOptions.DEFAULT);
+    call.start(mock(ClientCall.Listener.class), metadata);
+
+    assertThat(testCall.callOptions.getOption(XdsNameResolver.RPC_HASH_KEY)).isEqualTo(123L);
+  }
+
+  @Test
   public void resolved_rpcHashingByChannelId() {
     resolver.start(mockListener);
     FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
