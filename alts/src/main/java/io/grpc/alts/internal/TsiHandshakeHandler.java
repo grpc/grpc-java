@@ -83,13 +83,13 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
   }
 
   private static final int HANDSHAKE_FRAME_SIZE = 1024;
-  // Includes time spent waiting for a permit, the handshaker service, and the peer.
-  static final long DEFAULT_HANDSHAKE_TIMEOUT_SECONDS = 20;
 
   private final NettyTsiHandshaker handshaker;
   private final HandshakeValidator handshakeValidator;
   private final ChannelHandler next;
   private final AsyncSemaphore semaphore;
+  // Includes time spent waiting for a permit, the handshaker service, and the peer.
+  private final long handshakeTimeoutSeconds;
 
   private ProtocolNegotiationEvent pne;
   private ScheduledFuture<?> handshakeTimeout;
@@ -102,8 +102,8 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
    */
   public TsiHandshakeHandler(
       ChannelHandler next, NettyTsiHandshaker handshaker, HandshakeValidator handshakeValidator,
-      ChannelLogger negotiationLogger) {
-    this(next, handshaker, handshakeValidator, null, negotiationLogger);
+      long handshakeTimeoutSeconds, ChannelLogger negotiationLogger) {
+    this(next, handshaker, handshakeValidator, null, handshakeTimeoutSeconds, negotiationLogger);
   }
 
   /**
@@ -112,11 +112,12 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
    */
   public TsiHandshakeHandler(
       ChannelHandler next, NettyTsiHandshaker handshaker, HandshakeValidator handshakeValidator,
-      AsyncSemaphore semaphore, ChannelLogger negotiationLogger) {
+      AsyncSemaphore semaphore, long handshakeTimeoutSeconds, ChannelLogger negotiationLogger) {
     this.handshaker = checkNotNull(handshaker, "handshaker");
     this.handshakeValidator = checkNotNull(handshakeValidator, "handshakeValidator");
     this.next = checkNotNull(next, "next");
     this.semaphore = semaphore;
+    this.handshakeTimeoutSeconds = handshakeTimeoutSeconds;
     this.negotiationLogger = negotiationLogger;
   }
 
@@ -167,10 +168,11 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
       checkState(pne == null, "negotiation already started");
       pne = (ProtocolNegotiationEvent) evt;
       negotiationLogger.log(ChannelLogLevel.INFO, "TsiHandshake started");
-      Deadline deadline = Deadline.after(DEFAULT_HANDSHAKE_TIMEOUT_SECONDS, SECONDS);
+      Deadline deadline = Deadline.after(handshakeTimeoutSeconds, SECONDS);
       handshaker.setDeadline(deadline);
       handshakeTimeout = deadline.runOnExpiration(new Runnable() {
         @Override public void run() {
+          negotiationLogger.log(ChannelLogLevel.WARNING, "ALTS handshake timed out");
           ctx.fireExceptionCaught(Status.UNAVAILABLE.withDescription("ALTS handshake timed out")
               .asException());
         }
