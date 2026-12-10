@@ -376,7 +376,7 @@ final class AutoShardingLoadBalancer extends LoadBalancer {
       // A client only reports errors before it has reported an assignment, so an assignment in
       // hand here came from a previous client. The new client's state replaces it.
       logger.log(
-          Level.WARNING,
+          Level.FINE,
           "No assignment from the sharding service; proceeding {0} fallback: {1}",
           new Object[] {config != null && config.isFallbackEnabled() ? "with" : "without", error});
       handleResult(StatusOr.fromStatus(error));

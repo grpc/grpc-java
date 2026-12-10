@@ -156,10 +156,8 @@ public class AssignmentParserTest {
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk));
 
     assertThat(result.assignment).isNotNull();
-    // ["", "b"), ["d", "m") and ["p", inf), with keys hex-encoded.
-    assertThat(result.errorMessage).contains("keys [, 62) are not covered by any slice");
-    assertThat(result.errorMessage).contains("keys [64, 6D) are not covered by any slice");
-    assertThat(result.errorMessage).contains("keys [70, inf) are not covered by any slice");
+    // ["", "b"), ["d", "m") and ["p", inf).
+    assertThat(result.errorMessage).isEqualTo("encountered 3 gap(s) in the assignment");
   }
 
   @Test
@@ -270,7 +268,7 @@ public class AssignmentParserTest {
 
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk));
 
-    assertThat(result.errorMessage).contains("out-of-range endpoint index 5");
+    assertThat(result.errorMessage).contains("1 slice(s) with invalid endpoint indices");
     assertThat(result.assignment.getSlices()).hasSize(2);
     assertSlice(result.assignment.getSlices().get(0), "", "m", 0);
     assertSlice(result.assignment.getSlices().get(1), "m", null);
@@ -287,7 +285,7 @@ public class AssignmentParserTest {
 
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk));
 
-    assertThat(result.errorMessage).contains("out-of-range endpoint index -1");
+    assertThat(result.errorMessage).contains("1 slice(s) with invalid endpoint indices");
     assertThat(result.assignment.getSlices()).hasSize(2);
     assertSlice(result.assignment.getSlices().get(1), "m", null);
   }
@@ -339,7 +337,7 @@ public class AssignmentParserTest {
 
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk));
 
-    assertThat(result.errorMessage).contains("start_key >= end_key");
+    assertThat(result.errorMessage).isEqualTo("1 slice(s) with start_key >= end_key");
     // No gap appears where it was: its neighbours already met at "m".
     assertThat(result.assignment.getSlices()).hasSize(2);
     assertSlice(result.assignment.getSlices().get(0), "", "m", 0);
@@ -430,7 +428,7 @@ public class AssignmentParserTest {
 
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk));
 
-    assertThat(result.errorMessage).contains("overlaps");
+    assertThat(result.errorMessage).isEqualTo("2 overlapping slices");
     assertThat(result.assignment).isNull();
   }
 
@@ -445,7 +443,7 @@ public class AssignmentParserTest {
 
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk));
 
-    assertThat(result.errorMessage).contains("overlaps");
+    assertThat(result.errorMessage).contains("2 overlapping slices");
     // ["p", "z") abuts the overlap without entering it, so only it is kept.
     assertThat(result.assignment.getSlices()).hasSize(3);
     assertSlice(result.assignment.getSlices().get(0), "", "p");
@@ -466,7 +464,7 @@ public class AssignmentParserTest {
 
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk));
 
-    assertThat(result.errorMessage).contains("overlaps");
+    assertThat(result.errorMessage).isEqualTo("3 overlapping slices");
     assertThat(result.assignment).isNull();
   }
 
@@ -480,7 +478,7 @@ public class AssignmentParserTest {
 
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk));
 
-    assertThat(result.errorMessage).contains("overlaps");
+    assertThat(result.errorMessage).isEqualTo("2 overlapping slices");
     assertThat(result.assignment).isNull();
   }
 
@@ -494,7 +492,7 @@ public class AssignmentParserTest {
 
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk));
 
-    assertThat(result.errorMessage).contains("overlaps");
+    assertThat(result.errorMessage).isEqualTo("2 overlapping slices");
     assertThat(result.assignment).isNull();
   }
 
@@ -511,7 +509,7 @@ public class AssignmentParserTest {
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk));
 
     // ["a", inf) overlaps ["m", "p"), so both go; only the slice clear of them survives.
-    assertThat(result.errorMessage).contains("overlaps");
+    assertThat(result.errorMessage).contains("2 overlapping slices");
     assertSlice(result.assignment.getSlices().get(0), "", "a", 0);
     assertSlice(result.assignment.getSlices().get(1), "a", null);
   }
@@ -527,11 +525,11 @@ public class AssignmentParserTest {
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk));
 
     assertThat(result.assignment).isNull();
-    assertThat(result.errorMessage).contains("out-of-range endpoint index 1");
+    assertThat(result.errorMessage).isEqualTo("1 slice(s) with invalid endpoint indices");
   }
 
   @Test
-  public void parse_manyProblems_errorMessageStaysWithinTheAckBudget() {
+  public void parse_manyProblemsOfOneKind_areCountedNotListed() {
     AssignmentChunk.Builder chunk = AssignmentChunk.newBuilder();
     for (int i = 0; i < 40; i++) {
       // Inverted key range, so every one of them is dropped.
@@ -541,45 +539,36 @@ public class AssignmentParserTest {
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk.build()));
 
     assertThat(result.assignment).isNull();
-    // autosharding.proto: error_message "MUST NOT exceed 512 characters".
-    assertThat(result.errorMessage.length()).isAtMost(512);
-    assertThat(result.errorMessage).contains("start_key >= end_key");
-    assertThat(result.errorMessage).containsMatch("; and \\d+ more$");
+    assertThat(result.errorMessage).isEqualTo("40 slice(s) with start_key >= end_key");
   }
 
   @Test
-  public void parse_fewProblems_allAreReported() {
-    AssignmentChunk.Builder chunk = AssignmentChunk.newBuilder();
-    for (String startKey : new String[] {"v", "w", "x", "y", "z"}) {
-      chunk.addSliceAssignments(sliceAssignment(startKey, "a"));
-    }
-
-    AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk.build()));
-
-    // Five short descriptions fit comfortably, so nothing is elided.
-    assertThat(result.errorMessage).doesNotContain("more");
-    assertThat(result.errorMessage.split("; ")).hasLength(5);
-  }
-
-  @Test
-  public void parse_longKeysAreShortenedInTheErrorMessage() {
-    byte[] longKey = new byte[512];
-    Arrays.fill(longKey, (byte) 0xAB);
+  public void parse_problemsOfEveryKind_areReportedInAFixedOrder() {
+    @SuppressWarnings("InlineMeInliner") // String.repeat() requires Java 11
+    String tooLongKey = Strings.repeat("x", 513);
     AssignmentChunk chunk =
         AssignmentChunk.newBuilder()
-            .addSliceAssignments(
-                SliceAssignment.newBuilder()
-                    .setSlice(
-                        com.google.cloud.autosharding.v1.Slice.newBuilder()
-                            .setStartKey(ByteString.copyFrom(longKey))
-                            .setEndKey(ByteString.copyFromUtf8("a"))))
+            .addEndpoints(endpoint("host-a"))
+            .addSliceAssignments(sliceAssignment("a", "b", 0))
+            .addSliceAssignments(sliceAssignment("c", "d", 0))
+            .addSliceAssignments(sliceAssignment("c1", "e", 0))
+            .addSliceAssignments(sliceAssignment("f", "g", 7))
+            .addSliceAssignments(sliceAssignment("i", "h", 0))
+            .addSliceAssignments(sliceAssignment("j", tooLongKey, 0))
+            .addSliceAssignments(sliceAssignment(tooLongKey, null, 0))
             .build();
 
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk));
 
-    // Hex-encoding 512 bytes in full would be 1024 characters on its own.
-    assertThat(result.errorMessage.length()).isAtMost(512);
-    assertThat(result.errorMessage).contains("...");
+    // Only ["a", "b") survives, leaving the keys either side of it as gaps.
+    assertThat(result.errorMessage)
+        .isEqualTo(
+            "1 slice(s) with start_key longer than 512 bytes; "
+                + "1 slice(s) with end_key longer than 512 bytes; "
+                + "1 slice(s) with start_key >= end_key; "
+                + "1 slice(s) with invalid endpoint indices; "
+                + "2 overlapping slices; "
+                + "encountered 2 gap(s) in the assignment");
   }
 
   @Test
@@ -649,7 +638,7 @@ public class AssignmentParserTest {
     AssignmentParser.Result result = AssignmentParser.parse(ImmutableList.of(chunk));
 
     assertThat(result.assignment).isNull();
-    assertThat(result.errorMessage).contains("overlaps another slice");
+    assertThat(result.errorMessage).isEqualTo("2 overlapping slices");
   }
 
   @Test
@@ -683,7 +672,7 @@ public class AssignmentParserTest {
   private static Assignment parseWithGaps(List<AssignmentChunk> chunks) {
     AssignmentParser.Result result = AssignmentParser.parse(chunks);
     assertThat(result.assignment).isNotNull();
-    assertThat(result.errorMessage).contains("not covered by any slice");
+    assertThat(result.errorMessage).matches("encountered \\d+ gap\\(s\\) in the assignment");
     return result.assignment;
   }
 

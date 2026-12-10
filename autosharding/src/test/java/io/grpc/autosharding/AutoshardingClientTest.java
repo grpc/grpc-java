@@ -198,8 +198,8 @@ public class AutoshardingClientTest {
     assertThat(nack.getAssignmentAck().getGeneration()).isEqualTo(5);
     assertThat(nack.getAssignmentAck().getAccepted()).isFalse();
     assertThat(nack.getAssignmentAck().getErrorMessage())
-        .contains("out-of-range endpoint index 3");
-    assertThat(takeError().getDescription()).contains("out-of-range endpoint index 3");
+        .isEqualTo("1 slice(s) with invalid endpoint indices");
+    assertThat(takeError().getDescription()).contains("1 slice(s) with invalid endpoint indices");
     assertThat(assignments).isEmpty();
     // A rejected assignment must not advance the watermark, or the server would stop resending.
     assertThat(client.getLatestGeneration()).isEqualTo(0);
@@ -229,7 +229,7 @@ public class AutoshardingClientTest {
     WatchShardingAssignmentRequest ack = takeRequest();
     assertThat(ack.getAssignmentAck().getAccepted()).isTrue();
     assertThat(ack.getAssignmentAck().getErrorMessage())
-        .contains("out-of-range endpoint index 3");
+        .contains("1 slice(s) with invalid endpoint indices");
     assertThat(errors).isEmpty();
     assertThat(client.getLatestGeneration()).isEqualTo(5);
   }

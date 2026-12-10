@@ -22,8 +22,8 @@ import com.google.cloud.autosharding.v1.AssignmentChunk;
 import com.google.cloud.autosharding.v1.EndpointState;
 import com.google.cloud.autosharding.v1.PerSliceEndpointState;
 import com.google.cloud.autosharding.v1.SliceAssignment;
+import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
-import com.google.common.io.BaseEncoding;
 import com.google.common.primitives.UnsignedBytes;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -48,9 +48,9 @@ final class AssignmentParser {
     @Nullable final Assignment assignment;
 
     /**
-     * Describes the dropped slices and the gaps, or that no slice was received at all, suitable
-     * for the {@code error_message} of an {@code AssignmentAck}. Null when every slice was usable
-     * and they left no gaps.
+     * Counts the dropped slices by reason and the gaps they left, or says that no slice was
+     * received at all, for the {@code error_message} of an {@code AssignmentAck}. Null when every
+     * slice was usable and they left no gaps.
      */
     @Nullable final String errorMessage;
 
@@ -61,21 +61,10 @@ final class AssignmentParser {
   }
 
   /**
-   * The limit on {@code AssignmentAck.error_message}, from {@code autosharding.proto}: "The
-   * length of this field MUST NOT exceed 512 characters".
-   */
-  private static final int MAX_ERROR_MESSAGE_CHARS = 512;
-
-  /**
    * The limit on slice keys, from {@code autosharding.proto}: "Will be at most 512 bytes". A slice
    * with a longer key is dropped.
    */
   private static final int MAX_KEY_BYTES = 512;
-
-  /** How many leading bytes of a key to hex-encode into a description. */
-  private static final int MAX_ENCODED_KEY_BYTES = 8;
-
-  private static final String SEPARATOR = "; ";
 
   private static final Comparator<byte[]> UNSIGNED_BYTES_COMPARATOR =
       UnsignedBytes.lexicographicalComparator();
@@ -93,19 +82,18 @@ final class AssignmentParser {
     checkNotNull(chunks, "chunks");
 
     ImmutableList<String> endpointNames = combineEndpointNames(chunks);
-    List<String> errorDetails = new ArrayList<>();
-    List<Assignment.Slice> slices = combineSlices(chunks, endpointNames.size(), errorDetails);
+    Problems problems = new Problems();
+    List<Assignment.Slice> slices = combineSlices(chunks, endpointNames.size(), problems);
 
     slices.sort(Assignment.Slice.START_KEY_ORDER);
-    slices = dropOverlaps(slices, errorDetails);
+    slices = dropOverlaps(slices, problems);
 
     if (slices.isEmpty()) {
-      return new Result(
-          null, errorDetails.isEmpty() ? "no slice assignments received" : describe(errorDetails));
+      String summary = problems.summary();
+      return new Result(null, summary != null ? summary : "no slice assignments received");
     }
-    List<Assignment.Slice> filled = fillGaps(slices, errorDetails);
-    String errorMessage = errorDetails.isEmpty() ? null : describe(errorDetails);
-    return new Result(new Assignment(filled, endpointNames), errorMessage);
+    List<Assignment.Slice> filled = fillGaps(slices, problems);
+    return new Result(new Assignment(filled, endpointNames), problems.summary());
   }
 
   /**
@@ -127,10 +115,10 @@ final class AssignmentParser {
    * bytes, a start key not below its end key, or an out-of-range endpoint index. Slice assignments
    * may appear in any order across chunks.
    *
-   * @param errorDetails collects a description of each slice that was dropped
+   * @param problems counts the slices dropped, by reason
    */
   private static List<Assignment.Slice> combineSlices(
-      List<AssignmentChunk> chunks, int endpointCount, List<String> errorDetails) {
+      List<AssignmentChunk> chunks, int endpointCount, Problems problems) {
     List<Assignment.Slice> slices = new ArrayList<>();
     for (AssignmentChunk chunk : chunks) {
       for (SliceAssignment sliceAssignment : chunk.getSliceAssignmentsList()) {
@@ -140,17 +128,11 @@ final class AssignmentParser {
         byte[] endKey = slice.hasEndKey() ? slice.getEndKey().toByteArray() : null;
 
         if (startKey.length > MAX_KEY_BYTES) {
-          errorDetails.add(
-              String.format(
-                  "slice starting at %s has a start_key longer than %s bytes",
-                  encode(startKey), MAX_KEY_BYTES));
+          problems.longStartKey++;
           continue;
         }
         if (endKey != null && endKey.length > MAX_KEY_BYTES) {
-          errorDetails.add(
-              String.format(
-                  "slice starting at %s has an end_key longer than %s bytes",
-                  encode(startKey), MAX_KEY_BYTES));
+          problems.longEndKey++;
           continue;
         }
 
@@ -158,28 +140,22 @@ final class AssignmentParser {
         // empty rather than the single key k: a server assigning one key sends an end_key of k
         // with a trailing 0x00. A slice that covers nothing cannot leave a gap when dropped.
         if (endKey != null && UNSIGNED_BYTES_COMPARATOR.compare(startKey, endKey) >= 0) {
-          errorDetails.add(
-              String.format(
-                  "slice [%s, %s) has start_key >= end_key", encode(startKey), encode(endKey)));
+          problems.startKeyNotLessThanEndKey++;
           continue;
         }
 
         List<Integer> endpoints = new ArrayList<>(sliceAssignment.getEndpointsCount());
-        String indexProblem = null;
+        boolean indexOutOfRange = false;
         for (PerSliceEndpointState perSlice : sliceAssignment.getEndpointsList()) {
           int index = perSlice.getEndpointIndex();
           if (index < 0 || index >= endpointCount) {
-            indexProblem =
-                String.format(
-                    "slice starting at %s references out-of-range endpoint index %s"
-                        + " (assignment has %s endpoints)",
-                    encode(startKey), index, endpointCount);
+            indexOutOfRange = true;
             break;
           }
           endpoints.add(index);
         }
-        if (indexProblem != null) {
-          errorDetails.add(indexProblem);
+        if (indexOutOfRange) {
+          problems.invalidEndpointIndex++;
           continue;
         }
         // No endpoints means the server deliberately left the range unassigned, so it must not
@@ -198,10 +174,10 @@ final class AssignmentParser {
    * become a gap.
    *
    * @param slicesByStartKey slices in ascending {@code startKey} order
-   * @param errorDetails collects a description of each slice that was dropped
+   * @param problems counts the slices dropped
    */
   private static List<Assignment.Slice> dropOverlaps(
-      List<Assignment.Slice> slicesByStartKey, List<String> errorDetails) {
+      List<Assignment.Slice> slicesByStartKey, Problems problems) {
     List<Assignment.Slice> nonOverlapping = new ArrayList<>(slicesByStartKey.size());
     int index = 0;
     while (index < slicesByStartKey.size()) {
@@ -224,12 +200,7 @@ final class AssignmentParser {
       if (end - index == 1) {
         nonOverlapping.add(slicesByStartKey.get(index));
       } else {
-        for (Assignment.Slice slice : slicesByStartKey.subList(index, end)) {
-          errorDetails.add(
-              String.format(
-                  "slice [%s, %s) overlaps another slice",
-                  encode(slice.getStartKey()), encode(slice.getEndKey())));
-        }
+        problems.overlapping += end - index;
       }
       index = end;
     }
@@ -250,72 +221,65 @@ final class AssignmentParser {
    * server itself assigned no endpoints disables fallback.
    *
    * @param slicesByStartKey slices in ascending {@code startKey} order, none overlapping
-   * @param errorDetails collects a description of each gap
+   * @param problems counts the gaps
    */
   private static List<Assignment.Slice> fillGaps(
-      List<Assignment.Slice> slicesByStartKey, List<String> errorDetails) {
+      List<Assignment.Slice> slicesByStartKey, Problems problems) {
     List<Assignment.Slice> filled = new ArrayList<>(slicesByStartKey.size() + 1);
     // Exclusive upper bound of the key range covered so far; null once infinity is reached.
     byte[] cursor = EMPTY_BYTES;
     for (Assignment.Slice slice : slicesByStartKey) {
       if (UNSIGNED_BYTES_COMPARATOR.compare(cursor, slice.getStartKey()) < 0) {
-        errorDetails.add(describeGap(cursor, slice.getStartKey()));
+        problems.gaps++;
         filled.add(new Assignment.Slice(cursor, slice.getStartKey(), ImmutableList.of()));
       }
       filled.add(slice);
       cursor = slice.getEndKey();
     }
     if (cursor != null) {
-      errorDetails.add(describeGap(cursor, null));
+      problems.gaps++;
       filled.add(new Assignment.Slice(cursor, null, ImmutableList.of()));
     }
     return filled;
   }
 
-  private static String describeGap(byte[] startKey, @Nullable byte[] endKey) {
-    return String.format(
-        "keys [%s, %s) are not covered by any slice", encode(startKey), encode(endKey));
-  }
+  /** How many slices were dropped for each reason, and how many gaps the rest left. */
+  private static final class Problems {
+    int longStartKey;
+    int longEndKey;
+    int startKeyNotLessThanEndKey;
+    int invalidEndpointIndex;
+    int overlapping;
+    int gaps;
 
-  /**
-   * Summarizes the dropped slices and gaps, reporting as many as fit in the {@code error_message}
-   * of an {@code AssignmentAck}, followed by the count of those left out.
-   */
-  private static String describe(List<String> errorDetails) {
-    StringBuilder message = new StringBuilder();
-    int reported = 0;
-    for (String detail : errorDetails) {
-      int separator = reported == 0 ? 0 : SEPARATOR.length();
-      // Leave room for the suffix that will be needed if this is where we stop.
-      int reserved = andMore(errorDetails.size() - reported - 1).length();
-      if (message.length() + separator + detail.length() + reserved
-          > MAX_ERROR_MESSAGE_CHARS) {
-        break;
+    /**
+     * Returns one message listing the counts that are not zero, or null if all are. The wording
+     * is shared with the other gRPC languages, so the sharding service gets the same message from
+     * every client.
+     */
+    @Nullable
+    String summary() {
+      List<String> parts = new ArrayList<>();
+      if (longStartKey > 0) {
+        parts.add(
+            longStartKey + " slice(s) with start_key longer than " + MAX_KEY_BYTES + " bytes");
       }
-      if (reported > 0) {
-        message.append(SEPARATOR);
+      if (longEndKey > 0) {
+        parts.add(longEndKey + " slice(s) with end_key longer than " + MAX_KEY_BYTES + " bytes");
       }
-      message.append(detail);
-      reported++;
+      if (startKeyNotLessThanEndKey > 0) {
+        parts.add(startKeyNotLessThanEndKey + " slice(s) with start_key >= end_key");
+      }
+      if (invalidEndpointIndex > 0) {
+        parts.add(invalidEndpointIndex + " slice(s) with invalid endpoint indices");
+      }
+      if (overlapping > 0) {
+        parts.add(overlapping + " overlapping slices");
+      }
+      if (gaps > 0) {
+        parts.add("encountered " + gaps + " gap(s) in the assignment");
+      }
+      return parts.isEmpty() ? null : Joiner.on("; ").join(parts);
     }
-    return message + andMore(errorDetails.size() - reported);
-  }
-
-  private static String andMore(int omitted) {
-    return omitted == 0 ? "" : String.format("; and %s more", omitted);
-  }
-
-  /**
-   * Hex-encodes a key for a description, shortened to its first {@link #MAX_ENCODED_KEY_BYTES}
-   * bytes. A null key, meaning infinity, is written as "inf".
-   */
-  private static String encode(@Nullable byte[] key) {
-    if (key == null) {
-      return "inf";
-    }
-    if (key.length <= MAX_ENCODED_KEY_BYTES) {
-      return BaseEncoding.base16().encode(key);
-    }
-    return BaseEncoding.base16().encode(key, 0, MAX_ENCODED_KEY_BYTES) + "...";
   }
 }

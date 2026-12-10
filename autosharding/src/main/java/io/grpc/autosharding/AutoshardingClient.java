@@ -56,9 +56,6 @@ import javax.annotation.concurrent.NotThreadSafe;
 final class AutoshardingClient {
   private static final Logger logger = Logger.getLogger(AutoshardingClient.class.getName());
 
-  /** The limit {@code autosharding.proto} places on {@code AssignmentAck.error_message}. */
-  private static final int MAX_ERROR_MESSAGE_CODE_POINTS = 512;
-
   /**
    * Receives the state this client reports: valid assignments, or an error while it has none.
    * Both callbacks are invoked on the {@link SynchronizationContext}.
@@ -349,7 +346,7 @@ final class AutoshardingClient {
       AssignmentParser.Result result = AssignmentParser.parse(chunks);
       if (result.assignment == null) {
         logger.log(
-            Level.WARNING,
+            Level.FINE,
             "Rejecting autosharding assignment with generation {0}, no usable slices: {1}",
             new Object[] {generation, result.errorMessage});
         sendAck(generation, false, result.errorMessage);
@@ -364,7 +361,7 @@ final class AutoshardingClient {
 
       if (result.errorMessage != null) {
         logger.log(
-            Level.WARNING,
+            Level.FINE,
             "Accepting autosharding assignment with generation {0} after dropping slices: {1}",
             new Object[] {generation, result.errorMessage});
       }
@@ -379,7 +376,9 @@ final class AutoshardingClient {
       AssignmentAck.Builder ack =
           AssignmentAck.newBuilder().setGeneration(generation).setAccepted(accepted);
       if (errorMessage != null) {
-        ack.setErrorMessage(truncateErrorMessage(errorMessage));
+        // Every message is a few fixed phrases and numbers, well within the 512 characters the
+        // proto allows.
+        ack.setErrorMessage(errorMessage);
       }
       requestStream.onNext(
           WatchShardingAssignmentRequest.newBuilder().setAssignmentAck(ack).build());
@@ -449,23 +448,5 @@ final class AutoshardingClient {
                     Status.UNAVAILABLE.withDescription("autosharding stream closed by server")));
       }
     }
-  }
-
-  /**
-   * Cuts {@code message} to {@link #MAX_ERROR_MESSAGE_CODE_POINTS} code points. A backstop only:
-   * {@link AssignmentParser} already sizes its messages to fit.
-   */
-  private static String truncateErrorMessage(String message) {
-    // A string never has more code points than chars, so this settles the common case without
-    // walking it.
-    if (message.length() <= MAX_ERROR_MESSAGE_CODE_POINTS) {
-      return message;
-    }
-    if (message.codePointCount(0, message.length()) <= MAX_ERROR_MESSAGE_CODE_POINTS) {
-      return message;
-    }
-    // Cutting on a code point boundary rather than a char boundary keeps a surrogate pair from
-    // being split into an unpaired surrogate, which does not survive UTF-8 encoding.
-    return message.substring(0, message.offsetByCodePoints(0, MAX_ERROR_MESSAGE_CODE_POINTS));
   }
 }
