@@ -22,11 +22,11 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -474,83 +474,37 @@ public class DelayedStreamTest {
   }
 
   @Test
-  @SuppressWarnings({"unchecked", "MissingFail"})
-  public void drainPendingCallFails() {
+  public void drainPendingCallFails_cancelsRealStreamAndPassesThrough() {
     stream.start(listener);
     stream.request(1);
+    stream.request(2);
     final RuntimeException error = new RuntimeException("fail");
-    doAnswer(new Answer<Void>() {
-      @Override
-      public Void answer(InvocationOnMock invocation) {
-        throw error;
-      }
-    }).when(realStream).request(1);
+    doThrow(error).when(realStream).request(1);
 
     Runnable runnable = stream.setStream(realStream);
     assertNotNull(runnable);
-    try {
-      runnable.run();
-    } catch (RuntimeException e) {
-      assertThat(e).isSameInstanceAs(error);
-    }
+    // Must not throw
+    runnable.run();
 
     ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
     verify(realStream).cancel(statusCaptor.capture());
-    assertThat(statusCaptor.getValue().getCode()).isEqualTo(Status.Code.UNKNOWN);
+    assertThat(statusCaptor.getValue().getCode()).isEqualTo(Status.Code.CANCELLED);
+    assertThat(statusCaptor.getValue().getDescription())
+        .isEqualTo("Failed to drain pending calls");
     assertThat(statusCaptor.getValue().getCause()).isSameInstanceAs(error);
+    // Remaining pending calls are discarded
+    verify(realStream, never()).request(2);
 
+    // Now in pass-through mode
+    stream.request(3);
+    verify(realStream).request(3);
+
+    // Callbacks from the real stream are delivered to the application listener
     verify(realStream).start(listenerCaptor.capture());
     listenerCaptor.getValue().closed(
         statusCaptor.getValue(), RpcProgress.PROCESSED, new Metadata());
     verify(listener).closed(
         same(statusCaptor.getValue()), any(RpcProgress.class), any(Metadata.class));
-  }
-
-  @Test
-  @SuppressWarnings("unchecked")
-  public void drainPendingCallbacksFails() {
-    stream.start(listener);
-    final RuntimeException error = new RuntimeException("fail");
-    doAnswer(new Answer<Void>() {
-      @Override
-      public Void answer(InvocationOnMock invocation) {
-        throw error;
-      }
-    }).when(listener).onReady();
-
-    doAnswer(new Answer<Void>() {
-      @Override
-      public Void answer(InvocationOnMock invocation) {
-        ClientStreamListener delayedListener = invocation.getArgument(0);
-        delayedListener.onReady();
-        return null;
-      }
-    }).when(realStream).start(any(ClientStreamListener.class));
-
-    Runnable runnable = stream.setStream(realStream);
-    assertNotNull(runnable);
-
-    try {
-      runnable.run();
-      fail("Should have thrown");
-    } catch (RuntimeException e) {
-      assertThat(e).isSameInstanceAs(error);
-    }
-
-    verify(realStream).start(listenerCaptor.capture());
-    ClientStreamListener delayedListener = listenerCaptor.getValue();
-
-    // Verify it transitioned to passThrough. If it didn't, this might NPE or buffer.
-    // If it is passThrough, it will forward to the listener, which we know throws.
-    try {
-      delayedListener.onReady();
-      fail("Should have thrown");
-    } catch (RuntimeException e) {
-      assertThat(e).isSameInstanceAs(error);
-    }
-
-    // Verify it was called twice (once during drain, once just now)
-    verify(listener, times(2)).onReady();
   }
 
   private void callMeMaybe(Runnable r) {

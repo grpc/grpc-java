@@ -323,8 +323,7 @@ public class DelayedClientCall<ReqT, RespT> extends ClientCall<ReqT, RespT> {
         try {
           runnable.run();
         } catch (Throwable t) {
-          Status status = Status.fromThrowable(t).withDescription("Failed to drain pending calls");
-          realCall.cancel(status.getDescription(), status.getCause());
+          realCall.cancel("Failed to drain pending calls", t);
           synchronized (this) {
             pendingRunnables = null;
             passThrough = true;
@@ -605,7 +604,6 @@ public class DelayedClientCall<ReqT, RespT> extends ClientCall<ReqT, RespT> {
     void drainPendingCallbacks() {
       assert !passThrough;
       List<Runnable> toRun = new ArrayList<>();
-      drainOut:
       while (true) {
         synchronized (this) {
           if (pendingCallbacks.isEmpty()) {

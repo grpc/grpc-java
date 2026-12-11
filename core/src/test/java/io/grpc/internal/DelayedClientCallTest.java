@@ -18,13 +18,12 @@ package io.grpc.internal;
 
 import static com.google.common.truth.Truth.assertThat;
 import static java.util.concurrent.TimeUnit.SECONDS;
-import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import com.google.common.util.concurrent.MoreExecutors;
@@ -205,6 +204,38 @@ public class DelayedClientCallTest {
     verify(mockRealCall).cancel(any(), any());
     realCallListener.onClose(Status.CANCELLED, null);
     verify(listener).onClose(Status.CANCELLED, null);
+  }
+
+  @Test
+  public void drainPendingCallFails_cancelsRealCallAndPassesThrough() {
+    DelayedClientCall<String, Integer> delayedClientCall = new DelayedClientCall<>(
+        "test", callExecutor, fakeClock.getScheduledExecutorService(), null);
+    delayedClientCall.start(listener, new Metadata());
+    delayedClientCall.request(1);
+    delayedClientCall.request(2);
+    RuntimeException error = new RuntimeException("fail");
+    doThrow(error).when(mockRealCall).request(1);
+
+    Runnable r = delayedClientCall.setCall(mockRealCall);
+    assertThat(r).isNotNull();
+    // Must not throw
+    r.run();
+
+    verify(mockRealCall).cancel(eq("Failed to drain pending calls"), same(error));
+    // Remaining pending calls are discarded
+    verify(mockRealCall, never()).request(2);
+
+    // Now in pass-through mode
+    delayedClientCall.request(3);
+    verify(mockRealCall).request(3);
+
+    // Callbacks from the real call are delivered to the application listener
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<Listener<Integer>> listenerCaptor = ArgumentCaptor.forClass(Listener.class);
+    verify(mockRealCall).start(listenerCaptor.capture(), any(Metadata.class));
+    Status cancelled = Status.CANCELLED.withCause(error);
+    listenerCaptor.getValue().onClose(cancelled, new Metadata());
+    verify(listener).onClose(same(cancelled), any(Metadata.class));
   }
 
   @Test

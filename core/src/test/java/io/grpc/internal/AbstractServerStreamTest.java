@@ -327,6 +327,54 @@ public class AbstractServerStreamTest {
   }
 
   @Test
+  public void writeMessage_framingFailure_closesStream() throws Exception {
+    stream.writeHeaders(new Metadata(), true);
+    stream.framer().setMaxOutboundMessageSize(1);
+    InputStream input = mock(InputStream.class, delegatesTo(new ByteArrayInputStream(new byte[2])));
+
+    // Must not throw
+    stream.writeMessage(input);
+
+    ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+    verify(sink).writeTrailers(metadataCaptor.capture(), eq(true), statusCaptor.capture());
+    Status status = statusCaptor.getValue();
+    assertEquals(Status.Code.RESOURCE_EXHAUSTED, status.getCode());
+    assertTrue(status.getDescription(), status.getDescription().contains("message too large"));
+    assertEquals(
+        Status.Code.RESOURCE_EXHAUSTED,
+        metadataCaptor.getValue().get(InternalStatus.CODE_KEY).getCode());
+    assertTrue(stream.framer().isClosed());
+    verify(input).close();
+    verify(sink, never()).writeFrame(any(WritableBuffer.class), anyBoolean(), anyInt());
+
+    // Further writes and closes are no-ops
+    stream.writeMessage(new ByteArrayInputStream(new byte[1]));
+    stream.flush();
+    stream.close(Status.OK, new Metadata());
+    verify(sink).writeTrailers(any(Metadata.class), anyBoolean(), any(Status.class));
+    verify(sink, never()).writeFrame(any(WritableBuffer.class), anyBoolean(), anyInt());
+  }
+
+  @Test
+  public void writeMessage_inputStreamThrows_closesStream() throws Exception {
+    stream.writeHeaders(new Metadata(), true);
+    final RuntimeException error = new RuntimeException("fake marshaller failure");
+    InputStream input = new InputStream() {
+      @Override
+      public int read() {
+        throw error;
+      }
+    };
+
+    stream.writeMessage(input);
+
+    ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+    verify(sink).writeTrailers(any(Metadata.class), eq(true), statusCaptor.capture());
+    assertEquals(Status.Code.INTERNAL, statusCaptor.getValue().getCode());
+    assertTrue(stream.framer().isClosed());
+  }
+
+  @Test
   public void close_failsOnNullStatus() {
     Metadata trailers = new Metadata();
     assertThrows(NullPointerException.class, () -> stream.close(null, trailers));
