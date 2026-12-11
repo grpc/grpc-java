@@ -37,6 +37,7 @@ import io.grpc.NameResolver;
 import io.grpc.Status;
 import io.grpc.SynchronizationContext;
 import io.grpc.SynchronizationContext.ScheduledHandle;
+import io.grpc.internal.GrpcAttributes;
 import io.grpc.services.MetricReport;
 import io.grpc.util.ForwardingSubchannel;
 import io.grpc.util.MultiChildLoadBalancer;
@@ -179,7 +180,7 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
       handleNameResolutionError(unavailableStatus);
       return unavailableStatus;
     }
-    String locality = resolvedAddresses.getAttributes().get(WeightedTargetLoadBalancer.CHILD_NAME);
+    String locality = resolvedAddresses.getAttributes().get(GrpcAttributes.ATTR_LOCALITY);
     if (locality != null) {
       this.locality = locality;
     } else {

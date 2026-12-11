@@ -20,7 +20,7 @@ pluginManagement {
 	// https://github.com/kt3k/coveralls-gradle-plugin/tags
         id "com.github.kt3k.coveralls" version "2.12.2"
 	// https://github.com/GoogleCloudPlatform/appengine-plugins/releases
-        id "com.google.cloud.tools.appengine" version "2.8.7"
+        id "com.google.cloud.tools.appengine-appenginewebxml" version "2.8.7"
         // https://github.com/GoogleContainerTools/jib/blob/master/jib-gradle-plugin/CHANGELOG.md
         id "com.google.cloud.tools.jib" version "3.5.4"
 	// https://github.com/google/osdetector-gradle-plugin/tags
@@ -95,6 +95,7 @@ include ":grpc-inprocess"
 include ":grpc-util"
 include ":grpc-opentelemetry"
 include ":grpc-context-override-opentelemetry"
+include ":grpc-autosharding"
 
 project(':grpc-api').projectDir = "$rootDir/api" as File
 project(':grpc-core').projectDir = "$rootDir/core" as File
@@ -132,6 +133,7 @@ project(':grpc-inprocess').projectDir = "$rootDir/inprocess" as File
 project(':grpc-util').projectDir = "$rootDir/util" as File
 project(':grpc-opentelemetry').projectDir = "$rootDir/opentelemetry" as File
 project(':grpc-context-override-opentelemetry').projectDir = "$rootDir/contextstorage" as File
+project(':grpc-autosharding').projectDir = "$rootDir/autosharding" as File
 
 if (settings.hasProperty('skipCodegen') && skipCodegen.toBoolean()) {
     println '*** Skipping the build of codegen and compilation of proto files because skipCodegen=true'

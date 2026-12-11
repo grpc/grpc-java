@@ -440,6 +440,171 @@ public class FilterChainMatchingProtocolNegotiatorsTest {
   }
 
   @Test
+  public void dest0LengthPrefixRange_upperHalfIpv4() throws Exception {
+    assertZeroLengthPrefixRangeMatches(
+        ImmutableList.of(EnvoyServerProtoData.CidrRange.create(
+            InetAddresses.forString("0.0.0.0"), 0)),
+        ImmutableList.of(),
+        "192.168.1.10",
+        REMOTE_IP);
+  }
+
+  @Test
+  public void source0LengthPrefixRange_upperHalfIpv4() throws Exception {
+    assertZeroLengthPrefixRangeMatches(
+        ImmutableList.of(),
+        ImmutableList.of(EnvoyServerProtoData.CidrRange.create(
+            InetAddresses.forString("0.0.0.0"), 0)),
+        LOCAL_IP,
+        "172.30.1.49");
+  }
+
+  @Test
+  public void dest0LengthPrefixRange_upperHalfIpv6() throws Exception {
+    assertZeroLengthPrefixRangeMatches(
+        ImmutableList.of(EnvoyServerProtoData.CidrRange.create(
+            InetAddresses.forString("::"), 0)),
+        ImmutableList.of(),
+        "fe80::1",
+        "2001:db8::1");
+  }
+
+  @Test
+  public void source0LengthPrefixRange_upperHalfIpv6() throws Exception {
+    assertZeroLengthPrefixRangeMatches(
+        ImmutableList.of(),
+        ImmutableList.of(EnvoyServerProtoData.CidrRange.create(
+            InetAddresses.forString("::"), 0)),
+        "2001:db8::1",
+        "fc00::1");
+  }
+
+  private void assertZeroLengthPrefixRangeMatches(
+      ImmutableList<EnvoyServerProtoData.CidrRange> destPrefixRanges,
+      ImmutableList<EnvoyServerProtoData.CidrRange> sourcePrefixRanges,
+      String localIp,
+      String remoteIp) throws Exception {
+    EnvoyServerProtoData.DownstreamTlsContext tlsContext0Length =
+        CommonTlsContextTestsUtil.buildTestInternalDownstreamTlsContext("CERT1", "VA1");
+    EnvoyServerProtoData.FilterChainMatch filterChainMatch0Length =
+        EnvoyServerProtoData.FilterChainMatch.create(
+            0,
+            destPrefixRanges,
+            ImmutableList.of(),
+            sourcePrefixRanges,
+            EnvoyServerProtoData.ConnectionSourceType.ANY,
+            ImmutableList.of(),
+            ImmutableList.of(),
+            "");
+    EnvoyServerProtoData.FilterChain filterChain0Length = EnvoyServerProtoData.FilterChain.create(
+        "filter-chain-foo", filterChainMatch0Length, HTTP_CONNECTION_MANAGER,
+        tlsContext0Length, tlsContextManager);
+    EnvoyServerProtoData.DownstreamTlsContext tlsContextDefault =
+        CommonTlsContextTestsUtil.buildTestInternalDownstreamTlsContext("CERT2", "VA2");
+    EnvoyServerProtoData.FilterChain defaultFilterChain = EnvoyServerProtoData.FilterChain.create(
+        "filter-chain-bar", DEFAULT_FILTER_CHAIN_MATCH, HTTP_CONNECTION_MANAGER,
+        tlsContextDefault, tlsContextManager);
+
+    AtomicReference<ServerRoutingConfig> defaultConfig = randomConfig("default");
+    selectorManager.updateSelector(new FilterChainSelector(
+        ImmutableMap.of(filterChain0Length, noopConfig),
+        defaultFilterChain.sslContextProviderSupplier(),
+        defaultConfig));
+    FilterChainMatchingHandler filterChainMatchingHandler =
+        new FilterChainMatchingHandler(grpcHandler, selectorManager, mockDelegate);
+
+    ChannelHandler next = captureAttrHandler(sslSet, routingSettable);
+    when(mockDelegate.newHandler(grpcHandler)).thenReturn(next);
+    setupChannel(localIp, remoteIp, 15000, filterChainMatchingHandler);
+    pipeline.fireUserEventTriggered(event);
+    channel.runPendingTasks();
+    assertThat(sslSet.isDone()).isTrue();
+    assertThat(sslSet.get()).isEqualTo(filterChain0Length.sslContextProviderSupplier());
+    assertThat(routingSettable.get()).isEqualTo(noopConfig);
+    assertThat(sslSet.get().getTlsContext()).isSameInstanceAs(tlsContext0Length);
+  }
+
+  @Test
+  public void destPrefixRange_upperHalfMoreSpecificWinsOver0Length() throws Exception {
+    assertUpperHalfLongestPrefixSelection("192.168.1.10", /* expectMoreSpecific= */ true);
+  }
+
+  @Test
+  public void destPrefixRange_upperHalf0LengthFallbackWhenMoreSpecificMisses() throws Exception {
+    assertUpperHalfLongestPrefixSelection("172.30.1.49", /* expectMoreSpecific= */ false);
+  }
+
+  private void assertUpperHalfLongestPrefixSelection(
+      String localIp, boolean expectMoreSpecific) throws Exception {
+    EnvoyServerProtoData.DownstreamTlsContext tlsContext0Length =
+        CommonTlsContextTestsUtil.buildTestInternalDownstreamTlsContext("CERT1", "VA1");
+    EnvoyServerProtoData.FilterChainMatch filterChainMatch0Length =
+        EnvoyServerProtoData.FilterChainMatch.create(
+            0,
+            ImmutableList.of(EnvoyServerProtoData.CidrRange.create(
+                InetAddresses.forString("0.0.0.0"), 0)),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            EnvoyServerProtoData.ConnectionSourceType.ANY,
+            ImmutableList.of(),
+            ImmutableList.of(),
+            "");
+    EnvoyServerProtoData.FilterChain filterChain0Length = EnvoyServerProtoData.FilterChain.create(
+        "filter-chain-0len", filterChainMatch0Length, HTTP_CONNECTION_MANAGER,
+        tlsContext0Length, tlsContextManager);
+
+    EnvoyServerProtoData.DownstreamTlsContext tlsContext24Length =
+        CommonTlsContextTestsUtil.buildTestInternalDownstreamTlsContext("CERT2", "VA2");
+    EnvoyServerProtoData.FilterChainMatch filterChainMatch24Length =
+        EnvoyServerProtoData.FilterChainMatch.create(
+            0,
+            ImmutableList.of(EnvoyServerProtoData.CidrRange.create(
+                InetAddresses.forString("192.168.1.0"), 24)),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            EnvoyServerProtoData.ConnectionSourceType.ANY,
+            ImmutableList.of(),
+            ImmutableList.of(),
+            "");
+    EnvoyServerProtoData.FilterChain filterChain24Length = EnvoyServerProtoData.FilterChain.create(
+        "filter-chain-24len", filterChainMatch24Length, HTTP_CONNECTION_MANAGER,
+        tlsContext24Length, tlsContextManager);
+
+    EnvoyServerProtoData.DownstreamTlsContext tlsContextDefault =
+        CommonTlsContextTestsUtil.buildTestInternalDownstreamTlsContext("CERT3", "VA3");
+    EnvoyServerProtoData.FilterChain defaultFilterChain = EnvoyServerProtoData.FilterChain.create(
+        "filter-chain-default", DEFAULT_FILTER_CHAIN_MATCH, HTTP_CONNECTION_MANAGER,
+        tlsContextDefault, tlsContextManager);
+
+    AtomicReference<ServerRoutingConfig> config0Length = randomConfig("0len");
+    AtomicReference<ServerRoutingConfig> config24Length = randomConfig("24len");
+    selectorManager.updateSelector(new FilterChainSelector(
+        ImmutableMap.of(
+            filterChain0Length, config0Length,
+            filterChain24Length, config24Length),
+        defaultFilterChain.sslContextProviderSupplier(),
+        randomConfig("default")));
+    FilterChainMatchingHandler filterChainMatchingHandler =
+        new FilterChainMatchingHandler(grpcHandler, selectorManager, mockDelegate);
+
+    ChannelHandler next = captureAttrHandler(sslSet, routingSettable);
+    when(mockDelegate.newHandler(grpcHandler)).thenReturn(next);
+    setupChannel(localIp, REMOTE_IP, 15000, filterChainMatchingHandler);
+    pipeline.fireUserEventTriggered(event);
+    channel.runPendingTasks();
+    assertThat(sslSet.isDone()).isTrue();
+    EnvoyServerProtoData.FilterChain expectedChain =
+        expectMoreSpecific ? filterChain24Length : filterChain0Length;
+    EnvoyServerProtoData.DownstreamTlsContext expectedTls =
+        expectMoreSpecific ? tlsContext24Length : tlsContext0Length;
+    AtomicReference<ServerRoutingConfig> expectedConfig =
+        expectMoreSpecific ? config24Length : config0Length;
+    assertThat(sslSet.get()).isEqualTo(expectedChain.sslContextProviderSupplier());
+    assertThat(routingSettable.get()).isEqualTo(expectedConfig);
+    assertThat(sslSet.get().getTlsContext()).isSameInstanceAs(expectedTls);
+  }
+
+  @Test
   public void destPrefixRange_moreSpecificWins()
           throws Exception {
     EnvoyServerProtoData.DownstreamTlsContext tlsContextLessSpecific =

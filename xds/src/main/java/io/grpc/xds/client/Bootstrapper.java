@@ -22,7 +22,6 @@ import com.google.auto.value.AutoValue;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import io.grpc.CallCredentials;
 import io.grpc.Internal;
 import io.grpc.xds.client.EnvoyProtoData.Node;
 import java.util.List;
@@ -69,23 +68,20 @@ public abstract class Bootstrapper {
 
     public abstract boolean failOnDataErrors();
 
-    @Nullable public abstract CallCredentials callCredentials();
-
     @VisibleForTesting
     public static ServerInfo create(String target, @Nullable Object implSpecificConfig) {
       return new AutoValue_Bootstrapper_ServerInfo(target, implSpecificConfig,
-          false, false, false, false, null);
+          false, false, false, false);
     }
 
     @VisibleForTesting
     public static ServerInfo create(
         String target, Object implSpecificConfig,
         boolean ignoreResourceDeletion, boolean isTrustedXdsServer,
-        boolean resourceTimerIsTransientError, boolean failOnDataErrors,
-        @Nullable CallCredentials callCredentials) {
+        boolean resourceTimerIsTransientError, boolean failOnDataErrors) {
       return new AutoValue_Bootstrapper_ServerInfo(target, implSpecificConfig,
           ignoreResourceDeletion, isTrustedXdsServer,
-          resourceTimerIsTransientError, failOnDataErrors, callCredentials);
+          resourceTimerIsTransientError, failOnDataErrors);
     }
   }
 
@@ -132,11 +128,28 @@ public abstract class Bootstrapper {
      */
     public abstract ImmutableList<ServerInfo> xdsServers();
 
+    /**
+     * Whether to fallback to the next xDS server based solely on the reachability of the primary
+     * server, as described in gRFC A95.
+     *
+     * <p>If {@code false} (the default), fallback happens only if the primary server is unreachable
+     * <i>and</i> there are uncached resources, as described in gRFC A71. If {@code true}, fallback
+     * happens whenever the primary server is unreachable, even if all resources are cached.
+     */
+    public abstract boolean fallbackOnReachabilityOnly();
+
     public static AuthorityInfo create(
         String clientListenerResourceNameTemplate, List<ServerInfo> xdsServers) {
+      return create(clientListenerResourceNameTemplate, xdsServers, false);
+    }
+
+    public static AuthorityInfo create(
+        String clientListenerResourceNameTemplate, List<ServerInfo> xdsServers,
+        boolean fallbackOnReachabilityOnly) {
       checkArgument(!xdsServers.isEmpty(), "xdsServers must not be empty");
       return new AutoValue_Bootstrapper_AuthorityInfo(
-          clientListenerResourceNameTemplate, ImmutableList.copyOf(xdsServers));
+          clientListenerResourceNameTemplate, ImmutableList.copyOf(xdsServers),
+          fallbackOnReachabilityOnly);
     }
   }
 

@@ -32,13 +32,16 @@ import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.protobuf.Any;
 import com.google.protobuf.Empty;
 import com.google.protobuf.Message;
@@ -46,11 +49,15 @@ import com.google.protobuf.UInt64Value;
 import io.envoyproxy.envoy.config.route.v3.RouteConfiguration;
 import io.envoyproxy.envoy.extensions.filters.http.gcp_authn.v3.GcpAuthnFilterConfig;
 import io.envoyproxy.envoy.extensions.filters.http.gcp_authn.v3.TokenCacheConfig;
+import io.grpc.Attributes;
+import io.grpc.CallCredentials;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ClientCall;
 import io.grpc.ClientInterceptor;
+import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
+import io.grpc.SecurityLevel;
 import io.grpc.Status;
 import io.grpc.StatusOr;
 import io.grpc.testing.TestMethodDescriptors;
@@ -458,6 +465,110 @@ public class GcpAuthenticationFilterTest {
     assertNotSame(options1.getCredentials(), options4.getCredentials());
   }
 
+  @Test
+  public void testClientInterceptor_credentialsFailOnInsecureChannel() throws Exception {
+    CallCredentials credentials = getInterceptorCallCredentials();
+    for (SecurityLevel level :
+        new SecurityLevel[] {SecurityLevel.NONE, SecurityLevel.INTEGRITY}) {
+      CallCredentials.MetadataApplier applier = mock(CallCredentials.MetadataApplier.class);
+
+      // Fails synchronously, before any attempt to fetch a token from the metadata server.
+      credentials.applyRequestMetadata(
+          new FakeRequestInfo(level), MoreExecutors.directExecutor(), applier);
+
+      ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+      verify(applier).fail(statusCaptor.capture());
+      verify(applier, never()).apply(any(Metadata.class));
+      assertThat(statusCaptor.getValue().getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+      assertThat(statusCaptor.getValue().getDescription())
+          .contains("requires a channel with PRIVACY_AND_INTEGRITY security level");
+    }
+  }
+
+  @Test
+  public void privacyRequiringCallCredentials_insecureChannel_doesNotDelegate() {
+    CallCredentials delegate = mock(CallCredentials.class);
+    CallCredentials credentials =
+        new GcpAuthenticationFilter.PrivacyRequiringCallCredentials(delegate);
+    CallCredentials.MetadataApplier applier = mock(CallCredentials.MetadataApplier.class);
+
+    credentials.applyRequestMetadata(
+        new FakeRequestInfo(SecurityLevel.NONE), MoreExecutors.directExecutor(), applier);
+
+    verify(applier).fail(any(Status.class));
+    verify(delegate, never()).applyRequestMetadata(any(), any(), any());
+  }
+
+  @Test
+  public void privacyRequiringCallCredentials_secureChannel_delegates() {
+    CallCredentials delegate = mock(CallCredentials.class);
+    CallCredentials credentials =
+        new GcpAuthenticationFilter.PrivacyRequiringCallCredentials(delegate);
+    CallCredentials.MetadataApplier applier = mock(CallCredentials.MetadataApplier.class);
+    CallCredentials.RequestInfo requestInfo =
+        new FakeRequestInfo(SecurityLevel.PRIVACY_AND_INTEGRITY);
+
+    credentials.applyRequestMetadata(requestInfo, MoreExecutors.directExecutor(), applier);
+
+    verify(delegate).applyRequestMetadata(
+        eq(requestInfo), eq(MoreExecutors.directExecutor()), eq(applier));
+    verify(applier, never()).fail(any(Status.class));
+  }
+
+  private static CallCredentials getInterceptorCallCredentials() {
+    XdsConfig.XdsClusterConfig clusterConfig = new XdsConfig.XdsClusterConfig(
+        CLUSTER_NAME, cdsUpdate, new EndpointConfig(StatusOr.fromValue(edsUpdate)));
+    XdsConfig defaultXdsConfig = new XdsConfig.XdsConfigBuilder()
+        .setListener(ldsUpdate)
+        .setRoute(rdsUpdate)
+        .setVirtualHost(rdsUpdate.virtualHosts.get(0))
+        .addCluster(CLUSTER_NAME, StatusOr.fromValue(clusterConfig)).build();
+    CallOptions callOptionsWithXds = CallOptions.DEFAULT
+        .withOption(CLUSTER_SELECTION_KEY, "cluster:cluster0")
+        .withOption(XDS_CONFIG_CALL_OPTION_KEY, defaultXdsConfig);
+    GcpAuthenticationFilter filter = new GcpAuthenticationFilter("FILTER_INSTANCE_NAME", 10);
+    ClientInterceptor interceptor =
+        filter.buildClientInterceptor(new GcpAuthenticationConfig(10), null, null);
+    MethodDescriptor<Void, Void> methodDescriptor = TestMethodDescriptors.voidMethod();
+    Channel mockChannel = mock(Channel.class);
+    ArgumentCaptor<CallOptions> callOptionsCaptor = ArgumentCaptor.forClass(CallOptions.class);
+
+    interceptor.interceptCall(methodDescriptor, callOptionsWithXds, mockChannel);
+
+    verify(mockChannel).newCall(eq(methodDescriptor), callOptionsCaptor.capture());
+    CallCredentials credentials = callOptionsCaptor.getValue().getCredentials();
+    assertNotNull(credentials);
+    return credentials;
+  }
+
+  private static final class FakeRequestInfo extends CallCredentials.RequestInfo {
+    private final SecurityLevel securityLevel;
+
+    FakeRequestInfo(SecurityLevel securityLevel) {
+      this.securityLevel = securityLevel;
+    }
+
+    @Override
+    public MethodDescriptor<?, ?> getMethodDescriptor() {
+      return TestMethodDescriptors.voidMethod();
+    }
+
+    @Override
+    public SecurityLevel getSecurityLevel() {
+      return securityLevel;
+    }
+
+    @Override
+    public String getAuthority() {
+      return "example.com";
+    }
+
+    @Override
+    public Attributes getTransportAttrs() {
+      return Attributes.EMPTY;
+    }
+  }
+
   private static LdsUpdate getLdsUpdate() {
     Filter.NamedFilterConfig routerFilterConfig = new Filter.NamedFilterConfig(
         "router", RouterFilter.ROUTER_CONFIG);
@@ -525,7 +636,7 @@ public class GcpAuthenticationFilterTest {
             .node(Node.newBuilder().build())
             .build())
         .serverInfo(ServerInfo.create(
-            "test_target", Collections.emptyMap(), false, true, false, false, null))
+            "test_target", Collections.emptyMap(), false, true, false, false))
         .build();
   }
 }

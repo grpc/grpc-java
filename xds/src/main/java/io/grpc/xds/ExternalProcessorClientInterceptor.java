@@ -17,6 +17,7 @@
 package io.grpc.xds;
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 import static io.grpc.xds.internal.extproc.ExternalProcessorUtil.applyHeaderMutations;
 import static io.grpc.xds.internal.extproc.ExternalProcessorUtil.collectAttributes;
 import static io.grpc.xds.internal.extproc.ExternalProcessorUtil.markDataPlaneCallClosed;
@@ -28,7 +29,6 @@ import static io.grpc.xds.internal.extproc.ExternalProcessorUtil.toHeaderMap;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Struct;
 import io.envoyproxy.envoy.extensions.filters.http.ext_proc.v3.ProcessingMode;
@@ -65,6 +65,7 @@ import io.grpc.internal.GrpcUtil;
 import io.grpc.internal.SerializingExecutor;
 import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientResponseObserver;
+import io.grpc.stub.MetadataUtils;
 import io.grpc.xds.ExternalProcessorFilter.ExternalProcessorFilterConfig;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.internal.extproc.DataPlaneCallState;
@@ -79,6 +80,7 @@ import io.grpc.xds.internal.headermutations.HeaderMutationRulesConfig;
 import io.grpc.xds.internal.headermutations.HeaderMutator;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Queue;
@@ -91,6 +93,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
+import javax.annotation.concurrent.GuardedBy;
 
 /**
  * Client-side interceptor for external processing filter.
@@ -119,7 +122,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
   }
 
   static synchronized void initMetricInstruments() {
-    if (io.grpc.internal.GrpcUtil.getFlag("GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_CLIENT", false)) {
+    if (GrpcUtil.getFlag("GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_CLIENT", false)) {
       if (clientHeadersDuration == null) {
         MetricInstrumentRegistry registry = MetricInstrumentRegistry.getDefaultRegistry();
 
@@ -130,7 +133,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             "s",
             LATENCY_BUCKETS,
             ImmutableList.of("grpc.target"),
-            ImmutableList.of("grpc.lb.backend_service"),
+            ImmutableList.of(),
             true);
 
         clientHalfCloseDuration = registry.registerDoubleHistogram(
@@ -140,7 +143,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             "s",
             LATENCY_BUCKETS,
             ImmutableList.of("grpc.target"),
-            ImmutableList.of("grpc.lb.backend_service"),
+            ImmutableList.of(),
             true);
 
         serverHeadersDuration = registry.registerDoubleHistogram(
@@ -150,7 +153,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             "s",
             LATENCY_BUCKETS,
             ImmutableList.of("grpc.target"),
-            ImmutableList.of("grpc.lb.backend_service"),
+            ImmutableList.of(),
             true);
 
         serverTrailersDuration = registry.registerDoubleHistogram(
@@ -160,7 +163,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             "s",
             LATENCY_BUCKETS,
             ImmutableList.of("grpc.target"),
-            ImmutableList.of("grpc.lb.backend_service"),
+            ImmutableList.of(),
             true);
       }
     }
@@ -186,11 +189,6 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
   @VisibleForTesting
   ExternalProcessorFilterConfig getFilterConfig() {
     return filterConfig;
-  }
-
-  @VisibleForTesting
-  ManagedChannel getExtProcChannel() {
-    return extProcChannel;
   }
 
   @Override
@@ -234,29 +232,34 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         }
       }
       extProcStub = extProcStub.withInterceptors(
-          io.grpc.stub.MetadataUtils.newAttachHeadersInterceptor(extraHeaders));
+          MetadataUtils.newAttachHeadersInterceptor(extraHeaders));
     }
 
+    // The filter chain is preceded by RawMessageClientInterceptor when payload access is
+    // required, in which case ReqT and RespT are InputStream.
+    ClientCall<ReqT, RespT> rawCall =
+        new SimpleForwardingClientCall<ReqT, RespT>(
+            next.newCall(method, callOptions.withExecutor(serializingExecutor))) {
+          private final AtomicBoolean cancelled = new AtomicBoolean(false);
 
-    // The filter chain is preceded by RawMessageClientInterceptor, so ReqT and RespT are
-    // InputStream.
-    MethodDescriptor<InputStream, InputStream> rawMethod =
-        (MethodDescriptor<InputStream, InputStream>) (MethodDescriptor<?, ?>) method;
-    ClientCall<InputStream, InputStream> rawCall =
-        (ClientCall<InputStream, InputStream>) (ClientCall<?, ?>)
-            next.newCall(method, callOptions.withExecutor(serializingExecutor));
+          @Override
+          public void cancel(@Nullable String message, @Nullable Throwable cause) {
+            if (cancelled.compareAndSet(false, true)) {
+              super.cancel(message, cause);
+            }
+          }
+        };
 
     // Create a local subclass instance to buffer outbound actions
-    DataPlaneDelayedCall<InputStream, InputStream> delayedCall =
+    DataPlaneDelayedCall<ReqT, RespT> delayedCall =
         new DataPlaneDelayedCall<>(
             serializingExecutor, scheduler, callOptions.getDeadline());
 
-    DataPlaneClientCall dataPlaneCall = new DataPlaneClientCall(
+    DataPlaneClientCall<ReqT, RespT> dataPlaneCall = new DataPlaneClientCall<>(
         delayedCall, rawCall, extProcStub, filterConfig, filterConfig.getMutationRulesConfig(),
-        scheduler, rawMethod, next, metricsRecorder, next.authority(),
-        callOptions.getOption(XdsNameResolver.CLUSTER_SELECTION_KEY));
+        scheduler, method, next, metricsRecorder, next.authority());
 
-    return (ClientCall<ReqT, RespT>) (ClientCall<?, ?>) dataPlaneCall;
+    return dataPlaneCall;
   }
 
   // --- SHARED UTILITY METHODS ---
@@ -275,31 +278,77 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
    * Handles the bidirectional stream with the External Processor.
    * Buffers the actual RPC start until the Ext Proc header response is received.
    */
-  private static class DataPlaneClientCall 
-      extends SimpleForwardingClientCall<InputStream, InputStream> {
+  static class DataPlaneClientCall<ReqT, RespT>
+      extends SimpleForwardingClientCall<ReqT, RespT> {
 
     private final ExternalProcessorGrpc.ExternalProcessorStub stub;
     private final ExternalProcessorFilterConfig config;
-    private final ClientCall<InputStream, InputStream> rawCall;
-    private final DataPlaneDelayedCall<InputStream, InputStream> delayedCall;
+    private final ClientCall<ReqT, RespT> rawCall;
+    private final DataPlaneDelayedCall<ReqT, RespT> delayedCall;
     private final ScheduledExecutorService scheduler;
-    private final Object streamLock = new Object();
+    final Object streamLock = new Object();
     @Nullable private volatile EventType expectedRequestResponse;
     @Nullable private volatile EventType expectedResponseResponse;
     @Nullable private volatile ClientCallStreamObserver<ProcessingRequest>
         extProcClientCallRequestObserver;
-    private final Queue<InputStream> pendingDrainingMessages =
+    @GuardedBy("streamLock")
+    private final Queue<ReqT> pendingDrainingMessages =
         new ConcurrentLinkedQueue<>();
-    @Nullable private volatile DataPlaneListener wrappedListener;
+    @Nullable private volatile DataPlaneListener<RespT> wrappedListener;
     private final HeaderMutationFilter mutationFilter;
-    private final HeaderMutator mutator = HeaderMutator.create();
     private final AtomicInteger pendingRequests = new AtomicInteger(0);
     private final ProcessingMode currentProcessingMode;
+
+    // Default initial window size
+    private static final long DEFAULT_INITIAL_WINDOW_SIZE = 65536;
+
+    // Outbound (sending) windows
+    @GuardedBy("streamLock")
+    private long downstreamToSidestreamWindow = DEFAULT_INITIAL_WINDOW_SIZE;
+    @GuardedBy("streamLock")
+    private long upstreamToSidestreamWindow = DEFAULT_INITIAL_WINDOW_SIZE;
+
+    // Inbound (receiving) windows
+    @GuardedBy("streamLock")
+    private long sidestreamToUpstreamWindow = DEFAULT_INITIAL_WINDOW_SIZE;
+    @GuardedBy("streamLock")
+    private long sidestreamToDownstreamWindow = DEFAULT_INITIAL_WINDOW_SIZE;
+
+    // Threshold to trigger standalone client window updates
+    private static final long WINDOW_UPDATE_THRESHOLD = DEFAULT_INITIAL_WINDOW_SIZE / 2;
+
+    // Path 1: Pending/buffered request body messages from downstream
+    @GuardedBy("streamLock")
+    private final Queue<ByteString> pendingRequestBodyMessages = new ConcurrentLinkedQueue<>();
+    // Deferred half-close flag for upstream direction
+    private final AtomicBoolean pendingUpstreamHalfClose = new AtomicBoolean(false);
+
+    // Path 2: Buffered request body messages from ext_proc server to forward upstream
+    @GuardedBy("streamLock")
+    private final Queue<ByteString> pendingUpstreamBodyMessages =
+        new ConcurrentLinkedQueue<>();
+    // Path 4: Outstanding requests from downstream for pulling responses
+    @GuardedBy("streamLock")
+    private int downstreamRequestsPending = 0;
+    // Buffered mutated response bodies from ext_proc server
+    @GuardedBy("streamLock")
+    private final Queue<ByteString> pendingMutatedResponseBodies =
+        new ConcurrentLinkedQueue<>();
+
+    // Accumulated client window updates to send to ext_proc
+    @GuardedBy("streamLock")
+    private long accumulatedWindowUpdateSidestreamToUpstream = 0;
+    @GuardedBy("streamLock")
+    private long accumulatedWindowUpdateSidestreamToDownstream = 0;
+
+    // Flag to track if FlowControlInit was sent in the initial message
+    @GuardedBy("streamLock")
+    private boolean flowControlInitSent = false;
+
     private final MethodDescriptor<?, ?> method;
     private final Channel channel;
     private final MetricRecorder metricsRecorder;
     private final String target;
-    private final String backendService;
     private volatile Context callContext = Context.ROOT;
 
     private volatile long clientHeadersStartNanos;
@@ -317,10 +366,12 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         new AtomicReference<>(ExtProcStreamState.ACTIVE);
     final AtomicBoolean outboundPassThroughMode = new AtomicBoolean(false);
     final AtomicBoolean requestSideClosed = new AtomicBoolean(false);
+    final AtomicBoolean appHalfClosed = new AtomicBoolean(false);
     final AtomicBoolean isProcessingTrailers = new AtomicBoolean(false);
     final AtomicBoolean pendingHalfClose = new AtomicBoolean(false);
     final AtomicBoolean bodyMessageSentToExtProc = new AtomicBoolean(false);
-    private final AtomicBoolean downstreamCancelled = new AtomicBoolean(false);
+    final AtomicBoolean aborted = new AtomicBoolean(false);
+    final AtomicBoolean cancelCalled = new AtomicBoolean(false);
     final AtomicBoolean requestDraining = new AtomicBoolean(false);
     final AtomicBoolean responseDraining = new AtomicBoolean(false);
     final AtomicBoolean requestDrainComplete = new AtomicBoolean(false);
@@ -331,8 +382,8 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     final AtomicInteger outstandingResponseBodyMessages = new AtomicInteger(0);
 
     protected DataPlaneClientCall(
-        DataPlaneDelayedCall<InputStream, InputStream> delayedCall,
-        ClientCall<InputStream, InputStream> rawCall,
+        DataPlaneDelayedCall<ReqT, RespT> delayedCall,
+        ClientCall<ReqT, RespT> rawCall,
         ExternalProcessorGrpc.ExternalProcessorStub stub,
         ExternalProcessorFilterConfig config,
         Optional<HeaderMutationRulesConfig> mutationRulesConfig,
@@ -340,8 +391,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         MethodDescriptor<?, ?> method,
         Channel channel,
         MetricRecorder metricsRecorder,
-        String target,
-        String backendService) {
+        String target) {
       super(delayedCall);
       this.delayedCall = delayedCall;
       this.rawCall = rawCall;
@@ -354,18 +404,15 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       this.channel = channel;
       this.metricsRecorder = checkNotNull(metricsRecorder, "metricsRecorder");
       this.target = checkNotNull(target, "target");
-      this.backendService = checkNotNull(backendService, "backendService");
     }
 
-
-
-    private void activateCall() {
+    private boolean activateCall() {
       if ((extProcStreamState.get() == ExtProcStreamState.FAILED
               && !config.getFailureModeAllow()
               && !config.getObservabilityMode())
           || !dataPlaneCallState.compareAndSet(
               DataPlaneCallState.IDLE, DataPlaneCallState.ACTIVE)) {
-        return;
+        return false;
       }
       if (clientHeadersStartNanos > 0) {
         long durationNanos = System.nanoTime() - clientHeadersStartNanos;
@@ -378,6 +425,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       }
       drainPendingRequests();
       onReadyNotify();
+      return true;
     }
 
     private void recordDuration(DoubleHistogramMetricInstrument instrument, long durationNanos) {
@@ -387,7 +435,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             instrument,
             durationSecs,
             ImmutableList.of(target),
-            ImmutableList.of(backendService));
+            ImmutableList.of());
       }
     }
 
@@ -410,13 +458,14 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
               .withDescription("gRPC message compression not supported in ext_proc")
               .asRuntimeException();
           synchronized (streamLock) {
-            if (!extProcStreamState.get().isCompleted()
-                && extProcClientCallRequestObserver != null) {
-              extProcClientCallRequestObserver.onError(ex);
+            if (markExtProcStreamFailed(extProcStreamState)) {
+              if (extProcClientCallRequestObserver != null) {
+                extProcClientCallRequestObserver.onError(ex);
+                extProcClientCallRequestObserver = null;
+              }
             }
           }
           activateCall();
-          markExtProcStreamFailed(extProcStreamState);
           cancelDownstream("gRPC message compression not supported in ext_proc", ex);
           closeExtProcStream();
           return false;
@@ -425,14 +474,13 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       return true;
     }
 
-
-
     @Override
-    public void start(Listener<InputStream> responseListener, Metadata headers) {
+    public void start(Listener<RespT> responseListener, Metadata headers) {
+      checkState(!cancelCalled.get(), "call was cancelled");
       this.callContext = Context.current();
       clientHeadersStartNanos = System.nanoTime();
       this.requestHeaders = headers;
-      this.wrappedListener = new DataPlaneListener(responseListener, rawCall, this);
+      this.wrappedListener = new DataPlaneListener<>(responseListener, this);
 
       // DelayedClientCall.start will buffer the listener and headers until setCall is called.
       super.start(wrappedListener, headers);
@@ -451,6 +499,26 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           try {
             if (config.getObservabilityMode()) {
               return;
+            }
+
+            if (response.hasServerWindowUpdate()) {
+              ProcessingResponse.ServerWindowUpdate update = response.getServerWindowUpdate();
+              boolean wasReady;
+              synchronized (streamLock) {
+                wasReady = isReady();
+                downstreamToSidestreamWindow += update.getWindowIncrementDownstreamToSidestream();
+                upstreamToSidestreamWindow += update.getWindowIncrementUpstreamToSidestream();
+                drainPendingRequestBodyMessages();
+                drainPendingRequests();
+                if (wrappedListener != null) {
+                  wrappedListener.drainSavedMessages();
+                }
+              }
+              // If isReady() becomes true (depends on updated downstreamToSidestreamWindow),
+              // notify the client application via onReadyNotify() (runs unlocked).
+              if (!wasReady && isReady()) {
+                onReadyNotify();
+              }
             }
 
             if (response.hasImmediateResponse()) {
@@ -496,6 +564,15 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
               }
               expectedResponseResponse = null;
             } else if (response.hasRequestBody()) {
+              if (currentProcessingMode.getRequestBodyMode()
+                  != ProcessingMode.BodySendMode.GRPC) {
+                internalOnError(Status.UNAVAILABLE
+                    .withDescription(
+                        "Protocol error: received unexpected request_body response when"
+                            + " request_body_mode is not GRPC.")
+                    .asRuntimeException());
+                return;
+              }
               if (!isDrainComplete(response.getRequestBody())
                   && expectedRequestResponse == EventType.REQUEST_HEADERS) {
                 internalOnError(Status.UNAVAILABLE
@@ -505,6 +582,15 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                 return;
               }
             } else if (response.hasResponseBody()) {
+              if (currentProcessingMode.getResponseBodyMode()
+                  != ProcessingMode.BodySendMode.GRPC) {
+                internalOnError(Status.UNAVAILABLE
+                    .withDescription(
+                        "Protocol error: received unexpected response_body response when"
+                            + " response_body_mode is not GRPC.")
+                    .asRuntimeException());
+                return;
+              }
               if (!isDrainComplete(response.getResponseBody())
                   && expectedResponseResponse == EventType.RESPONSE_HEADERS) {
                 internalOnError(Status.UNAVAILABLE
@@ -529,7 +615,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     requestHeaders,
                     response.getRequestHeaders().getResponse().getHeaderMutation(),
                     mutationFilter,
-                    mutator);
+                    HeaderMutator.HEADER_MUTATOR);
               }
             }
 
@@ -540,11 +626,12 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                 if (!requestEosSent.get()
                     && !requestDrainComplete.get()
                     && requestDraining.compareAndSet(false, true)) {
-                  sendToExtProc(ProcessingRequest.newBuilder()
+                  ProcessingRequest.Builder builder = ProcessingRequest.newBuilder()
                       .setRequestBody(HttpBody.newBuilder()
                           .setDrainComplete(true)
-                          .build())
-                      .build());
+                          .build());
+                  mergeAccumulatedWindowUpdates(builder);
+                  sendToExtProc(builder.build());
                 }
               }
             }
@@ -555,11 +642,12 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                 if (!responseTrailersSent.get()
                     && !responseDrainComplete.get()
                     && responseDraining.compareAndSet(false, true)) {
-                  sendToExtProc(ProcessingRequest.newBuilder()
+                  ProcessingRequest.Builder builder = ProcessingRequest.newBuilder()
                       .setResponseBody(HttpBody.newBuilder()
                           .setDrainComplete(true)
-                          .build())
-                      .build());
+                          .build());
+                  mergeAccumulatedWindowUpdates(builder);
+                  sendToExtProc(builder.build());
                 }
               }
             }
@@ -590,7 +678,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     target,
                     response.getResponseHeaders().getResponse().getHeaderMutation(),
                     mutationFilter,
-                    mutator);
+                    HeaderMutator.HEADER_MUTATOR);
               }
               if (wrappedListener.isTrailersOnly()) {
                 wrappedListener.proceedWithClose();
@@ -611,7 +699,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     wrappedListener.getSavedTrailers(),
                     response.getResponseTrailers().getHeaderMutation(),
                     mutationFilter,
-                    mutator);
+                    HeaderMutator.HEADER_MUTATOR);
               }
               wrappedListener.proceedWithClose();
             }
@@ -705,7 +793,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     private void sendToExtProc(ProcessingRequest request) {
       synchronized (streamLock) {
-        if (extProcStreamState.get().isCompleted()) {
+        if (extProcStreamState.get().isCompleted() || extProcClientCallRequestObserver == null) {
           return;
         }
         
@@ -744,9 +832,71 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           requestToSend = ProcessingRequest.newBuilder(requestToSend)
               .setObservabilityMode(true)
               .build();
+        } else if (!flowControlInitSent) {
+          requestToSend = ProcessingRequest.newBuilder(requestToSend)
+              .setFlowControlInit(ProcessingRequest.FlowControlInit.newBuilder()
+                  .setInitialWindowDownstreamToSidestream(DEFAULT_INITIAL_WINDOW_SIZE)
+                  .setInitialWindowSidestreamToUpstream(DEFAULT_INITIAL_WINDOW_SIZE)
+                  .setInitialWindowUpstreamToSidestream(DEFAULT_INITIAL_WINDOW_SIZE)
+                  .setInitialWindowSidestreamToDownstream(DEFAULT_INITIAL_WINDOW_SIZE)
+                  .build())
+              .build();
+          flowControlInitSent = true;
         }
 
         extProcClientCallRequestObserver.onNext(requestToSend);
+      }
+    }
+
+    // Note: This method not only modifies the builder, but has the side effect of modifying
+    // the window update bookkeeping.
+    @GuardedBy("streamLock")
+    void mergeAccumulatedWindowUpdates(ProcessingRequest.Builder requestBuilder) {
+      long incrementUpstream = accumulatedWindowUpdateSidestreamToUpstream;
+      long incrementDownstream = accumulatedWindowUpdateSidestreamToDownstream;
+
+      if (incrementUpstream > 0 || incrementDownstream > 0) {
+        requestBuilder.setClientWindowUpdate(
+            ProcessingRequest.ClientWindowUpdate.newBuilder()
+                .setWindowIncrementSidestreamToUpstream(incrementUpstream)
+                .setWindowIncrementSidestreamToDownstream(incrementDownstream)
+                .build());
+        accumulatedWindowUpdateSidestreamToUpstream -= incrementUpstream;
+        accumulatedWindowUpdateSidestreamToDownstream -= incrementDownstream;
+        sidestreamToUpstreamWindow += incrementUpstream;
+        sidestreamToDownstreamWindow += incrementDownstream;
+      }
+    }
+
+    private void trySendAccumulatedWindowUpdates() {
+      synchronized (streamLock) {
+        if (extProcStreamState.get().isCompleted()) {
+          return;
+        }
+        long incrementUpstream = accumulatedWindowUpdateSidestreamToUpstream;
+        long incrementDownstream = accumulatedWindowUpdateSidestreamToDownstream;
+
+        boolean shouldSend = (incrementUpstream > 0 || incrementDownstream > 0) && (
+            (incrementUpstream >= WINDOW_UPDATE_THRESHOLD)
+            || (incrementDownstream >= WINDOW_UPDATE_THRESHOLD)
+            || (sidestreamToUpstreamWindow <= 0 && accumulatedWindowUpdateSidestreamToUpstream > 0)
+            || (sidestreamToDownstreamWindow <= 0
+                && accumulatedWindowUpdateSidestreamToDownstream > 0)
+        );
+
+        if (shouldSend) {
+          accumulatedWindowUpdateSidestreamToUpstream -= incrementUpstream;
+          accumulatedWindowUpdateSidestreamToDownstream -= incrementDownstream;
+          sidestreamToUpstreamWindow += incrementUpstream;
+          sidestreamToDownstreamWindow += incrementDownstream;
+
+          sendToExtProc(ProcessingRequest.newBuilder()
+              .setClientWindowUpdate(ProcessingRequest.ClientWindowUpdate.newBuilder()
+                  .setWindowIncrementSidestreamToUpstream(incrementUpstream)
+                  .setWindowIncrementSidestreamToDownstream(incrementDownstream)
+                  .build())
+              .build());
+        }
       }
     }
 
@@ -755,13 +905,36 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       onReadyNotify();
     }
 
-    private void drainPendingRequests() {
-      if (!isResponseSidecarCompletedOrReady()) {
-        return;
-      }
-      int toRequest = pendingRequests.getAndSet(0);
-      if (toRequest > 0) {
-        super.request(toRequest);
+    void drainPendingRequests() {
+      synchronized (streamLock) {
+        if (config.getObservabilityMode()) {
+          if (!isResponseSidecarCompletedOrReady()) {
+            return;
+          }
+          int toRequest = pendingRequests.getAndSet(0);
+          if (toRequest > 0) {
+            super.request(toRequest);
+          }
+          return;
+        }
+        if (currentProcessingMode.getResponseBodyMode() != ProcessingMode.BodySendMode.GRPC
+            || responseDrainComplete.get()
+            || extProcStreamState.get().isCompleted()) {
+          int toRequest = pendingRequests.getAndSet(0);
+          if (toRequest > 0) {
+            super.request(toRequest);
+          }
+          return;
+        }
+
+        // Normal mode flow control: pull 1 message at a time
+        if (dataPlaneCallState.get() != DataPlaneCallState.IDLE
+            && isResponseSidecarReady()
+            && upstreamToSidestreamWindow > 0
+            && pendingRequests.get() > 0) {
+          super.request(1);
+          pendingRequests.decrementAndGet();
+        }
       }
     }
 
@@ -770,6 +943,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         if (markExtProcStreamCompleted(extProcStreamState)) {
           if (extProcClientCallRequestObserver != null) {
             extProcClientCallRequestObserver.onCompleted();
+            extProcClientCallRequestObserver = null;
           }
         }
       }
@@ -779,11 +953,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       if (markExtProcStreamFailed(extProcStreamState)) {
         synchronized (streamLock) {
           if (extProcClientCallRequestObserver != null) {
-            try {
-              extProcClientCallRequestObserver.onError(t);
-            } catch (Throwable ignored) {
-              // Ignore exceptions during cancel/onError propagation
-            }
+            extProcClientCallRequestObserver.onError(t);
             extProcClientCallRequestObserver = null;
           }
         }
@@ -799,10 +969,37 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       }
     }
 
-
-
     private void onReadyNotify() {
       wrappedListener.onReadyNotify();
+    }
+
+    void onReady() {
+      boolean isPassThrough;
+      boolean isCompleted;
+      boolean isRequestDrainComplete;
+
+      synchronized (streamLock) {
+        isPassThrough = outboundPassThroughMode.get();
+        isCompleted = extProcStreamState.get().isCompleted();
+        isRequestDrainComplete = requestDrainComplete.get();
+      }
+
+      if (isPassThrough) {
+        onReadyNotify();
+        return;
+      }
+
+      if (isCompleted || isRequestDrainComplete) {
+        drainPendingDrainingMessages();
+        onReadyNotify();
+        return;
+      }
+
+      // Normal or Draining operation
+      drainPendingUpstreamBodyMessages();
+      trySendAccumulatedWindowUpdates();
+      drainPendingRequests();
+      onReadyNotify();
     }
 
     @GuardedBy("streamLock")
@@ -816,6 +1013,18 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           && extProcClientCallRequestObserver.isReady();
     }
 
+    @GuardedBy("streamLock")
+    boolean isResponseSidecarReady() {
+      if (extProcStreamState.get().isCompleted()
+          || responseDraining.get()
+          || responseDrainComplete.get()) {
+        return false;
+      }
+      ClientCallStreamObserver<ProcessingRequest> observer = extProcClientCallRequestObserver;
+      return observer != null && observer.isReady();
+    }
+
+    @GuardedBy("streamLock")
     private boolean isResponseSidecarCompletedOrReady() {
       ExtProcStreamState state = extProcStreamState.get();
       // responseDraining being false only means it is not currently draining; if draining in this
@@ -826,10 +1035,15 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       if (responseDraining.get()) {
         return false;
       }
-      synchronized (streamLock) {
-        ClientCallStreamObserver<ProcessingRequest> observer = extProcClientCallRequestObserver;
-        return observer != null && observer.isReady();
+      ClientCallStreamObserver<ProcessingRequest> observer = extProcClientCallRequestObserver;
+      return observer != null && observer.isReady();
+    }
+
+    boolean isUpstreamReady() {
+      if (requestSideClosed.get()) {
+        return false;
       }
+      return method.getType().clientSendsOneMessage() || super.isReady();
     }
 
     @Override
@@ -845,7 +1059,8 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         if (config.getObservabilityMode()) {
           return super.isReady() && sidecarReady;
         }
-        return sidecarReady;
+        return downstreamToSidestreamWindow > 0 && sidecarReady
+            && pendingRequestBodyMessages.isEmpty();
       }
     }
 
@@ -855,24 +1070,47 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         super.request(numMessages);
         return;
       }
-      if (!config.getObservabilityMode() 
+      if (!config.getObservabilityMode()
           && currentProcessingMode.getResponseBodyMode() != ProcessingMode.BodySendMode.GRPC) {
         super.request(numMessages);
         return;
       }
-      if (dataPlaneCallState.get() == DataPlaneCallState.IDLE) {
-        pendingRequests.addAndGet(numMessages);
-        return;
+      synchronized (streamLock) {
+        if (responseDrainComplete.get() || extProcStreamState.get().isCompleted()) {
+          super.request(numMessages);
+          return;
+        }
+        // We send response bodies to ext_proc server (either in normal GRPC mode or
+        // observability mode).
+        // Gated by ext_proc server readiness.
+        // i.e. normal GRPC response body mode
+        boolean normalFlowControl = !config.getObservabilityMode();
+
+        if (normalFlowControl) {
+          pendingRequests.addAndGet(numMessages);
+          downstreamRequestsPending += numMessages;
+          drainPendingMutatedResponseBodies();
+          if (isResponseSidecarReady()) {
+            drainPendingRequests();
+          }
+        } else {
+          // Observability mode: gate on readiness but pull all at once
+          if (isResponseSidecarCompletedOrReady()) {
+            super.request(numMessages);
+          } else {
+            pendingRequests.addAndGet(numMessages);
+          }
+        }
       }
-      if (!isResponseSidecarCompletedOrReady()) {
-        pendingRequests.addAndGet(numMessages);
-        return;
-      }
-      super.request(numMessages);
     }
 
+    @SuppressWarnings("unchecked")
     @Override
-    public void sendMessage(InputStream message) {
+    public void sendMessage(ReqT message) {
+      checkState(!cancelCalled.get(), "call was cancelled");
+      if (aborted.get()) {
+        return;
+      }
       if (requestSideClosed.get()) {
         // External processor already closed the request stream. Discard further messages.
         return;
@@ -880,52 +1118,103 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
       if (outboundPassThroughMode.get()
           || currentProcessingMode.getRequestBodyMode() == ProcessingMode.BodySendMode.NONE) {
-        super.sendMessage(message);
+        proceedWithSendMessage(message);
         return;
       }
 
       // Mode is GRPC
       final ByteString bodyByteString;
       try {
-        bodyByteString = outboundStreamToByteString(message);
+        bodyByteString = outboundStreamToByteString((InputStream) message);
       } catch (IOException e) {
-        rawCall.cancel("Failed to serialize message for External Processor", e);
+        cancelDownstream("Failed to serialize message for External Processor", e);
         return;
       }
 
       synchronized (streamLock) {
-        if (requestSideClosed.get()) {
+        if (aborted.get() || requestSideClosed.get()) {
           return;
         }
         if (outboundPassThroughMode.get()) {
-          super.sendMessage(new KnownLengthInputStream(bodyByteString));
+          proceedWithSendMessage((ReqT) new KnownLengthInputStream(bodyByteString));
           return;
         }
 
         ExtProcStreamState state = extProcStreamState.get();
-        if (requestDraining.get() || state.isCompleted()) {
-          pendingDrainingMessages.add(new KnownLengthInputStream(bodyByteString));
+        if (requestDraining.get() || requestDrainComplete.get() || state.isCompleted()) {
+          pendingDrainingMessages.add((ReqT) new KnownLengthInputStream(bodyByteString));
           return;
         }
 
-        bodyMessageSentToExtProc.set(true);
-        if (!config.getObservabilityMode()) {
-          outstandingRequestBodyMessages.incrementAndGet();
-        }
-        sendToExtProc(ProcessingRequest.newBuilder()
-            .setRequestBody(HttpBody.newBuilder()
-                .setBody(bodyByteString)
-                .setEndOfStream(false)
-                .build())
-            .build());
-
         if (config.getObservabilityMode()) {
-          super.sendMessage(new KnownLengthInputStream(bodyByteString));
+          bodyMessageSentToExtProc.set(true);
+          sendToExtProc(ProcessingRequest.newBuilder()
+              .setRequestBody(HttpBody.newBuilder()
+                  .setBody(bodyByteString)
+                  .setEndOfStream(false)
+                  .build())
+              .build());
+          proceedWithSendMessage((ReqT) new KnownLengthInputStream(bodyByteString));
+        } else {
+          if (downstreamToSidestreamWindow <= 0 || !pendingRequestBodyMessages.isEmpty()) {
+            pendingRequestBodyMessages.add(bodyByteString);
+          } else {
+            sendRequestBodyToExtProc(bodyByteString);
+          }
         }
       }
     }
 
+    @GuardedBy("streamLock")
+    private void sendRequestBodyToExtProc(ByteString body) {
+      downstreamToSidestreamWindow -= body.size();
+      bodyMessageSentToExtProc.set(true);
+      outstandingRequestBodyMessages.incrementAndGet();
+      ProcessingRequest.Builder builder = ProcessingRequest.newBuilder()
+          .setRequestBody(HttpBody.newBuilder()
+              .setBody(body)
+              .setEndOfStream(false)
+              .build());
+      mergeAccumulatedWindowUpdates(builder);
+      sendToExtProc(builder.build());
+    }
+
+    @GuardedBy("streamLock")
+    private void drainPendingRequestBodyMessages() {
+      while (!isCancelledOrAborted()
+          && !extProcStreamState.get().isCompleted()
+          && !requestDraining.get()
+          && !requestDrainComplete.get()
+          && downstreamToSidestreamWindow > 0
+          && !pendingRequestBodyMessages.isEmpty()) {
+        ByteString body = pendingRequestBodyMessages.poll();
+        sendRequestBodyToExtProc(body);
+      }
+      if (!isCancelledOrAborted()
+          && !extProcStreamState.get().isCompleted()
+          && !requestDraining.get()
+          && !requestDrainComplete.get()
+          && pendingRequestBodyMessages.isEmpty()
+          && pendingHalfClose.compareAndSet(true, false)) {
+        internalHalfClose();
+      }
+    }
+
+    private boolean isCancelledOrAborted() {
+      return cancelCalled.get() || aborted.get();
+    }
+
+    private void proceedWithSendMessage(ReqT message) {
+      if (isCancelledOrAborted()) {
+        return;
+      }
+      super.sendMessage(message);
+    }
+
     private void proceedWithHalfClose() {
+      if (isCancelledOrAborted()) {
+        return;
+      }
       if (clientHalfCloseStartNanos > 0) {
         long durationNanos = System.nanoTime() - clientHalfCloseStartNanos;
         recordDuration(clientHalfCloseDuration, durationNanos);
@@ -936,7 +1225,17 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     @Override
     public void halfClose() {
-      clientHalfCloseStartNanos = System.nanoTime();
+      checkState(!cancelCalled.get(), "call was cancelled");
+      internalHalfClose();
+    }
+
+    private void internalHalfClose() {
+      if (aborted.get()) {
+        return;
+      }
+      if (appHalfClosed.compareAndSet(false, true)) {
+        clientHalfCloseStartNanos = System.nanoTime();
+      }
       if (outboundPassThroughMode.get()) {
         if (requestSideClosed.compareAndSet(false, true)) {
           proceedWithHalfClose();
@@ -944,73 +1243,75 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         return;
       }
 
+      boolean sendHalfCloseNow = false;
       synchronized (streamLock) {
         if (outboundPassThroughMode.get()) {
-          if (requestSideClosed.compareAndSet(false, true)) {
-            proceedWithHalfClose();
-          }
-          return;
-        }
-
-        pendingHalfClose.set(true);
-
-        if (extProcStreamState.get().isCompleted()) {
-          return;
-        }
-
-        if (requestDraining.get() || requestDrainComplete.get()) {
+          sendHalfCloseNow = true;
+        } else if (extProcStreamState.get().isCompleted()) {
+          pendingHalfClose.set(true);
+        } else if (requestDraining.get() || requestDrainComplete.get()) {
           boolean canProceed = false;
           if (currentProcessingMode.getRequestBodyMode() == ProcessingMode.BodySendMode.NONE) {
             canProceed = true;
-          } else if (pendingDrainingMessages.isEmpty()) {
+          } else if (pendingUpstreamBodyMessages.isEmpty()
+              && pendingRequestBodyMessages.isEmpty()
+              && pendingDrainingMessages.isEmpty()) {
             if (requestDrainComplete.get() || !bodyMessageSentToExtProc.get()) {
               canProceed = true;
             }
           }
-          
           if (canProceed) {
-            if (requestSideClosed.compareAndSet(false, true)) {
-              proceedWithHalfClose();
-            }
+            sendHalfCloseNow = true;
+          } else {
+            pendingHalfClose.set(true);
           }
-          return;
-        }
-
-        if (currentProcessingMode.getRequestBodyMode() == ProcessingMode.BodySendMode.NONE) {
-          if (requestSideClosed.compareAndSet(false, true)) {
-            proceedWithHalfClose();
+        } else if (currentProcessingMode.getRequestBodyMode()
+            == ProcessingMode.BodySendMode.NONE) {
+          sendHalfCloseNow = true;
+        } else if (!pendingRequestBodyMessages.isEmpty()) {
+          pendingHalfClose.set(true);
+        } else {
+          // Mode is GRPC
+          requestEosSent.set(true);
+          ProcessingRequest.Builder builder = ProcessingRequest.newBuilder()
+              .setRequestBody(HttpBody.newBuilder()
+                  .setEndOfStream(true)
+                  .setEndOfStreamWithoutMessage(true)
+                  .build());
+          mergeAccumulatedWindowUpdates(builder);
+          sendToExtProc(builder.build());
+          if (config.getObservabilityMode()) {
+            sendHalfCloseNow = true;
           }
-          return;
         }
+      }
 
-        // Mode is GRPC
-        requestEosSent.set(true);
-        sendToExtProc(ProcessingRequest.newBuilder()
-            .setRequestBody(HttpBody.newBuilder()
-                .setEndOfStreamWithoutMessage(true)
-                .build())
-            .build());
+      if (sendHalfCloseNow && requestSideClosed.compareAndSet(false, true)) {
+        proceedWithHalfClose();
       }
     }
 
-    private void cancelDownstream(@Nullable String message, @Nullable Throwable cause) {
-      if (downstreamCancelled.compareAndSet(false, true)) {
-        delayedCall.cancel(message, cause);
-      }
+    void cancelDownstream(@Nullable String message, @Nullable Throwable cause) {
+      aborted.set(true);
+      delayedCall.cancel(message, cause);
     }
 
     @Override
     public void cancel(@Nullable String message, @Nullable Throwable cause) {
       synchronized (streamLock) {
-        if (!extProcStreamState.get().isCompleted() && extProcClientCallRequestObserver != null) {
-          extProcClientCallRequestObserver.onError(
-              Status.CANCELLED
-                  .withDescription(message)
-                  .withCause(cause)
-                  .asRuntimeException());
+        cancelCalled.set(true);
+        if (markExtProcStreamFailed(extProcStreamState)) {
+          if (extProcClientCallRequestObserver != null) {
+            extProcClientCallRequestObserver.onError(
+                Status.CANCELLED
+                    .withDescription(message)
+                    .withCause(cause)
+                    .asRuntimeException());
+            extProcClientCallRequestObserver = null;
+          }
         }
       }
-      cancelDownstream(message, cause);
+      delayedCall.cancel(message, cause);
     }
 
     private static boolean isDrainComplete(BodyResponse bodyResponse) {
@@ -1020,21 +1321,49 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           && bodyResponse.getResponse().getBodyMutation().getStreamedResponse().getDrainComplete();
     }
 
+    @SuppressWarnings("unchecked")
     private void handleRequestBodyResponse(BodyResponse bodyResponse) {
       if (bodyResponse.hasResponse() && bodyResponse.getResponse().hasBodyMutation()) {
         BodyMutation mutation = bodyResponse.getResponse().getBodyMutation();
         if (mutation.hasStreamedResponse()) {
           StreamedBodyResponse streamed = mutation.getStreamedResponse();
+          boolean isEndOfStream = streamed.getEndOfStream();
           if (streamed.getDrainComplete()) {
             if (!handleRequestDrainComplete()) {
               return;
             }
-          } else if (!streamed.getEndOfStreamWithoutMessage()) {
-            outstandingRequestBodyMessages.updateAndGet(c -> c > 0 ? c - 1 : 0);
-            super.sendMessage(new KnownLengthInputStream(streamed.getBody()));
+          } else {
+            boolean isEndOfStreamWithoutMessage =
+                isEndOfStream && streamed.getEndOfStreamWithoutMessage();
+            if (!isEndOfStreamWithoutMessage) {
+              outstandingRequestBodyMessages.updateAndGet(c -> c > 0 ? c - 1 : 0);
+              ByteString body = streamed.getBody();
+              boolean sendImmediately = false;
+              synchronized (streamLock) {
+                sidestreamToUpstreamWindow -= body.size();
+                if (pendingUpstreamBodyMessages.isEmpty() && isUpstreamReady()) {
+                  sendImmediately = true;
+                  accumulatedWindowUpdateSidestreamToUpstream += body.size();
+                } else {
+                  pendingUpstreamBodyMessages.add(body);
+                }
+              }
+              if (sendImmediately) {
+                proceedWithSendMessage((ReqT) new KnownLengthInputStream(body));
+                trySendAccumulatedWindowUpdates();
+              }
+            }
           }
-          if (streamed.getEndOfStream() || streamed.getEndOfStreamWithoutMessage()) {
-            if (requestSideClosed.compareAndSet(false, true)) {
+          if (isEndOfStream) {
+            boolean closeNow = false;
+            synchronized (streamLock) {
+              if (pendingUpstreamBodyMessages.isEmpty()) {
+                closeNow = true;
+              } else {
+                pendingUpstreamHalfClose.set(true);
+              }
+            }
+            if (closeNow && requestSideClosed.compareAndSet(false, true)) {
               proceedWithHalfClose();
             }
           }
@@ -1043,22 +1372,121 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     }
 
     private void handleResponseBodyResponse(
-        BodyResponse bodyResponse, DataPlaneListener listener) {
+        BodyResponse bodyResponse, DataPlaneListener<RespT> listener) {
       if (bodyResponse.hasResponse() && bodyResponse.getResponse().hasBodyMutation()) {
         BodyMutation mutation = bodyResponse.getResponse().getBodyMutation();
         if (mutation.hasStreamedResponse()) {
           StreamedBodyResponse streamed = mutation.getStreamedResponse();
           if (streamed.getDrainComplete()) {
             handleResponseDrainComplete();
-          } else {
-            outstandingResponseBodyMessages.updateAndGet(c -> c > 0 ? c - 1 : 0);
-            listener.onExternalBody(streamed.getBody());
+            return;
+          }
+          outstandingResponseBodyMessages.updateAndGet(c -> c > 0 ? c - 1 : 0);
+          ByteString body = streamed.getBody();
+          final int bodySize = body.size();
+          synchronized (streamLock) {
+            sidestreamToDownstreamWindow -= bodySize;
+          }
+          deliverResponseBody(body, listener);
+        }
+      }
+    }
+
+    private void deliverResponseBody(ByteString body, DataPlaneListener<RespT> listener) {
+      boolean shouldDeliver = false;
+      synchronized (streamLock) {
+        if (downstreamRequestsPending > 0) {
+          downstreamRequestsPending--;
+          shouldDeliver = true;
+        } else {
+          pendingMutatedResponseBodies.add(body);
+        }
+      }
+      if (shouldDeliver) {
+        final int bodySize = body.size();
+        callContext.run(() -> {
+          try {
+            listener.onExternalBody(body);
+          } finally {
+            synchronized (streamLock) {
+              accumulatedWindowUpdateSidestreamToDownstream += bodySize;
+            }
+            trySendAccumulatedWindowUpdates();
+          }
+        });
+      }
+    }
+
+    private void drainPendingMutatedResponseBodies() {
+      List<ByteString> toDeliver = new ArrayList<>();
+      synchronized (streamLock) {
+        while (downstreamRequestsPending > 0 && !pendingMutatedResponseBodies.isEmpty()) {
+          ByteString body = pendingMutatedResponseBodies.poll();
+          downstreamRequestsPending--;
+          pendingRequests.decrementAndGet();
+          toDeliver.add(body);
+        }
+      }
+      for (ByteString body : toDeliver) {
+        final int bodySize = body.size();
+        callContext.run(() -> {
+          try {
+            wrappedListener.onExternalBody(body);
+          } finally {
+            synchronized (streamLock) {
+              accumulatedWindowUpdateSidestreamToDownstream += bodySize;
+            }
+            trySendAccumulatedWindowUpdates();
+          }
+        });
+      }
+    }
+
+    // Used to immediately flush any mutated response chunks that we already received and buffered
+    // before the stream failed, ensuring the application receives them in the correct order
+    void drainPendingMutatedResponseBodiesDirect(DataPlaneListener<RespT> listener) {
+      List<ByteString> toDeliver = new ArrayList<>();
+      synchronized (streamLock) {
+        ByteString body;
+        while ((body = pendingMutatedResponseBodies.poll()) != null) {
+          toDeliver.add(body);
+        }
+      }
+      for (ByteString body : toDeliver) {
+        listener.onExternalBody(body);
+      }
+    }
+
+    @SuppressWarnings("unchecked")
+    void drainPendingUpstreamBodyMessages() {
+      while (true) {
+        ByteString body = null;
+        boolean triggerHalfClose = false;
+        synchronized (streamLock) {
+          if (!pendingUpstreamBodyMessages.isEmpty() && isUpstreamReady()) {
+            body = pendingUpstreamBodyMessages.poll();
+            accumulatedWindowUpdateSidestreamToUpstream += body.size();
+            if (pendingUpstreamBodyMessages.isEmpty()
+                && pendingUpstreamHalfClose.compareAndSet(true, false)) {
+              triggerHalfClose = true;
+            }
+          }
+        }
+        if (body == null) {
+          break;
+        }
+        proceedWithSendMessage((ReqT) new KnownLengthInputStream(body));
+        trySendAccumulatedWindowUpdates();
+        if (triggerHalfClose) {
+          if (requestSideClosed.compareAndSet(false, true)) {
+            proceedWithHalfClose();
           }
         }
       }
     }
 
-    private void handleImmediateResponse(ImmediateResponse immediate, DataPlaneListener listener)
+    private void handleImmediateResponse(
+        ImmediateResponse immediate, DataPlaneListener<RespT> listener)
         throws HeaderMutationDisallowedException {
       Status status = Status.fromCodeValue(immediate.getGrpcStatus().getStatus());
       if (!immediate.getDetails().isEmpty()) {
@@ -1067,16 +1495,22 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
       Metadata trailers = new Metadata();
       if (immediate.hasHeaders()) {
-        applyHeaderMutations(trailers, immediate.getHeaders(), mutationFilter, mutator);
+        applyHeaderMutations(
+            trailers, immediate.getHeaders(), mutationFilter, HeaderMutator.HEADER_MUTATOR);
       }
 
       listener.setImmediateResponse(status, trailers);
       requestSideClosed.set(true);
       synchronized (streamLock) {
-        InputStream msg;
+        ReqT msg;
         while ((msg = pendingDrainingMessages.poll()) != null) {
-          GrpcUtil.closeQuietly(msg);
+          if (msg instanceof InputStream) {
+            GrpcUtil.closeQuietly((InputStream) msg);
+          }
         }
+        pendingRequestBodyMessages.clear();
+        pendingUpstreamBodyMessages.clear();
+        pendingMutatedResponseBodies.clear();
         requestDraining.set(false);
         responseDraining.set(false);
       }
@@ -1085,27 +1519,70 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         // If sent in response to any other event, it will cause the data plane RPC to
         // immediately fail with the specified status as if it were an out-of-band
         // cancellation.
-        rawCall.cancel(status.getDescription(), null);
+        cancelDownstream(status.getDescription(), null);
       }
       closeExtProcStream();
       listener.closeAfterImmediateResponse();
     }
 
+    @SuppressWarnings("unchecked")
     private void drainPendingDrainingMessages() {
-      synchronized (streamLock) {
-        if (downstreamCancelled.get()) {
-          pendingDrainingMessages.clear();
-          return;
-        }
-        InputStream msg;
-        while ((msg = pendingDrainingMessages.poll()) != null) {
-          super.sendMessage(msg);
-        }
-        outboundPassThroughMode.set(true);
-        if (pendingHalfClose.get()) {
-          if (requestSideClosed.compareAndSet(false, true)) {
-            proceedWithHalfClose();
+      while (true) {
+        Object msg = null; // Can be ByteString or ReqT
+        boolean isMutated = false;
+        boolean triggerHalfClose = false;
+
+        synchronized (streamLock) {
+          if (isCancelledOrAborted()) {
+            pendingUpstreamBodyMessages.clear();
+            pendingRequestBodyMessages.clear();
+            ReqT queued;
+            while ((queued = pendingDrainingMessages.poll()) != null) {
+              if (queued instanceof InputStream) {
+                GrpcUtil.closeQuietly((InputStream) queued);
+              }
+            }
+            return;
           }
+          if (!pendingUpstreamBodyMessages.isEmpty() && isUpstreamReady()) {
+            msg = pendingUpstreamBodyMessages.poll();
+            isMutated = true;
+          } else if (pendingUpstreamBodyMessages.isEmpty()
+              && !pendingRequestBodyMessages.isEmpty() && isUpstreamReady()) {
+            msg = pendingRequestBodyMessages.poll();
+            isMutated = true;
+          } else if (pendingUpstreamBodyMessages.isEmpty()
+              && pendingRequestBodyMessages.isEmpty()
+              && !pendingDrainingMessages.isEmpty() && isUpstreamReady()) {
+            msg = pendingDrainingMessages.poll();
+            isMutated = false;
+          }
+
+          if (msg == null) {
+            if (pendingUpstreamBodyMessages.isEmpty()
+                && pendingRequestBodyMessages.isEmpty()
+                && pendingDrainingMessages.isEmpty()) {
+              outboundPassThroughMode.set(true);
+              if (appHalfClosed.get()) {
+                triggerHalfClose = true;
+              }
+            }
+          }
+        }
+
+        if (msg == null) {
+          if (triggerHalfClose) {
+            if (requestSideClosed.compareAndSet(false, true)) {
+              proceedWithHalfClose();
+            }
+          }
+          break;
+        }
+
+        if (isMutated) {
+          proceedWithSendMessage((ReqT) new KnownLengthInputStream((ByteString) msg));
+        } else {
+          proceedWithSendMessage((ReqT) msg);
         }
       }
     }
@@ -1116,7 +1593,6 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         if (!requestDraining.get()) {
           unexpected = true;
         } else {
-          drainPendingDrainingMessages();
           requestDrainComplete.set(true);
           requestDraining.set(false);
         }
@@ -1127,6 +1603,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             .asRuntimeException());
         return false;
       }
+      drainPendingDrainingMessages();
       if (wrappedListener != null) {
         wrappedListener.onReadyNotify();
       }
@@ -1143,9 +1620,10 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       wrappedListener.unblockAfterResponseDrain();
     }
 
-    private void handleFailOpen(DataPlaneListener listener) {
-      activateCall();
-      drainPendingRequests();
+    private void handleFailOpen(DataPlaneListener<RespT> listener) {
+      if (!activateCall()) {
+        drainPendingRequests();
+      }
       listener.unblockAfterStreamComplete();
       closeExtProcStream();
     }
@@ -1205,10 +1683,11 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     }
   }
 
-  private static class DataPlaneListener extends SimpleForwardingClientCallListener<InputStream> {
-    private final ClientCall<?, ?> rawCall;
-    private final DataPlaneClientCall dataPlaneClientCall;
-    private final Queue<InputStream> savedMessages = new ConcurrentLinkedQueue<>();
+  private static class DataPlaneListener<RespT> extends SimpleForwardingClientCallListener<RespT> {
+    private final DataPlaneClientCall<?, RespT> dataPlaneClientCall;
+    // Path 3: Upstream response bodies queued because upstream to sidestream window not available,
+    // response headers not cleared by ext_proc or ext_proc stream draining
+    private final Queue<RespT> savedMessages = new ConcurrentLinkedQueue<>();
     private boolean inboundPassThrough = false;
     @Nullable private volatile Metadata savedHeaders;
     @Nullable private volatile Metadata savedTrailers;
@@ -1218,11 +1697,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     private final AtomicBoolean trailersOnly = new AtomicBoolean(false);
 
     protected DataPlaneListener(
-        ClientCall.Listener<InputStream> delegate,
-        ClientCall<?, ?> rawCall,
-        DataPlaneClientCall dataPlaneClientCall) {
+        ClientCall.Listener<RespT> delegate,
+        DataPlaneClientCall<?, RespT> dataPlaneClientCall) {
       super(delegate);
-      this.rawCall = rawCall;
       this.dataPlaneClientCall = dataPlaneClientCall;
     }
 
@@ -1245,8 +1722,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     @Override
     public void onReady() {
-      dataPlaneClientCall.drainPendingRequests();
-      onReadyNotify();
+      dataPlaneClientCall.onReady();
     }
 
     @Override
@@ -1263,8 +1739,8 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
               == ProcessingMode.HeaderSendMode.DEFAULT;
 
 
-      if (dataPlaneClientCall.responseDrainComplete.get() 
-          || dataPlaneClientCall.getExtProcStreamState().get().isCompleted() 
+      if (dataPlaneClientCall.responseDrainComplete.get()
+          || dataPlaneClientCall.getExtProcStreamState().get().isCompleted()
           || !sendResponseHeaders) {
         proceedWithHeaders(headers);
         return;
@@ -1288,13 +1764,16 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       }
     }
 
+    @SuppressWarnings("unchecked")
     @Override
-    public void onMessage(InputStream message) {
+    public void onMessage(RespT message) {
       if (dataPlaneClientCall.dataPlaneCallState.get() == DataPlaneCallState.CLOSED) {
-        GrpcUtil.closeQuietly(message);
+        if (message instanceof InputStream) {
+          GrpcUtil.closeQuietly((InputStream) message);
+        }
         return;
       }
-      synchronized (savedMessages) {
+      synchronized (dataPlaneClientCall.streamLock) {
         if (inboundPassThrough) {
           dataPlaneClientCall.getCallContext().run(() -> delegate().onMessage(message));
           return;
@@ -1305,37 +1784,72 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                 == ProcessingMode.BodySendMode.GRPC;
 
         if (savedHeaders != null || checkDrain) {
-          try {
-            ByteString copiedBody = ByteString.readFrom(message);
-            savedMessages.add(new KnownLengthInputStream(copiedBody));
-          } catch (IOException e) {
-            rawCall.cancel("Failed to copy inbound message for buffering", e);
+          if (message instanceof InputStream) {
+            try {
+              ByteString copiedBody = ByteString.readFrom((InputStream) message);
+              savedMessages.add((RespT) new KnownLengthInputStream(copiedBody));
+            } catch (IOException e) {
+              dataPlaneClientCall.cancelDownstream(
+                  "Failed to copy inbound message for buffering", e);
+            }
+          } else {
+            savedMessages.add(message);
           }
           return;
         }
-      }
 
-      if (dataPlaneClientCall.getExtProcStreamState().get().isCompleted()
-          || dataPlaneClientCall.getCurrentProcessingMode().getResponseBodyMode()
-              != ProcessingMode.BodySendMode.GRPC) {
-        dataPlaneClientCall.getCallContext().run(() -> delegate().onMessage(message));
-        return;
-      }
-
-      try {
-        ByteString bodyByteString = ByteString.readFrom(message);
-        dataPlaneClientCall.bodyMessageSentToExtProc.set(true);
-        sendResponseBodyToExtProc(bodyByteString, false);
-
-        if (dataPlaneClientCall.getConfig().getObservabilityMode()) {
-          // If needed, downstream reading can be made more optimal by creating a wrapped
-          // Inputstream wraps the underlying bytestring and that implements HasByteBuffer,
-          // Detachable, KnownLength
-          dataPlaneClientCall.getCallContext().run(
-              () -> delegate().onMessage(bodyByteString.newInput()));
+        if (dataPlaneClientCall.responseDrainComplete.get()
+            || dataPlaneClientCall.getExtProcStreamState().get().isCompleted()
+            || dataPlaneClientCall.getCurrentProcessingMode().getResponseBodyMode()
+                != ProcessingMode.BodySendMode.GRPC) {
+          dataPlaneClientCall.getCallContext().run(() -> delegate().onMessage(message));
+          return;
         }
-      } catch (IOException e) {
-        rawCall.cancel("Failed to read server response", e);
+
+        try {
+          ByteString bodyByteString = ByteString.readFrom((InputStream) message);
+          // TODO: Consider having separate classes handling normal mode and observability mode
+          if (dataPlaneClientCall.getConfig().getObservabilityMode()) {
+            sendResponseBodyToExtProc(bodyByteString, false);
+            dataPlaneClientCall.getCallContext().run(
+                () -> delegate().onMessage((RespT) bodyByteString.newInput()));
+          } else {
+            if (dataPlaneClientCall.upstreamToSidestreamWindow <= 0 || !savedMessages.isEmpty()) {
+              savedMessages.add((RespT) new KnownLengthInputStream(bodyByteString));
+            } else {
+              dataPlaneClientCall.upstreamToSidestreamWindow -= bodyByteString.size();
+              sendResponseBodyToExtProc(bodyByteString, false);
+            }
+            dataPlaneClientCall.drainPendingRequests();
+          }
+        } catch (IOException e) {
+          dataPlaneClientCall.cancelDownstream("Failed to read server response", e);
+        }
+      }
+    }
+
+    void drainSavedMessages() {
+      synchronized (dataPlaneClientCall.streamLock) {
+        if (savedHeaders != null
+            || dataPlaneClientCall.getCurrentProcessingMode().getResponseBodyMode()
+                != ProcessingMode.BodySendMode.GRPC) {
+          return;
+        }
+        while (dataPlaneClientCall.isResponseSidecarReady()
+            && dataPlaneClientCall.upstreamToSidestreamWindow > 0
+            && !savedMessages.isEmpty()) {
+          RespT msg = savedMessages.poll();
+          if (msg != null) {
+            try {
+              ByteString bodyByteString = ByteString.readFrom((InputStream) msg);
+              dataPlaneClientCall.upstreamToSidestreamWindow -= bodyByteString.size();
+              sendResponseBodyToExtProc(bodyByteString, false);
+            } catch (IOException e) {
+              dataPlaneClientCall.cancelDownstream("Failed to read buffered response body", e);
+            }
+          }
+        }
+        dataPlaneClientCall.drainPendingRequests();
       }
     }
 
@@ -1400,17 +1914,17 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     void proceedWithHeaders() {
       if (savedHeaders != null) {
         proceedWithHeaders(savedHeaders);
-        synchronized (savedMessages) {
+        synchronized (dataPlaneClientCall.streamLock) {
           savedHeaders = null;
           if (!dataPlaneClientCall.responseDraining.get()) {
-            InputStream msg;
+            RespT msg;
             while ((msg = savedMessages.poll()) != null) {
               onMessage(msg);
             }
           }
         }
         onReadyNotify();
-        if (savedStatus != null) {
+        if (savedStatus != null && !dataPlaneClientCall.responseDraining.get()) {
           triggerCloseHandshake();
         }
       }
@@ -1445,11 +1959,14 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     }
 
     void failWithError(Status errorStatus) {
-      synchronized (savedMessages) {
+      synchronized (dataPlaneClientCall.streamLock) {
         savedHeaders = null;
-        InputStream msg;
+        dataPlaneClientCall.pendingMutatedResponseBodies.clear();
+        RespT msg;
         while ((msg = savedMessages.poll()) != null) {
-          GrpcUtil.closeQuietly(msg);
+          if (msg instanceof InputStream) {
+            GrpcUtil.closeQuietly((InputStream) msg);
+          }
         }
       }
       if (markDataPlaneCallClosed(dataPlaneClientCall.dataPlaneCallState)) {
@@ -1459,18 +1976,23 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       savedTrailers = null;
     }
 
+    @SuppressWarnings("unchecked")
     void onExternalBody(ByteString body) {
       // If needed, downstream reading can be made more optimal by creating a wrapped
       // Inputstream wraps the underlying bytestring and that implements HasByteBuffer,
       // Detachable, KnownLength
       dataPlaneClientCall.getCallContext().run(
-          () -> delegate().onMessage(body.newInput()));
+          () -> delegate().onMessage((RespT) body.newInput()));
     }
 
     void unblockAfterStreamComplete() {
       proceedWithHeaders();
+      // 1. Drain mutated responses first
+      dataPlaneClientCall.drainPendingMutatedResponseBodiesDirect(this);
+      // 2. Drain raw responses
       proceedWithSavedMessages();
       dataPlaneClientCall.responseDraining.set(false);
+      // 3. Drain outbound requests
       dataPlaneClientCall.drainPendingDrainingMessages();
       dataPlaneClientCall.requestDraining.set(false);
       onReadyNotify();
@@ -1478,25 +2000,35 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     }
 
     void closeAfterImmediateResponse() {
-      synchronized (savedMessages) {
+      synchronized (dataPlaneClientCall.streamLock) {
         savedHeaders = null;
-        InputStream msg;
+        dataPlaneClientCall.pendingMutatedResponseBodies.clear();
+        RespT msg;
         while ((msg = savedMessages.poll()) != null) {
-          GrpcUtil.closeQuietly(msg);
+          if (msg instanceof InputStream) {
+            GrpcUtil.closeQuietly((InputStream) msg);
+          }
         }
       }
       proceedWithClose();
     }
 
     void unblockAfterResponseDrain() {
-      synchronized (savedMessages) {
+      Metadata headersToDeliver = null;
+      synchronized (dataPlaneClientCall.streamLock) {
         if (!dataPlaneClientCall.responseDraining.get()) {
           return;
         }
         if (savedHeaders != null) {
-          proceedWithHeaders(savedHeaders);
+          headersToDeliver = savedHeaders;
           savedHeaders = null;
         }
+      }
+      if (headersToDeliver != null) {
+        proceedWithHeaders(headersToDeliver);
+      }
+      dataPlaneClientCall.drainPendingMutatedResponseBodiesDirect(this);
+      synchronized (dataPlaneClientCall.streamLock) {
         proceedWithSavedMessages();
         dataPlaneClientCall.responseDrainComplete.set(true);
         dataPlaneClientCall.responseDraining.set(false);
@@ -1508,10 +2040,10 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     }
 
     private void proceedWithSavedMessages() {
-      synchronized (savedMessages) {
-        InputStream msg;
+      synchronized (dataPlaneClientCall.streamLock) {
+        RespT msg;
         while ((msg = savedMessages.poll()) != null) {
-          final InputStream finalMsg = msg;
+          final RespT finalMsg = msg;
           dataPlaneClientCall.getCallContext().run(() -> delegate().onMessage(finalMsg));
         }
         inboundPassThrough = true;
@@ -1584,6 +2116,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       }
     }
 
+    @GuardedBy("dataPlaneClientCall.streamLock")
     private void sendResponseBodyToExtProc(
         @Nullable ByteString bodyByteString, boolean endOfStream) {
       if (dataPlaneClientCall.getExtProcStreamState().get().isCompleted()
@@ -1599,12 +2132,14 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       }
       bodyBuilder.setEndOfStream(endOfStream);
 
+      dataPlaneClientCall.bodyMessageSentToExtProc.set(true);
       if (!dataPlaneClientCall.getConfig().getObservabilityMode() && bodyByteString != null) {
         dataPlaneClientCall.outstandingResponseBodyMessages.incrementAndGet();
       }
-      dataPlaneClientCall.sendToExtProc(ProcessingRequest.newBuilder()
-          .setResponseBody(bodyBuilder.build())
-          .build());
+      ProcessingRequest.Builder builder = ProcessingRequest.newBuilder()
+          .setResponseBody(bodyBuilder.build());
+      dataPlaneClientCall.mergeAccumulatedWindowUpdates(builder);
+      dataPlaneClientCall.sendToExtProc(builder.build());
     }
   }
 }

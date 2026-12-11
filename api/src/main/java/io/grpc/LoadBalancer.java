@@ -121,12 +121,6 @@ public abstract class LoadBalancer {
       LoadBalancer.CreateSubchannelArgs.Key.create("internal:health-check-consumer-listener");
 
   @Internal
-  public static final LoadBalancer.CreateSubchannelArgs.Key<Boolean>
-      DISABLE_SUBCHANNEL_RECONNECT_KEY =
-      LoadBalancer.CreateSubchannelArgs.Key.createWithDefault(
-          "internal:disable-subchannel-reconnect", Boolean.FALSE);
-
-  @Internal
   public static final Attributes.Key<Boolean>
       HAS_HEALTH_PRODUCER_LISTENER_KEY =
       Attributes.Key.create("internal:has-health-check-producer-listener");
@@ -739,7 +733,7 @@ public abstract class LoadBalancer {
      *
      * @param delayType low-cardinality root cause label (e.g., "connecting")
      * @param delayReason high-cardinality diagnostic string for trace events
-     * @since 1.82.0
+     * @since 1.86.0
      */
     public static PickResult withNoResult(String delayType, String delayReason) {
       Preconditions.checkNotNull(delayType, "delayType");
@@ -747,13 +741,21 @@ public abstract class LoadBalancer {
       return new PickResult(null, null, Status.OK, false, null, delayType, delayReason);
     }
 
-    /** Returns the delay type label if any. */
+    /**
+     * Returns the delay type label if any.
+     *
+     * @since 1.86.0
+     */
     @Nullable
     public String getDelayType() {
       return delayType;
     }
 
-    /** Returns the diagnostic delay reason if any. */
+    /**
+     * Returns the diagnostic delay reason if any.
+     *
+     * @since 1.86.0
+     */
     @Nullable
     public String getDelayReason() {
       return delayReason;
