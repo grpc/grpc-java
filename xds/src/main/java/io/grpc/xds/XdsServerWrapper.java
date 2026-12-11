@@ -29,6 +29,7 @@ import com.google.common.net.InetAddresses;
 import com.google.common.util.concurrent.SettableFuture;
 import io.envoyproxy.envoy.config.core.v3.SocketAddress.Protocol;
 import io.grpc.Attributes;
+import io.grpc.ChannelConfigurator;
 import io.grpc.InternalServerInterceptors;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
@@ -45,11 +46,11 @@ import io.grpc.StatusException;
 import io.grpc.StatusOr;
 import io.grpc.SynchronizationContext;
 import io.grpc.SynchronizationContext.ScheduledHandle;
-import io.grpc.internal.GrpcUtil;
+import io.grpc.internal.FixedObjectPool;
 import io.grpc.internal.ObjectPool;
-import io.grpc.internal.SharedResourceHolder;
 import io.grpc.xds.EnvoyServerProtoData.FilterChain;
 import io.grpc.xds.Filter.FilterConfig;
+import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.Filter.NamedFilterConfig;
 import io.grpc.xds.FilterChainMatchingProtocolNegotiators.FilterChainMatchingHandler.FilterChainSelector;
 import io.grpc.xds.ThreadSafeRandom.ThreadSafeRandomImpl;
@@ -76,6 +77,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.annotation.Nullable;
@@ -100,12 +102,13 @@ final class XdsServerWrapper extends Server {
   static final long RETRY_DELAY_NANOS = TimeUnit.MINUTES.toNanos(1);
   private final String listenerAddress;
   private final ServerBuilder<?> delegateBuilder;
-  private boolean sharedTimeService;
+  private final ObjectPool<ScheduledExecutorService> timeServicePool;
   private final ScheduledExecutorService timeService;
   private final FilterRegistry filterRegistry;
   private final ThreadSafeRandom random = ThreadSafeRandomImpl.instance;
   private final XdsClientPoolFactory xdsClientPoolFactory;
   private final @Nullable Map<String, ?> bootstrapOverride;
+  private final @Nullable Function<String, String> ldsResourceNameResolver;
   private final XdsServingStatusListener listener;
   private final FilterChainSelectorManager filterChainSelectorManager;
   private final AtomicBoolean started = new AtomicBoolean(false);
@@ -114,6 +117,10 @@ final class XdsServerWrapper extends Server {
   private final CountDownLatch internalTerminationLatch = new CountDownLatch(1);
   private final SettableFuture<Exception> initialStartFuture = SettableFuture.create();
   private boolean initialStarted;
+  // Must be accessed in syncContext.
+  // Guards the forceful-shutdown work in shutdownNow(), independently of the shutdown AtomicBoolean
+  // above, so it isn't skipped when shutdown()
+  private boolean shutdownNowed;
   private ScheduledHandle restartTimer;
   private ObjectPool<XdsClient> xdsClientPool;
   private XdsClient xdsClient;
@@ -128,25 +135,7 @@ final class XdsServerWrapper extends Server {
   // NamedFilterConfig.filterStateKey -> filter_instance.
   private final HashMap<String, Filter> activeFiltersDefaultChain = new HashMap<>();
 
-  XdsServerWrapper(
-      String listenerAddress,
-      ServerBuilder<?> delegateBuilder,
-      XdsServingStatusListener listener,
-      FilterChainSelectorManager filterChainSelectorManager,
-      XdsClientPoolFactory xdsClientPoolFactory,
-      @Nullable Map<String, ?> bootstrapOverride,
-      FilterRegistry filterRegistry) {
-    this(
-        listenerAddress,
-        delegateBuilder,
-        listener,
-        filterChainSelectorManager,
-        xdsClientPoolFactory,
-        bootstrapOverride,
-        filterRegistry,
-        SharedResourceHolder.get(GrpcUtil.TIMER_SERVICE));
-    sharedTimeService = true;
-  }
+  private final ChannelConfigurator channelConfigurator;
 
   @VisibleForTesting
   XdsServerWrapper(
@@ -158,6 +147,31 @@ final class XdsServerWrapper extends Server {
           @Nullable Map<String, ?> bootstrapOverride,
           FilterRegistry filterRegistry,
           ScheduledExecutorService timeService) {
+    this(
+        listenerAddress,
+        delegateBuilder,
+        listener,
+        filterChainSelectorManager,
+        xdsClientPoolFactory,
+        bootstrapOverride,
+        null,
+        filterRegistry,
+        new FixedObjectPool<>(timeService),
+        builder -> { });
+  }
+
+  @VisibleForTesting
+  XdsServerWrapper(
+      String listenerAddress,
+      ServerBuilder<?> delegateBuilder,
+      XdsServingStatusListener listener,
+      FilterChainSelectorManager filterChainSelectorManager,
+      XdsClientPoolFactory xdsClientPoolFactory,
+      @Nullable Map<String, ?> bootstrapOverride,
+      @Nullable Function<String, String> ldsResourceNameResolver,
+      FilterRegistry filterRegistry,
+      ObjectPool<ScheduledExecutorService> timeServicePool,
+      ChannelConfigurator channelConfigurator) {
     this.listenerAddress = checkNotNull(listenerAddress, "listenerAddress");
     this.delegateBuilder = checkNotNull(delegateBuilder, "delegateBuilder");
     this.delegateBuilder.intercept(new ConfigApplyingInterceptor());
@@ -166,9 +180,12 @@ final class XdsServerWrapper extends Server {
         = checkNotNull(filterChainSelectorManager, "filterChainSelectorManager");
     this.xdsClientPoolFactory = checkNotNull(xdsClientPoolFactory, "xdsClientPoolFactory");
     this.bootstrapOverride = bootstrapOverride;
-    this.timeService = checkNotNull(timeService, "timeService");
+    this.ldsResourceNameResolver = ldsResourceNameResolver;
+    this.timeServicePool = checkNotNull(timeServicePool, "timeServicePool");
+    this.timeService = checkNotNull(timeServicePool.getObject(), "timeService");
     this.filterRegistry = checkNotNull(filterRegistry,"filterRegistry");
     this.delegate = delegateBuilder.build();
+    this.channelConfigurator = checkNotNull(channelConfigurator, "channelConfigurator");
   }
 
   @Override
@@ -202,7 +219,8 @@ final class XdsServerWrapper extends Server {
         bootstrapInfo = new GrpcBootstrapperImpl().bootstrap(bootstrapOverride);
       }
       xdsClientPool = xdsClientPoolFactory.getOrCreate(
-          "#server", bootstrapInfo, new MetricRecorder() {});
+          "#server", bootstrapInfo, new MetricRecorder() {},
+          channelConfigurator);
     } catch (Exception e) {
       StatusException statusException = Status.UNAVAILABLE.withDescription(
               "Failed to initialize xDS").withCause(e).asException();
@@ -211,21 +229,28 @@ final class XdsServerWrapper extends Server {
       return;
     }
     xdsClient = xdsClientPool.getObject();
-    String listenerTemplate = xdsClient.getBootstrapInfo().serverListenerResourceNameTemplate();
-    if (listenerTemplate == null) {
-      StatusException statusException =
-          Status.UNAVAILABLE.withDescription(
-              "Can only support xDS v3 with listener resource name template").asException();
-      listener.onNotServing(statusException);
-      initialStartFuture.set(statusException);
-      xdsClient = xdsClientPool.returnObject(xdsClient);
-      return;
+    String resourceName;
+    if (ldsResourceNameResolver != null) {
+      resourceName = ldsResourceNameResolver.apply(listenerAddress);
+    } else {
+      String listenerTemplate = xdsClient.getBootstrapInfo().serverListenerResourceNameTemplate();
+      if (listenerTemplate == null) {
+        StatusException statusException =
+            Status.UNAVAILABLE
+                .withDescription("Can only support xDS v3 with listener resource name template")
+                .asException();
+        listener.onNotServing(statusException);
+        initialStartFuture.set(statusException);
+        xdsClient = xdsClientPool.returnObject(xdsClient);
+        return;
+      }
+      String replacement = listenerAddress;
+      if (listenerTemplate.startsWith(XDSTP_SCHEME)) {
+        replacement = XdsClient.percentEncodePath(replacement);
+      }
+      resourceName = listenerTemplate.replaceAll("%s", replacement);
     }
-    String replacement = listenerAddress;
-    if (listenerTemplate.startsWith(XDSTP_SCHEME)) {
-      replacement = XdsClient.percentEncodePath(replacement);
-    }
-    discoveryState = new DiscoveryState(listenerTemplate.replaceAll("%s", replacement));
+    discoveryState = new DiscoveryState(resourceName);
   }
 
   @Override
@@ -247,16 +272,15 @@ final class XdsServerWrapper extends Server {
 
   @Override
   public Server shutdownNow() {
-    if (!shutdown.compareAndSet(false, true)) {
-      return this;
-    }
+    shutdown();
     syncContext.execute(new Runnable() {
       @Override
       public void run() {
-        if (!delegate.isShutdown()) {
-          delegate.shutdownNow();
+        if (shutdownNowed) {
+          return;
         }
-        internalShutdown();
+        shutdownNowed = true;
+        delegate.shutdownNow();
         initialStartFuture.set(new IOException("server is forcefully shut down"));
       }
     });
@@ -275,9 +299,7 @@ final class XdsServerWrapper extends Server {
     if (restartTimer != null) {
       restartTimer.cancel();
     }
-    if (sharedTimeService) {
-      SharedResourceHolder.release(GrpcUtil.TIMER_SERVICE, timeService);
-    }
+    timeServicePool.returnObject(timeService);
     isServing = false;
     internalTerminationLatch.countDown();
   }
@@ -499,8 +521,11 @@ final class XdsServerWrapper extends Server {
     private boolean ipAddressesMatch(String ldsAddress) {
       HostAndPort ldsAddressHnP = HostAndPort.fromString(ldsAddress);
       HostAndPort listenerAddressHnP = HostAndPort.fromString(listenerAddress);
+      // A port value of 0 in the xDS Listener matches any listening port, but the
+      // listener address itself must still match exactly.
       if (!ldsAddressHnP.hasPort() || !listenerAddressHnP.hasPort()
-          || ldsAddressHnP.getPort() != listenerAddressHnP.getPort()) {
+          || (ldsAddressHnP.getPort() != 0
+              && ldsAddressHnP.getPort() != listenerAddressHnP.getPort())) {
         return false;
       }
       InetAddress listenerIp = InetAddresses.forString(listenerAddressHnP.getHost());
@@ -612,7 +637,8 @@ final class XdsServerWrapper extends Server {
         Filter.Provider provider = filterRegistry.get(typeUrl);
         checkNotNull(provider, "provider %s", typeUrl);
         Filter filter = chainFilters.computeIfAbsent(
-            filterKey, k -> provider.newInstance(namedFilter.name));
+            filterKey, k -> provider.newInstance(
+                FilterContext.create(namedFilter.name, new MetricRecorder() {})));
         checkNotNull(filter, "filter %s", filterKey);
         filtersToShutdown.remove(filterKey);
       }

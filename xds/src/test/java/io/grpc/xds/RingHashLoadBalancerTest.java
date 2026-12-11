@@ -160,9 +160,10 @@ public class RingHashLoadBalancerTest {
     PickResult result = pickerCaptor.getValue().pickSubchannel(args);
     assertThat(result.getStatus().isOk()).isTrue();
     assertThat(result.getSubchannel()).isNull();
+    assertThat(result.getDelayType()).isEqualTo("connecting");
+    assertThat(result.getDelayReason()).isEqualTo("ring_hash: waiting for connection");
     Subchannel subchannel = Iterables.getOnlyElement(subchannels.values());
-    int expectedTimes = PickFirstLoadBalancerProvider.isEnabledNewPickFirst()
-                            && !PickFirstLoadBalancerProvider.isEnabledHappyEyeballs() ? 1 : 2;
+    int expectedTimes = PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? 1 : 2;
     verify(subchannel, times(expectedTimes)).requestConnection();
     verify(helper).updateBalancingState(eq(CONNECTING), any(SubchannelPicker.class));
     verify(helper).createSubchannel(any(CreateSubchannelArgs.class));
@@ -195,8 +196,7 @@ public class RingHashLoadBalancerTest {
     pickerCaptor.getValue().pickSubchannel(args);
     Subchannel subchannel = subchannels.get(Collections.singletonList(servers.get(0)));
     InOrder inOrder = Mockito.inOrder(helper, subchannel);
-    int expectedTimes = PickFirstLoadBalancerProvider.isEnabledHappyEyeballs()
-                            || !PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? 2 : 1;
+    int expectedTimes = PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? 1 : 2;
     inOrder.verify(subchannel, times(expectedTimes)).requestConnection();
     deliverSubchannelState(subchannel, CSI_READY);
     inOrder.verify(helper).updateBalancingState(eq(READY), any(SubchannelPicker.class));
@@ -524,6 +524,8 @@ public class RingHashLoadBalancerTest {
     PickResult result = picker.pickSubchannel(args);
     assertThat(result.getStatus().isOk()).isTrue();
     assertThat(result.getSubchannel()).isNull(); // buffer request
+    assertThat(result.getDelayType()).isEqualTo("connecting");
+    assertThat(result.getDelayReason()).isEqualTo("ring_hash: waiting for connection");
     verifyConnection(0);
   }
 
@@ -546,7 +548,12 @@ public class RingHashLoadBalancerTest {
     PickResult result = picker.pickSubchannel(args);
     assertThat(result.getStatus().isOk()).isTrue();
     assertThat(result.getSubchannel()).isNull(); // buffer request
-    verifyConnection(1);
+    assertThat(result.getDelayType()).isEqualTo("connecting");
+    assertThat(result.getDelayReason()).isEqualTo("ring_hash: waiting for connection");
+    int expectedCount =
+        PickFirstLoadBalancerProvider.isEnabledNewPickFirst()
+            ? (connectionRequestedQueue.isEmpty() ? 0 : 1) : 1;
+    verifyConnection(expectedCount);
   }
 
   private Subchannel getSubChannel(EquivalentAddressGroup eag) {
@@ -589,8 +596,7 @@ public class RingHashLoadBalancerTest {
     assertThat(result.getStatus().isOk()).isTrue();
     assertThat(result.getSubchannel()).isNull();  // buffer request
     // verify kicked off connection to server2
-    int expectedTimes = PickFirstLoadBalancerProvider.isEnabledHappyEyeballs()
-                            || !PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? 2 : 1;
+    int expectedTimes = PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? 1 : 2;
 
     verify(getSubChannel(servers.get(1)), times(expectedTimes)).requestConnection();
     assertThat(subchannels.size()).isEqualTo(2);  // no excessive connection
@@ -649,11 +655,10 @@ public class RingHashLoadBalancerTest {
         ConnectivityStateInfo.forTransientFailure(
             Status.PERMISSION_DENIED.withDescription("permission denied")));
     verify(helper).updateBalancingState(eq(TRANSIENT_FAILURE), pickerCaptor.capture());
-    verifyConnection(2);
+    verifyConnection(PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? 1 : 2);
     PickResult result = pickerCaptor.getValue().pickSubchannel(args); // activate last subchannel
     assertThat(result.getStatus().isOk()).isTrue();
-    int expectedCount = PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? 0 : 1;
-    verifyConnection(expectedCount);
+    verifyConnection(PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? 0 : 1);
 
     deliverSubchannelState(
         getSubchannel(servers, 0),
@@ -711,10 +716,10 @@ public class RingHashLoadBalancerTest {
     // Map each server address to exactly one ring entry.
     RingHashConfig config = new RingHashConfig(3, 3, "");
     List<EquivalentAddressGroup> servers = createWeightedServerAddrs(1, 1, 1);
-    initializeLbSubchannels(config, servers);
+    List<Subchannel> subchannelList = initializeLbSubchannels(config, servers);
 
     // Bring all subchannels to TRANSIENT_FAILURE.
-    for (Subchannel subchannel : subchannels.values()) {
+    for (Subchannel subchannel : subchannelList) {
       deliverSubchannelState(subchannel, ConnectivityStateInfo.forTransientFailure(
           Status.UNAVAILABLE.withDescription(
               subchannel.getAddresses().getAddresses() + " unreachable")));
@@ -806,7 +811,9 @@ public class RingHashLoadBalancerTest {
     assertThat(result.getStatus().isOk()).isTrue();
     assertThat(result.getSubchannel()).isNull();
     verify(subchannelList.get(0), never()).requestConnection(); // In TF
-    verify(subchannelList.get(1)).requestConnection();
+    verify(subchannelList.get(1),
+        PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? never() : times(1))
+        .requestConnection();
     verify(subchannelList.get(2), never()).requestConnection(); // Not one of the first 2
   }
 
@@ -834,11 +841,11 @@ public class RingHashLoadBalancerTest {
     // Picking subchannel when idle triggers connection.
     deliverSubchannelState(getSubchannel(servers, 2),
         ConnectivityStateInfo.forNonError(IDLE));
-    verifyConnection(1);
+    verifyConnection(PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? 0 : 1);
     PickSubchannelArgs args = getDefaultPickSubchannelArgs(hashFunc.hashVoid());
     PickResult result = pickerCaptor.getValue().pickSubchannel(args);
     assertThat(result.getStatus().isOk()).isTrue();
-    verifyConnection(1);
+    verifyConnection(PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? 0 : 1);
   }
 
   @Test
@@ -858,14 +865,16 @@ public class RingHashLoadBalancerTest {
     deliverSubchannelUnreachable(firstSubchannel);
     deliverSubchannelUnreachable(getSubchannel(servers, 2));
     verify(helper).updateBalancingState(eq(TRANSIENT_FAILURE), pickerCaptor.capture());
-    verifyConnection(2);
+    verifyConnection(PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? 1 : 2);
 
     // Picking subchannel triggers connection.
     PickSubchannelArgs args = getDefaultPickSubchannelArgs(hashFunc.hashVoid());
     PickResult result = pickerCaptor.getValue().pickSubchannel(args);
     assertThat(result.getStatus().isOk()).isTrue();
-    verify(getSubchannel(servers, 1)).requestConnection();
-    verifyConnection(1);
+    verify(getSubchannel(servers, 1),
+        PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? never() : times(1))
+        .requestConnection();
+    verifyConnection(PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? 0 : 1);
   }
 
   @Test
@@ -888,7 +897,7 @@ public class RingHashLoadBalancerTest {
     deliverSubchannelState(getSubchannel(servers, 1), CSI_CONNECTING);
     verify(helper, atLeastOnce())
         .updateBalancingState(eq(TRANSIENT_FAILURE), pickerCaptor.capture());
-    verifyConnection(2);
+    verifyConnection(PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? 1 : 2);
 
     // Picking subchannel should not trigger connection per gRFC A61.
     PickSubchannelArgs args = getDefaultPickSubchannelArgs(hashFunc.hashVoid());
@@ -923,7 +932,9 @@ public class RingHashLoadBalancerTest {
     PickSubchannelArgs args = getDefaultPickSubchannelArgs(hashFunc.hashVoid());
     PickResult result = pickerCaptor.getValue().pickSubchannel(args);
     assertThat(result.getStatus().isOk()).isTrue();
-    verify(getSubchannel(servers, 1)).requestConnection();
+    verify(getSubchannel(servers, 1),
+        PickFirstLoadBalancerProvider.isEnabledNewPickFirst() ? never() : times(1))
+        .requestConnection();
     verify(getSubchannel(servers, 2), never()).requestConnection();
   }
 

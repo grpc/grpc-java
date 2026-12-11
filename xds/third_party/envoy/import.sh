@@ -17,7 +17,7 @@
 
 set -e
 # import VERSION from the google internal go/envoy-import-status
-VERSION=a0b3df32ba54c92a08d3636a9a36013cb920e471
+VERSION=c282cb6c80e173a79cc0e989adae694f7556f7e9
 DOWNLOAD_URL="https://github.com/envoyproxy/envoy/archive/${VERSION}.tar.gz"
 DOWNLOAD_BASE_DIR="envoy-${VERSION}"
 SOURCE_PROTO_BASE_DIR="${DOWNLOAD_BASE_DIR}/api"
@@ -77,6 +77,8 @@ envoy/data/accesslog/v3/accesslog.proto
 envoy/extensions/clusters/aggregate/v3/cluster.proto
 envoy/extensions/filters/common/fault/v3/fault.proto
 envoy/extensions/filters/http/ext_authz/v3/ext_authz.proto
+envoy/extensions/filters/http/ext_proc/v3/ext_proc.proto
+envoy/extensions/filters/http/ext_proc/v3/processing_mode.proto
 envoy/extensions/common/matching/v3/extension_matcher.proto
 envoy/extensions/filters/http/fault/v3/fault.proto
 envoy/extensions/filters/http/composite/v3/composite.proto
@@ -91,6 +93,7 @@ envoy/extensions/grpc_service/channel_credentials/insecure/v3/insecure_credentia
 envoy/extensions/grpc_service/channel_credentials/local/v3/local_credentials.proto
 envoy/extensions/grpc_service/channel_credentials/tls/v3/tls_credentials.proto
 envoy/extensions/grpc_service/channel_credentials/xds/v3/xds_credentials.proto
+envoy/extensions/load_balancing_policies/autosharding/v3/autosharding.proto
 envoy/extensions/load_balancing_policies/client_side_weighted_round_robin/v3/client_side_weighted_round_robin.proto
 envoy/extensions/load_balancing_policies/common/v3/common.proto
 envoy/extensions/load_balancing_policies/least_request/v3/least_request.proto
@@ -107,6 +110,7 @@ envoy/service/auth/v3/attribute_context.proto
 envoy/service/auth/v3/external_auth.proto
 envoy/service/discovery/v3/ads.proto
 envoy/service/discovery/v3/discovery.proto
+envoy/service/ext_proc/v3/external_processor.proto
 envoy/service/load_stats/v3/lrs.proto
 envoy/service/rate_limit_quota/v3/rlqs.proto
 envoy/service/status/v3/csds.proto

@@ -16,6 +16,7 @@
 
 package io.grpc.xds;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.protobuf.Any;
@@ -33,6 +34,8 @@ import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.Status;
+import io.grpc.xds.Filter.FilterConfigParseContext;
+import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.internal.MatcherParser;
 import io.grpc.xds.internal.Matchers;
 import io.grpc.xds.internal.rbac.engine.GrpcAuthorizationEngine;
@@ -56,6 +59,7 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.logging.Level;
@@ -89,12 +93,13 @@ final class RbacFilter implements Filter {
     }
 
     @Override
-    public RbacFilter newInstance(String name) {
+    public RbacFilter newInstance(FilterContext context) {
       return INSTANCE;
     }
 
     @Override
-    public ConfigOrError<RbacConfig> parseFilterConfig(Message rawProtoMessage) {
+    public ConfigOrError<RbacConfig> parseFilterConfig(
+        Message rawProtoMessage, FilterConfigParseContext context) {
       RBAC rbacProto;
       if (!(rawProtoMessage instanceof Any)) {
         return ConfigOrError.fromError("Invalid config type: " + rawProtoMessage.getClass());
@@ -109,7 +114,8 @@ final class RbacFilter implements Filter {
     }
 
     @Override
-    public ConfigOrError<RbacConfig> parseFilterConfigOverride(Message rawProtoMessage) {
+    public ConfigOrError<RbacConfig> parseFilterConfigOverride(
+        Message rawProtoMessage, FilterConfigParseContext context) {
       RBACPerRoute rbacPerRoute;
       if (!(rawProtoMessage instanceof Any)) {
         return ConfigOrError.fromError("Invalid config type: " + rawProtoMessage.getClass());
@@ -317,11 +323,12 @@ final class RbacFilter implements Filter {
 
   private static AuthHeaderMatcher parseHeaderMatcher(
           io.envoyproxy.envoy.config.route.v3.HeaderMatcher proto) {
-    if (proto.getName().startsWith("grpc-")) {
+    String headerName = proto.getName().toLowerCase(Locale.ROOT);
+    if (headerName.startsWith("grpc-")) {
       throw new IllegalArgumentException("Invalid header matcher config: [grpc-] prefixed "
           + "header name is not allowed.");
     }
-    if (":scheme".equals(proto.getName())) {
+    if (":scheme".equals(headerName)) {
       throw new IllegalArgumentException("Invalid header matcher config: header name [:scheme] "
           + "is not allowed.");
     }
@@ -353,6 +360,8 @@ final class RbacFilter implements Filter {
   }
 
   private static InetAddress resolve(CidrRange cidrRange) {
+    checkArgument(!cidrRange.getAddressPrefix().isEmpty(),
+        "Invalid CidrRange config: address_prefix must not be empty.");
     try {
       return InetAddress.getByName(cidrRange.getAddressPrefix());
     } catch (UnknownHostException ex) {

@@ -42,6 +42,7 @@ import io.grpc.InternalChannelz;
 import io.grpc.InternalMetadata;
 import io.grpc.InternalStatus;
 import io.grpc.Metadata;
+import io.grpc.MetricRecorder;
 import io.grpc.ServerStreamTracer;
 import io.grpc.Status;
 import io.grpc.internal.GrpcUtil;
@@ -102,6 +103,7 @@ import io.perfmark.Tag;
 import io.perfmark.TaskCloseable;
 import java.text.MessageFormat;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -120,6 +122,14 @@ class NettyServerHandler extends AbstractNettyHandler {
   @VisibleForTesting
   static final long GRACEFUL_SHUTDOWN_PING = 0x97ACEF001L;
   private static final long GRACEFUL_SHUTDOWN_PING_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(10);
+  /**
+   * How long to keep the connection open and reading after the second GOAWAY, once no streams are
+   * active. Closing a socket while the peer is still sending (WINDOW_UPDATE, PING) makes the kernel
+   * answer with RST, which discards response bytes that have not been transmitted yet (#9566).
+   * The peer normally closes first, as soon as it has read the GOAWAY and its streams completed.
+   */
+  @VisibleForTesting
+  static final long GRACEFUL_SHUTDOWN_DRAIN_NANOS = TimeUnit.SECONDS.toNanos(1);
   /** Temporary workaround for #8674. Fine to delete after v1.45 release, and maybe earlier. */
   private static final boolean DISABLE_CONNECTION_HEADER_CHECK = Boolean.parseBoolean(
       System.getProperty("io.grpc.netty.disableConnectionHeaderCheck", "false"));
@@ -127,6 +137,7 @@ class NettyServerHandler extends AbstractNettyHandler {
   private final Http2Connection.PropertyKey streamKey;
   private final ServerTransportListener transportListener;
   private final int maxMessageSize;
+  private final TcpMetrics tcpMetrics;
   private final long keepAliveTimeInNanos;
   private final long keepAliveTimeoutInNanos;
   private final long maxConnectionAgeInNanos;
@@ -162,6 +173,7 @@ class NettyServerHandler extends AbstractNettyHandler {
       int maxStreams,
       boolean autoFlowControl,
       int flowControlWindow,
+      Set<AsciiString> neverIndexedMetadataKeys,
       int maxHeaderListSize,
       int softLimitHeaderListSize,
       int maxMessageSize,
@@ -174,7 +186,8 @@ class NettyServerHandler extends AbstractNettyHandler {
       long permitKeepAliveTimeInNanos,
       int maxRstCount,
       long maxRstPeriodNanos,
-      Attributes eagAttributes) {
+      Attributes eagAttributes,
+      MetricRecorder metricRecorder) {
     Preconditions.checkArgument(maxHeaderListSize > 0, "maxHeaderListSize must be positive: %s",
         maxHeaderListSize);
     Http2FrameLogger frameLogger = new Http2FrameLogger(LogLevel.DEBUG, NettyServerHandler.class);
@@ -182,7 +195,10 @@ class NettyServerHandler extends AbstractNettyHandler {
     Http2FrameReader frameReader = new Http2InboundFrameLogger(
         new DefaultHttp2FrameReader(headersDecoder), frameLogger);
     Http2HeadersEncoder encoder = new DefaultHttp2HeadersEncoder(
-        Http2HeadersEncoder.NEVER_SENSITIVE, false, 16, Integer.MAX_VALUE);
+        NettyClientHandler.sensitivityDetector(neverIndexedMetadataKeys),
+        false,
+        64,
+        Integer.MAX_VALUE);
     Http2FrameWriter frameWriter =
         new Http2OutboundFrameLogger(new DefaultHttp2FrameWriter(encoder), frameLogger);
     return newHandler(
@@ -208,7 +224,8 @@ class NettyServerHandler extends AbstractNettyHandler {
         maxRstCount,
         maxRstPeriodNanos,
         eagAttributes,
-        Ticker.systemTicker());
+        Ticker.systemTicker(),
+        metricRecorder);
   }
 
   static NettyServerHandler newHandler(
@@ -234,7 +251,8 @@ class NettyServerHandler extends AbstractNettyHandler {
       int maxRstCount,
       long maxRstPeriodNanos,
       Attributes eagAttributes,
-      Ticker ticker) {
+      Ticker ticker,
+      MetricRecorder metricRecorder) {
     Preconditions.checkArgument(maxStreams > 0, "maxStreams must be positive: %s", maxStreams);
     Preconditions.checkArgument(flowControlWindow > 0, "flowControlWindow must be positive: %s",
         flowControlWindow);
@@ -247,6 +265,7 @@ class NettyServerHandler extends AbstractNettyHandler {
         maxMessageSize);
 
     final Http2Connection connection = new DefaultHttp2Connection(true);
+    connection.remote().maxActiveStreams(maxStreams);
     UniformStreamByteDistributor dist = new UniformStreamByteDistributor(connection);
     dist.minAllocationChunk(MIN_ALLOCATED_CHUNK); // Increased for benchmarks performance.
     DefaultHttp2RemoteFlowController controller =
@@ -294,7 +313,8 @@ class NettyServerHandler extends AbstractNettyHandler {
         keepAliveEnforcer,
         autoFlowControl,
         rstStreamCounter,
-        eagAttributes, ticker);
+        eagAttributes, ticker,
+        metricRecorder);
   }
 
   private NettyServerHandler(
@@ -318,7 +338,8 @@ class NettyServerHandler extends AbstractNettyHandler {
       boolean autoFlowControl,
       RstStreamCounter rstStreamCounter,
       Attributes eagAttributes,
-      Ticker ticker) {
+      Ticker ticker,
+      MetricRecorder metricRecorder) {
     super(
         channelUnused,
         decoder,
@@ -356,12 +377,16 @@ class NettyServerHandler extends AbstractNettyHandler {
           if (maxConnectionIdleManager != null) {
             maxConnectionIdleManager.onTransportIdle();
           }
+          if (gracefulShutdown != null) {
+            gracefulShutdown.drainIfIdle();
+          }
         }
       }
     });
 
     checkArgument(maxMessageSize >= 0, "maxMessageSize must be non-negative: %s", maxMessageSize);
     this.maxMessageSize = maxMessageSize;
+    this.tcpMetrics = new TcpMetrics(metricRecorder);
     this.keepAliveTimeInNanos = keepAliveTimeInNanos;
     this.keepAliveTimeoutInNanos = keepAliveTimeoutInNanos;
     this.maxConnectionIdleManager = maxConnectionIdleManager;
@@ -662,8 +687,15 @@ class NettyServerHandler extends AbstractNettyHandler {
    * Handler for the Channel shutting down.
    */
   @Override
+  public void channelActive(ChannelHandlerContext ctx) throws Exception {
+    tcpMetrics.channelActive(ctx.channel());
+    super.channelActive(ctx);
+  }
+
+  @Override
   public void channelInactive(ChannelHandlerContext ctx) throws Exception {
     try {
+      tcpMetrics.channelInactive(ctx.channel());
       if (keepAliveManager != null) {
         keepAliveManager.onTransportTermination();
       }
@@ -672,6 +704,9 @@ class NettyServerHandler extends AbstractNettyHandler {
       }
       if (maxConnectionAgeMonitor != null) {
         maxConnectionAgeMonitor.cancel(false);
+      }
+      if (gracefulShutdown != null) {
+        gracefulShutdown.cancelDrain();
       }
       final Status status =
           Status.UNAVAILABLE.withDescription("connection terminated for unknown reason");
@@ -722,6 +757,12 @@ class NettyServerHandler extends AbstractNettyHandler {
   public void close(ChannelHandlerContext ctx, ChannelPromise promise) throws Exception {
     gracefulClose(ctx, new GracefulServerCloseCommand("app_requested"), promise);
     ctx.flush();
+  }
+
+  @Override
+  protected boolean isGracefulShutdownComplete() {
+    return super.isGracefulShutdownComplete()
+        && (gracefulShutdown == null || gracefulShutdown.drainComplete());
   }
 
   /**
@@ -1069,6 +1110,13 @@ class NettyServerHandler extends AbstractNettyHandler {
 
     Future<?> pingFuture;
 
+    ChannelHandlerContext ctx;
+
+    /** Scheduled once the second GOAWAY has been sent and no streams are active. */
+    Future<?> drainFuture;
+
+    boolean drained;
+
     GracefulShutdown(String goAwayMessage,
         @Nullable Long graceTimeInNanos) {
       this.goAwayMessage = goAwayMessage;
@@ -1079,6 +1127,7 @@ class NettyServerHandler extends AbstractNettyHandler {
      * Sends out first GOAWAY and ping, and schedules second GOAWAY and close.
      */
     void start(final ChannelHandlerContext ctx) {
+      this.ctx = ctx;
       goAway(
           ctx,
           Integer.MAX_VALUE,
@@ -1121,11 +1170,45 @@ class NettyServerHandler extends AbstractNettyHandler {
       long overriddenGraceTime = graceTimeOverrideMillis(savedGracefulShutdownTimeMillis);
       try {
         gracefulShutdownTimeoutMillis(overriddenGraceTime);
+        // Closes once isGracefulShutdownComplete(), i.e. after the drain, or when the grace time
+        // runs out.
         NettyServerHandler.super.close(ctx, ctx.newPromise());
       } catch (Exception e) {
         onError(ctx, /* outbound= */ true, e);
       } finally {
         gracefulShutdownTimeoutMillis(savedGracefulShutdownTimeMillis);
+      }
+      drainIfIdle();
+    }
+
+    boolean drainComplete() {
+      return !pingAckedOrTimeout || drained;
+    }
+
+    void drainIfIdle() {
+      if (!pingAckedOrTimeout || drainFuture != null || connection().numActiveStreams() != 0) {
+        return;
+      }
+      drainFuture = ctx.executor().schedule(
+          new Runnable() {
+            @Override
+            public void run() {
+              drained = true;
+              try {
+                // No streams are active, so this closes as soon as pending writes are flushed.
+                NettyServerHandler.super.close(ctx, ctx.newPromise());
+              } catch (Exception e) {
+                onError(ctx, /* outbound= */ true, e);
+              }
+            }
+          },
+          GRACEFUL_SHUTDOWN_DRAIN_NANOS,
+          TimeUnit.NANOSECONDS);
+    }
+
+    void cancelDrain() {
+      if (drainFuture != null) {
+        drainFuture.cancel(false);
       }
     }
 

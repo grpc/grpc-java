@@ -61,8 +61,8 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
   private static final Logger log = Logger.getLogger(PickFirstLeafLoadBalancer.class.getName());
   @VisibleForTesting
   static final int CONNECTION_DELAY_INTERVAL_MS = 250;
-  private final boolean enableHappyEyeballs = !isSerializingRetries()
-      && PickFirstLoadBalancerProvider.isEnabledHappyEyeballs();
+  private final boolean enableHappyEyeballs =
+      PickFirstLoadBalancerProvider.isEnabledHappyEyeballs();
   static boolean weightedShuffling =
       GrpcUtil.getFlag("GRPC_EXPERIMENTAL_PF_WEIGHTED_SHUFFLING", true);
   private final Helper helper;
@@ -75,18 +75,9 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
   private ConnectivityState rawConnectivityState = IDLE;
   private ConnectivityState concludedState = IDLE;
   private boolean notAPetiolePolicy = true; // means not under a petiole policy
-  private final BackoffPolicy.Provider bkoffPolProvider = new ExponentialBackoffPolicy.Provider();
-  private BackoffPolicy reconnectPolicy;
-  @Nullable
-  private ScheduledHandle reconnectTask = null;
-  private final boolean serializingRetries = isSerializingRetries();
 
   PickFirstLeafLoadBalancer(Helper helper) {
     this.helper = checkNotNull(helper, "helper");
-  }
-
-  static boolean isSerializingRetries() {
-    return GrpcUtil.getFlag("GRPC_SERIALIZE_RETRIES", false);
   }
 
   @Override
@@ -153,6 +144,12 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
         SubchannelData subchannelData = subchannels.get(previousAddress);
         subchannelData.getSubchannel().updateAddresses(addressIndex.getCurrentEagAsList());
         shutdownRemovedAddresses(newImmutableAddressGroups);
+        if (rawConnectivityState == CONNECTING) {
+          // The new list may have addresses after the current one, so start the Connection
+          // Attempt Delay timer for the in-progress attempt, as gRFC A61 does for a subchannel
+          // that is already CONNECTING.
+          scheduleNextConnection();
+        }
         return Status.OK;
       }
       // Previous ready subchannel not in the new list of addresses
@@ -167,7 +164,10 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
     if (noOldAddrs) {
       // Make tests happy; they don't properly assume starting in CONNECTING
       rawConnectivityState = CONNECTING;
-      updateBalancingState(CONNECTING, new FixedResultPicker(PickResult.withNoResult()));
+      updateBalancingState(
+          CONNECTING,
+          new FixedResultPicker(
+              PickResult.withNoResult("connecting", "pick_first: address list updated")));
     }
 
     if (rawConnectivityState == READY) {
@@ -333,7 +333,20 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
 
       case CONNECTING:
         rawConnectivityState = CONNECTING;
-        updateBalancingState(CONNECTING, new FixedResultPicker(PickResult.withNoResult()));
+        // If we get a newly resolved address list via acceptResolvedAddresses,
+        // as we are in CONNECTING, we will try to .updateAddresses the currently
+        // connecting subchannel if it exists in the new list.
+        // As such, We need to make sure that with transitioning to CONNECTING the subchannel for
+        // the current address of a valid index exists.
+        if ((!enableHappyEyeballs && !addressIndex.isValid())
+            || (addressIndex.isValid() && !subchannels.containsKey(
+                addressIndex.getCurrentAddress()))) {
+          addressIndex.seekTo(getAddress(subchannelData.subchannel));
+        }
+        updateBalancingState(
+            CONNECTING,
+            new FixedResultPicker(
+                PickResult.withNoResult("connecting", "pick_first: attempting to connect")));
         break;
 
       case READY:
@@ -350,15 +363,11 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
           if (addressIndex.increment()) {
             cancelScheduleTask();
             requestConnection(); // is recursive so might hit the end of the addresses
-          } else {
-            if (subchannels.size() >= addressIndex.size()) {
-              scheduleBackoff();
-            } else {
-              // We must have done a seek to the middle of the list lets start over from the
-              // beginning
-              addressIndex.reset();
-              requestConnection();
-            }
+          } else if (subchannels.size() < addressIndex.size()) {
+            // We must have done a seek to the middle of the list lets start over from the
+            // beginning
+            addressIndex.reset();
+            requestConnection();
           }
         }
 
@@ -386,39 +395,6 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
     }
   }
 
-  /**
-   * Only called after all addresses attempted and failed (TRANSIENT_FAILURE).
-   */
-  private void scheduleBackoff() {
-    if (!serializingRetries) {
-      return;
-    }
-
-    class EndOfCurrentBackoff implements Runnable {
-      @Override
-      public void run() {
-        reconnectTask = null;
-        addressIndex.reset();
-        requestConnection();
-      }
-    }
-
-    // Just allow the previous one to trigger when ready if we're already in backoff
-    if (reconnectTask != null) {
-      return;
-    }
-
-    if (reconnectPolicy == null) {
-      reconnectPolicy = bkoffPolProvider.get();
-    }
-    long delayNanos = reconnectPolicy.nextBackoffNanos();
-    reconnectTask = helper.getSynchronizationContext().schedule(
-        new EndOfCurrentBackoff(),
-        delayNanos,
-        TimeUnit.NANOSECONDS,
-        helper.getScheduledExecutorService());
-  }
-
   private void updateHealthCheckedState(SubchannelData subchannelData) {
     if (subchannelData.state != READY) {
       return;
@@ -431,8 +407,9 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
       updateBalancingState(TRANSIENT_FAILURE, new FixedResultPicker(PickResult.withError(
           subchannelData.healthStateInfo.getStatus())));
     } else if (concludedState != TRANSIENT_FAILURE) {
-      updateBalancingState(subchannelData.getHealthState(),
-          new FixedResultPicker(PickResult.withNoResult()));
+      updateBalancingState(subchannelData.getHealthState(), new FixedResultPicker(
+          PickResult.withNoResult("connecting",
+              "health check state: " + subchannelData.getHealthState())));
     }
   }
 
@@ -452,11 +429,6 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
     rawConnectivityState = SHUTDOWN;
     concludedState = SHUTDOWN;
     cancelScheduleTask();
-    if (reconnectTask != null) {
-      reconnectTask.cancel();
-      reconnectTask = null;
-    }
-    reconnectPolicy = null;
 
     for (SubchannelData subchannelData : subchannels.values()) {
       subchannelData.getSubchannel().shutdown();
@@ -470,12 +442,6 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
   * that all other subchannels must be shutdown.
   */
   private void shutdownRemaining(SubchannelData activeSubchannelData) {
-    if (reconnectTask != null) {
-      reconnectTask.cancel();
-      reconnectTask = null;
-    }
-    reconnectPolicy = null;
-
     cancelScheduleTask();
     for (SubchannelData subchannelData : subchannels.values()) {
       if (!subchannelData.getSubchannel().equals(activeSubchannelData.subchannel)) {
@@ -496,7 +462,7 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
    */
   @Override
   public void requestConnection() {
-    if (!addressIndex.isValid() || rawConnectivityState == SHUTDOWN || reconnectTask != null) {
+    if (!addressIndex.isValid() || rawConnectivityState == SHUTDOWN) {
       return;
     }
 
@@ -511,22 +477,22 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
       case IDLE:
         subchannelData.subchannel.requestConnection();
         subchannelData.updateState(CONNECTING);
+        if (rawConnectivityState == IDLE) {
+          rawConnectivityState = CONNECTING;
+        }
         scheduleNextConnection();
         break;
       case CONNECTING:
         scheduleNextConnection();
         break;
       case TRANSIENT_FAILURE:
-        if (!serializingRetries) {
-          addressIndex.increment();
+        if (addressIndex.increment()) {
           requestConnection();
-        } else {
-          if (!addressIndex.isValid()) {
-            scheduleBackoff();
-          } else {
-            subchannelData.subchannel.requestConnection();
-            subchannelData.updateState(CONNECTING);
-          }
+        } else if (subchannels.size() < addressIndex.size()) {
+          // We must have done a seek to the middle of the list. Start over from the beginning
+          // to try the addresses that were skipped.
+          addressIndex.reset();
+          requestConnection();
         }
         break;
       default:
@@ -538,9 +504,11 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
   /**
   * Happy Eyeballs
   * Schedules connection attempt to happen after a delay to the next available address.
+  * As per gRFC A61, no timer is started if the current address is the last one in the list.
   */
   private void scheduleNextConnection() {
     if (!enableHappyEyeballs
+        || !addressIndex.hasNext()
         || (scheduleConnectionTask != null && scheduleConnectionTask.isPending())) {
       return;
     }
@@ -549,7 +517,10 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
       @Override
       public void run() {
         scheduleConnectionTask = null;
-        if (addressIndex.increment()) {
+        // The address list may have changed since this was scheduled. Stay on the last address,
+        // so that its failure can still start over from the beginning if addresses were skipped.
+        if (addressIndex.hasNext()) {
+          addressIndex.increment();
           requestConnection();
         }
       }
@@ -576,7 +547,6 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
             .setAddresses(Lists.newArrayList(
                 new EquivalentAddressGroup(addr, attrs)))
             .addOption(HEALTH_CONSUMER_LISTENER_ARG_KEY, hcListener)
-            .addOption(LoadBalancer.DISABLE_SUBCHANNEL_RECONNECT_KEY, serializingRetries)
             .build());
     if (subchannel == null) {
       log.warning("Was not able to create subchannel for " + addr);
@@ -636,6 +606,11 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
     return this.concludedState;
   }
 
+  @VisibleForTesting
+  ConnectivityState getRawConnectivityState() {
+    return this.rawConnectivityState;
+  }
+
   /**
    * Picker that requests connection during the first pick, and returns noResult.
    */
@@ -653,7 +628,8 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
       if (connectionRequested.compareAndSet(false, true)) {
         helper.getSynchronizationContext().execute(pickFirstLeafLoadBalancer::requestConnection);
       }
-      return PickResult.withNoResult();
+      return PickResult.withNoResult(
+          "connecting", "pick_first: requesting connection");
     }
   }
 
@@ -678,6 +654,13 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
 
     public boolean isAtBeginning() {
       return activeElement == 0;
+    }
+
+    /**
+     * Returns true if the current address is valid and is not the last one in the list.
+     */
+    public boolean hasNext() {
+      return activeElement < orderedAddresses.size() - 1;
     }
 
     /**

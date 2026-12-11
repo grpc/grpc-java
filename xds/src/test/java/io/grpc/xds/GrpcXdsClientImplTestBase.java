@@ -19,6 +19,7 @@ package io.grpc.xds;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static io.grpc.StatusMatcher.statusHasCode;
+import static io.grpc.xds.XdsEndpointResource.GRPC_EXPERIMENTAL_XDS_DUALSTACK_ENDPOINTS;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -47,6 +48,9 @@ import com.google.protobuf.StringValue;
 import com.google.protobuf.UInt32Value;
 import com.google.protobuf.util.Durations;
 import io.envoyproxy.envoy.config.cluster.v3.OutlierDetection;
+import io.envoyproxy.envoy.config.core.v3.Address;
+import io.envoyproxy.envoy.config.core.v3.SocketAddress;
+import io.envoyproxy.envoy.config.endpoint.v3.Endpoint;
 import io.envoyproxy.envoy.config.route.v3.FilterConfig;
 import io.envoyproxy.envoy.config.route.v3.WeightedCluster;
 import io.envoyproxy.envoy.extensions.filters.http.router.v3.Router;
@@ -68,11 +72,9 @@ import io.grpc.internal.BackoffPolicy;
 import io.grpc.internal.FakeClock;
 import io.grpc.internal.FakeClock.ScheduledTask;
 import io.grpc.internal.FakeClock.TaskFilter;
-import io.grpc.internal.JsonUtil;
-import io.grpc.internal.ServiceConfigUtil;
-import io.grpc.internal.ServiceConfigUtil.LbConfig;
 import io.grpc.internal.TimeProvider;
 import io.grpc.testing.GrpcCleanupRule;
+import io.grpc.util.GracefulSwitchLoadBalancer;
 import io.grpc.xds.Endpoints.DropOverload;
 import io.grpc.xds.Endpoints.LbEndpoint;
 import io.grpc.xds.Endpoints.LocalityLbEndpoints;
@@ -601,11 +603,10 @@ public abstract class GrpcXdsClientImplTestBase {
     assertThat(cdsUpdate.clusterName()).isEqualTo(CDS_RESOURCE);
     assertThat(cdsUpdate.clusterType()).isEqualTo(ClusterType.EDS);
     assertThat(cdsUpdate.edsServiceName()).isNull();
-    LbConfig lbConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(cdsUpdate.lbPolicyConfig());
-    assertThat(lbConfig.getPolicyName()).isEqualTo("wrr_locality_experimental");
-    List<LbConfig> childConfigs = ServiceConfigUtil.unwrapLoadBalancingConfigList(
-        JsonUtil.getListOfObjects(lbConfig.getRawConfigValue(), "childPolicy"));
-    assertThat(childConfigs.get(0).getPolicyName()).isEqualTo("round_robin");
+    assertThat(cdsUpdate.lbPolicyConfig()).isEqualTo(
+        GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(ImmutableList.of(
+          ImmutableMap.of("wrr_locality_experimental", ImmutableMap.of("childPolicy",
+            ImmutableList.of(ImmutableMap.of("round_robin", ImmutableMap.of())))))).getConfig());
     assertThat(cdsUpdate.lrsServerInfo()).isNull();
     assertThat(cdsUpdate.maxConcurrentRequests()).isNull();
     assertThat(cdsUpdate.upstreamTlsContext()).isNull();
@@ -2572,12 +2573,11 @@ public abstract class GrpcXdsClientImplTestBase {
     assertThat(cdsUpdate.clusterName()).isEqualTo(CDS_RESOURCE);
     assertThat(cdsUpdate.clusterType()).isEqualTo(ClusterType.EDS);
     assertThat(cdsUpdate.edsServiceName()).isNull();
-    LbConfig lbConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(cdsUpdate.lbPolicyConfig());
-    assertThat(lbConfig.getPolicyName()).isEqualTo("wrr_locality_experimental");
-    List<LbConfig> childConfigs = ServiceConfigUtil.unwrapLoadBalancingConfigList(
-        JsonUtil.getListOfObjects(lbConfig.getRawConfigValue(), "childPolicy"));
-    assertThat(childConfigs.get(0).getPolicyName()).isEqualTo("least_request_experimental");
-    assertThat(childConfigs.get(0).getRawConfigValue().get("choiceCount")).isEqualTo(3);
+    assertThat(cdsUpdate.lbPolicyConfig()).isEqualTo(
+        GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(ImmutableList.of(
+          ImmutableMap.of("wrr_locality_experimental", ImmutableMap.of("childPolicy",
+            ImmutableList.of(ImmutableMap.of("least_request_experimental", ImmutableMap.of(
+                "choiceCount", 3.0))))))).getConfig());
     assertThat(cdsUpdate.lrsServerInfo()).isNull();
     assertThat(cdsUpdate.maxConcurrentRequests()).isNull();
     assertThat(cdsUpdate.upstreamTlsContext()).isNull();
@@ -2606,12 +2606,10 @@ public abstract class GrpcXdsClientImplTestBase {
     assertThat(cdsUpdate.clusterName()).isEqualTo(CDS_RESOURCE);
     assertThat(cdsUpdate.clusterType()).isEqualTo(ClusterType.EDS);
     assertThat(cdsUpdate.edsServiceName()).isNull();
-    LbConfig lbConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(cdsUpdate.lbPolicyConfig());
-    assertThat(lbConfig.getPolicyName()).isEqualTo("ring_hash_experimental");
-    assertThat(JsonUtil.getNumberAsLong(lbConfig.getRawConfigValue(), "minRingSize")).isEqualTo(
-        10L);
-    assertThat(JsonUtil.getNumberAsLong(lbConfig.getRawConfigValue(), "maxRingSize")).isEqualTo(
-        100L);
+    assertThat(cdsUpdate.lbPolicyConfig()).isEqualTo(
+        GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(ImmutableList.of(
+          ImmutableMap.of("ring_hash_experimental", ImmutableMap.of(
+            "minRingSize", 10.0, "maxRingSize", 100.0)))).getConfig());
     assertThat(cdsUpdate.lrsServerInfo()).isNull();
     assertThat(cdsUpdate.maxConcurrentRequests()).isNull();
     assertThat(cdsUpdate.upstreamTlsContext()).isNull();
@@ -2638,11 +2636,10 @@ public abstract class GrpcXdsClientImplTestBase {
     CdsUpdate cdsUpdate = statusOrUpdate.getValue();
     assertThat(cdsUpdate.clusterName()).isEqualTo(CDS_RESOURCE);
     assertThat(cdsUpdate.clusterType()).isEqualTo(ClusterType.AGGREGATE);
-    LbConfig lbConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(cdsUpdate.lbPolicyConfig());
-    assertThat(lbConfig.getPolicyName()).isEqualTo("wrr_locality_experimental");
-    List<LbConfig> childConfigs = ServiceConfigUtil.unwrapLoadBalancingConfigList(
-        JsonUtil.getListOfObjects(lbConfig.getRawConfigValue(), "childPolicy"));
-    assertThat(childConfigs.get(0).getPolicyName()).isEqualTo("round_robin");
+    assertThat(cdsUpdate.lbPolicyConfig()).isEqualTo(
+        GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(ImmutableList.of(
+          ImmutableMap.of("wrr_locality_experimental", ImmutableMap.of("childPolicy",
+            ImmutableList.of(ImmutableMap.of("round_robin", ImmutableMap.of())))))).getConfig());
     assertThat(cdsUpdate.prioritizedClusterNames()).containsExactlyElementsIn(candidates).inOrder();
     verifyResourceMetadataAcked(CDS, CDS_RESOURCE, clusterAggregate, VERSION_1, TIME_INCREMENT);
     verifySubscribedResourcesMetadataSizes(0, 1, 0, 0);
@@ -2683,11 +2680,10 @@ public abstract class GrpcXdsClientImplTestBase {
     assertThat(cdsUpdate.clusterName()).isEqualTo(CDS_RESOURCE);
     assertThat(cdsUpdate.clusterType()).isEqualTo(ClusterType.EDS);
     assertThat(cdsUpdate.edsServiceName()).isNull();
-    LbConfig lbConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(cdsUpdate.lbPolicyConfig());
-    assertThat(lbConfig.getPolicyName()).isEqualTo("wrr_locality_experimental");
-    List<LbConfig> childConfigs = ServiceConfigUtil.unwrapLoadBalancingConfigList(
-        JsonUtil.getListOfObjects(lbConfig.getRawConfigValue(), "childPolicy"));
-    assertThat(childConfigs.get(0).getPolicyName()).isEqualTo("round_robin");
+    assertThat(cdsUpdate.lbPolicyConfig()).isEqualTo(
+        GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(ImmutableList.of(
+          ImmutableMap.of("wrr_locality_experimental", ImmutableMap.of("childPolicy",
+            ImmutableList.of(ImmutableMap.of("round_robin", ImmutableMap.of())))))).getConfig());
     assertThat(cdsUpdate.lrsServerInfo()).isNull();
     assertThat(cdsUpdate.maxConcurrentRequests()).isEqualTo(200L);
     assertThat(cdsUpdate.upstreamTlsContext()).isNull();
@@ -3085,11 +3081,10 @@ public abstract class GrpcXdsClientImplTestBase {
     assertThat(cdsUpdate.clusterName()).isEqualTo(CDS_RESOURCE);
     assertThat(cdsUpdate.clusterType()).isEqualTo(ClusterType.LOGICAL_DNS);
     assertThat(cdsUpdate.dnsHostName()).isEqualTo(dnsHostAddr + ":" + dnsHostPort);
-    LbConfig lbConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(cdsUpdate.lbPolicyConfig());
-    assertThat(lbConfig.getPolicyName()).isEqualTo("wrr_locality_experimental");
-    List<LbConfig> childConfigs = ServiceConfigUtil.unwrapLoadBalancingConfigList(
-        JsonUtil.getListOfObjects(lbConfig.getRawConfigValue(), "childPolicy"));
-    assertThat(childConfigs.get(0).getPolicyName()).isEqualTo("round_robin");
+    assertThat(cdsUpdate.lbPolicyConfig()).isEqualTo(
+        GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(ImmutableList.of(
+          ImmutableMap.of("wrr_locality_experimental", ImmutableMap.of("childPolicy",
+            ImmutableList.of(ImmutableMap.of("round_robin", ImmutableMap.of())))))).getConfig());
     assertThat(cdsUpdate.lrsServerInfo()).isNull();
     assertThat(cdsUpdate.maxConcurrentRequests()).isNull();
     assertThat(cdsUpdate.upstreamTlsContext()).isNull();
@@ -3110,11 +3105,10 @@ public abstract class GrpcXdsClientImplTestBase {
     assertThat(cdsUpdate.clusterName()).isEqualTo(CDS_RESOURCE);
     assertThat(cdsUpdate.clusterType()).isEqualTo(ClusterType.EDS);
     assertThat(cdsUpdate.edsServiceName()).isEqualTo(edsService);
-    lbConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(cdsUpdate.lbPolicyConfig());
-    assertThat(lbConfig.getPolicyName()).isEqualTo("wrr_locality_experimental");
-    childConfigs = ServiceConfigUtil.unwrapLoadBalancingConfigList(
-        JsonUtil.getListOfObjects(lbConfig.getRawConfigValue(), "childPolicy"));
-    assertThat(childConfigs.get(0).getPolicyName()).isEqualTo("round_robin");
+    assertThat(cdsUpdate.lbPolicyConfig()).isEqualTo(
+        GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(ImmutableList.of(
+          ImmutableMap.of("wrr_locality_experimental", ImmutableMap.of("childPolicy",
+            ImmutableList.of(ImmutableMap.of("round_robin", ImmutableMap.of())))))).getConfig());
     assertThat(cdsUpdate.lrsServerInfo()).isEqualTo(xdsServerInfo);
     assertThat(cdsUpdate.maxConcurrentRequests()).isNull();
     assertThat(cdsUpdate.upstreamTlsContext()).isNull();
@@ -3511,11 +3505,10 @@ public abstract class GrpcXdsClientImplTestBase {
     assertThat(cdsUpdate1.clusterName()).isEqualTo(CDS_RESOURCE);
     assertThat(cdsUpdate1.clusterType()).isEqualTo(ClusterType.LOGICAL_DNS);
     assertThat(cdsUpdate1.dnsHostName()).isEqualTo(dnsHostAddr + ":" + dnsHostPort);
-    LbConfig lbConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(cdsUpdate1.lbPolicyConfig());
-    assertThat(lbConfig.getPolicyName()).isEqualTo("wrr_locality_experimental");
-    List<LbConfig> childConfigs = ServiceConfigUtil.unwrapLoadBalancingConfigList(
-        JsonUtil.getListOfObjects(lbConfig.getRawConfigValue(), "childPolicy"));
-    assertThat(childConfigs.get(0).getPolicyName()).isEqualTo("round_robin");
+    assertThat(cdsUpdate1.lbPolicyConfig()).isEqualTo(
+        GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(ImmutableList.of(
+          ImmutableMap.of("wrr_locality_experimental", ImmutableMap.of("childPolicy",
+            ImmutableList.of(ImmutableMap.of("round_robin", ImmutableMap.of())))))).getConfig());
     assertThat(cdsUpdate1.lrsServerInfo()).isNull();
     assertThat(cdsUpdate1.maxConcurrentRequests()).isNull();
     assertThat(cdsUpdate1.upstreamTlsContext()).isNull();
@@ -3527,11 +3520,10 @@ public abstract class GrpcXdsClientImplTestBase {
     assertThat(cdsUpdate2.clusterName()).isEqualTo(cdsResourceTwo);
     assertThat(cdsUpdate2.clusterType()).isEqualTo(ClusterType.EDS);
     assertThat(cdsUpdate2.edsServiceName()).isEqualTo(edsService);
-    lbConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(cdsUpdate2.lbPolicyConfig());
-    assertThat(lbConfig.getPolicyName()).isEqualTo("wrr_locality_experimental");
-    childConfigs = ServiceConfigUtil.unwrapLoadBalancingConfigList(
-        JsonUtil.getListOfObjects(lbConfig.getRawConfigValue(), "childPolicy"));
-    assertThat(childConfigs.get(0).getPolicyName()).isEqualTo("round_robin");
+    assertThat(cdsUpdate2.lbPolicyConfig()).isEqualTo(
+        GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(ImmutableList.of(
+          ImmutableMap.of("wrr_locality_experimental", ImmutableMap.of("childPolicy",
+            ImmutableList.of(ImmutableMap.of("round_robin", ImmutableMap.of())))))).getConfig());
     assertThat(cdsUpdate2.lrsServerInfo()).isEqualTo(xdsServerInfo);
     assertThat(cdsUpdate2.maxConcurrentRequests()).isNull();
     assertThat(cdsUpdate2.upstreamTlsContext()).isNull();
@@ -3543,11 +3535,10 @@ public abstract class GrpcXdsClientImplTestBase {
     assertThat(cdsUpdate3.clusterName()).isEqualTo(cdsResourceTwo);
     assertThat(cdsUpdate3.clusterType()).isEqualTo(ClusterType.EDS);
     assertThat(cdsUpdate3.edsServiceName()).isEqualTo(edsService);
-    lbConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(cdsUpdate3.lbPolicyConfig());
-    assertThat(lbConfig.getPolicyName()).isEqualTo("wrr_locality_experimental");
-    childConfigs = ServiceConfigUtil.unwrapLoadBalancingConfigList(
-        JsonUtil.getListOfObjects(lbConfig.getRawConfigValue(), "childPolicy"));
-    assertThat(childConfigs.get(0).getPolicyName()).isEqualTo("round_robin");
+    assertThat(cdsUpdate3.lbPolicyConfig()).isEqualTo(
+        GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(ImmutableList.of(
+          ImmutableMap.of("wrr_locality_experimental", ImmutableMap.of("childPolicy",
+            ImmutableList.of(ImmutableMap.of("round_robin", ImmutableMap.of())))))).getConfig());
     assertThat(cdsUpdate3.lrsServerInfo()).isEqualTo(xdsServerInfo);
     assertThat(cdsUpdate3.maxConcurrentRequests()).isNull();
     assertThat(cdsUpdate3.upstreamTlsContext()).isNull();
@@ -4079,6 +4070,215 @@ public abstract class GrpcXdsClientImplTestBase {
     verifyResourceMetadataAcked(EDS, EDS_RESOURCE, updatedClusterLoadAssignment, VERSION_2,
         TIME_INCREMENT * 2);
     verifySubscribedResourcesMetadataSizes(0, 0, 0, 1);
+  }
+
+  @Test
+  public void edsDuplicateEndpointAcrossLocalities_retainsLastGoodResource() {
+    DiscoveryRpcCall call = startResourceWatcher(XdsEndpointResource.getInstance(), EDS_RESOURCE,
+        edsResourceWatcher);
+    call.sendResponse(EDS, testClusterLoadAssignment, VERSION_1, "0000");
+    call.verifyRequest(EDS, EDS_RESOURCE, VERSION_1, "0000", NODE);
+    verify(edsResourceWatcher).onResourceChanged(edsUpdateCaptor.capture());
+    EdsUpdate lastGoodUpdate = edsUpdateCaptor.getValue().getValue();
+
+    Any invalidAssignment = Any.pack(mf.buildClusterLoadAssignment(EDS_RESOURCE,
+        ImmutableList.of(
+            mf.buildLocalityLbEndpoints("region1", "zone1", "subzone1",
+                mf.buildLbEndpoint("172.44.2.2", 8000, "healthy", 1, "host1"), 1, 0),
+            mf.buildLocalityLbEndpoints("region2", "zone2", "subzone2",
+                mf.buildLbEndpoint("172.44.2.2", 8000, "unhealthy", 2, "host2"), 1, 0)),
+        ImmutableList.of()));
+    List<String> errors = ImmutableList.of("EDS response ClusterLoadAssignment '" + EDS_RESOURCE
+        + "' validation error: ClusterLoadAssignment has duplicate endpoint address: "
+        + "/172.44.2.2:8000");
+    call.sendResponse(EDS, invalidAssignment, VERSION_2, "0001");
+    call.verifyRequestNack(EDS, EDS_RESOURCE, VERSION_1, "0001", NODE, errors);
+    verifyResourceMetadataNacked(EDS, EDS_RESOURCE, testClusterLoadAssignment, VERSION_1,
+        TIME_INCREMENT, VERSION_2, TIME_INCREMENT * 2, errors, true);
+    ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+    verify(edsResourceWatcher).onAmbientError(statusCaptor.capture());
+    assertThat(statusCaptor.getValue().getCode()).isEqualTo(Code.UNAVAILABLE);
+    assertThat(statusCaptor.getValue().getDescription()).contains(errors.get(0));
+    verifyNoMoreInteractions(edsResourceWatcher);
+
+    // A new watcher still receives the last accepted resource.
+    @SuppressWarnings("unchecked")
+    ResourceWatcher<EdsUpdate> watcher = mock(ResourceWatcher.class);
+    xdsClient.watchXdsResource(XdsEndpointResource.getInstance(), EDS_RESOURCE, watcher);
+    verify(watcher).onResourceChanged(StatusOr.fromValue(lastGoodUpdate));
+    verify(watcher).onAmbientError(statusCaptor.getValue());
+
+    call.sendResponse(EDS, invalidAssignment, VERSION_3, "0002");
+    call.verifyRequestNack(EDS, EDS_RESOURCE, VERSION_1, "0002", NODE, errors);
+    verifyResourceMetadataNacked(EDS, EDS_RESOURCE, testClusterLoadAssignment, VERSION_1,
+        TIME_INCREMENT, VERSION_3, TIME_INCREMENT * 3, errors, true);
+    verify(edsResourceWatcher, times(2)).onAmbientError(any());
+    verify(watcher, times(2)).onAmbientError(any());
+    verifyNoMoreInteractions(edsResourceWatcher, watcher);
+
+    Any validAssignment = Any.pack(mf.buildClusterLoadAssignment(EDS_RESOURCE,
+        ImmutableList.of(mf.buildLocalityLbEndpoints("region2", "zone2", "subzone2",
+            mf.buildLbEndpoint("172.44.2.2", 8001, "healthy", 1, "host2"), 1, 0)),
+        ImmutableList.of()));
+    call.sendResponse(EDS, validAssignment, "45", "0003");
+    call.verifyRequest(EDS, EDS_RESOURCE, "45", "0003", NODE);
+    verifyResourceMetadataAcked(EDS, EDS_RESOURCE, validAssignment, "45", TIME_INCREMENT * 4);
+    verify(edsResourceWatcher, times(2)).onResourceChanged(edsUpdateCaptor.capture());
+    assertThat(edsUpdateCaptor.getValue().getValue()).isNotEqualTo(lastGoodUpdate);
+    verify(watcher).onResourceChanged(edsUpdateCaptor.getValue());
+  }
+
+  @Test
+  public void edsDuplicateEndpointOnColdStart() {
+    DiscoveryRpcCall call = startResourceWatcher(XdsEndpointResource.getInstance(), EDS_RESOURCE,
+        edsResourceWatcher);
+    Any invalidAssignment = Any.pack(mf.buildClusterLoadAssignment(EDS_RESOURCE,
+        ImmutableList.of(
+            mf.buildLocalityLbEndpoints("region1", "zone1", "subzone1",
+                mf.buildLbEndpoint("172.44.2.2", 8000, "healthy", 1, "host1"), 1, 0),
+            mf.buildLocalityLbEndpoints("region2", "zone2", "subzone2",
+                mf.buildLbEndpoint("172.44.2.2", 8000, "healthy", 1, "host2"), 1, 0)),
+        ImmutableList.of()));
+    call.sendResponse(EDS, invalidAssignment, VERSION_1, "0000");
+    call.verifyRequestNack(EDS, EDS_RESOURCE, "", "0000", NODE,
+        ImmutableList.of("EDS response ClusterLoadAssignment '" + EDS_RESOURCE
+            + "' validation error: ClusterLoadAssignment has duplicate endpoint address:"));
+    verify(edsResourceWatcher).onResourceChanged(edsUpdateCaptor.capture());
+    assertThat(edsUpdateCaptor.getValue().hasValue()).isFalse();
+
+    call.sendResponse(EDS, testClusterLoadAssignment, VERSION_2, "0001");
+    call.verifyRequest(EDS, EDS_RESOURCE, VERSION_2, "0001", NODE);
+    verify(edsResourceWatcher, times(2)).onResourceChanged(edsUpdateCaptor.capture());
+    assertThat(edsUpdateCaptor.getValue().hasValue()).isTrue();
+    validateGoldenClusterLoadAssignment(edsUpdateCaptor.getValue().getValue());
+  }
+
+  @Test
+  public void edsDuplicateEndpointWithinLocality() {
+    verifyEdsDuplicateEndpoint(ImmutableList.of(
+        mf.buildLocalityLbEndpoints("region1", "zone1", "subzone1",
+            ImmutableList.of(
+                mf.buildLbEndpoint("172.44.2.2", 8000, "healthy", 1, "host1"),
+                mf.buildLbEndpoint("172.44.2.2", 8000, "healthy", 1, "host2")), 1, 0)));
+  }
+
+  @Test
+  public void edsDuplicateEndpointAcrossPriorities() {
+    verifyEdsDuplicateEndpoint(ImmutableList.of(
+        mf.buildLocalityLbEndpoints("region1", "zone1", "subzone1",
+            mf.buildLbEndpoint("172.44.2.2", 8000, "healthy", 1, "host1"), 1, 0),
+        mf.buildLocalityLbEndpoints("region2", "zone2", "subzone2",
+            mf.buildLbEndpoint("172.44.2.2", 8000, "healthy", 1, "host2"), 1, 1)));
+  }
+
+  @Test
+  public void edsDuplicateEndpointInOverwrittenLocality() {
+    // The second entry overwrites the first in the locality-keyed output map.
+    verifyEdsDuplicateEndpoint(ImmutableList.of(
+        mf.buildLocalityLbEndpoints("region1", "zone1", "subzone1",
+            mf.buildLbEndpoint("172.44.2.2", 8000, "healthy", 1, "host1"), 1, 0),
+        mf.buildLocalityLbEndpoints("region1", "zone1", "subzone1",
+            mf.buildLbEndpoint("172.44.2.3", 8000, "healthy", 1, "host2"), 1, 1),
+        mf.buildLocalityLbEndpoints("region2", "zone2", "subzone2",
+            mf.buildLbEndpoint("172.44.2.2", 8000, "healthy", 1, "host3"), 1, 0)));
+  }
+
+  @Test
+  public void edsDuplicateEndpointWithEquivalentIpv6Addresses() {
+    verifyEdsDuplicateEndpoint(ImmutableList.of(
+        mf.buildLocalityLbEndpoints("region1", "zone1", "subzone1",
+            mf.buildLbEndpoint("2001:db8::1", 8000, "healthy", 1, "host1"), 1, 0),
+        mf.buildLocalityLbEndpoints("region2", "zone2", "subzone2",
+            mf.buildLbEndpoint("2001:0db8:0:0:0:0:0:1", 8000, "healthy", 1, "host2"), 1, 0)));
+  }
+
+  @Test
+  public void edsDuplicateEndpointInAdditionalAddresses() {
+    String originalDualStackProp =
+        System.setProperty(GRPC_EXPERIMENTAL_XDS_DUALSTACK_ENDPOINTS, "false");
+    try {
+      io.envoyproxy.envoy.config.endpoint.v3.LbEndpoint endpoint =
+          (io.envoyproxy.envoy.config.endpoint.v3.LbEndpoint)
+              mf.buildLbEndpoint("172.44.2.2", 8000, "healthy", 1, "host1");
+      Message dualStackEndpoint = endpoint.toBuilder()
+          .setEndpoint(endpoint.getEndpoint().toBuilder()
+              .addAdditionalAddresses(Endpoint.AdditionalAddress.newBuilder()
+                  .setAddress(Address.newBuilder().setSocketAddress(SocketAddress.newBuilder()
+                      .setAddress("2001:db8::1").setPortValue(8000)))))
+          .build();
+      Any assignment = Any.pack(mf.buildClusterLoadAssignment(EDS_RESOURCE,
+          ImmutableList.of(
+              mf.buildLocalityLbEndpoints("region1", "zone1", "subzone1",
+                  dualStackEndpoint, 1, 0),
+              mf.buildLocalityLbEndpoints("region2", "zone2", "subzone2",
+                  mf.buildLbEndpoint("2001:db8::1", 8000, "healthy", 1, "host2"), 1, 0)),
+          ImmutableList.of()));
+      DiscoveryRpcCall call = startResourceWatcher(XdsEndpointResource.getInstance(), EDS_RESOURCE,
+          edsResourceWatcher);
+      call.sendResponse(EDS, assignment, VERSION_1, "0000");
+      call.verifyRequest(EDS, EDS_RESOURCE, VERSION_1, "0000", NODE);
+
+      System.setProperty(GRPC_EXPERIMENTAL_XDS_DUALSTACK_ENDPOINTS, "true");
+      call.sendResponse(EDS, assignment, VERSION_2, "0001");
+      List<String> errors = ImmutableList.of("EDS response ClusterLoadAssignment '" + EDS_RESOURCE
+          + "' validation error: ClusterLoadAssignment has duplicate endpoint address:");
+      call.verifyRequestNack(EDS, EDS_RESOURCE, VERSION_1, "0001", NODE, errors);
+      verifyResourceMetadataNacked(EDS, EDS_RESOURCE, assignment, VERSION_1, TIME_INCREMENT,
+          VERSION_2, TIME_INCREMENT * 2, errors, true);
+      verify(edsResourceWatcher).onResourceChanged(edsUpdateCaptor.capture());
+      assertThat(edsUpdateCaptor.getValue().hasValue()).isTrue();
+    } finally {
+      if (originalDualStackProp == null) {
+        System.clearProperty(GRPC_EXPERIMENTAL_XDS_DUALSTACK_ENDPOINTS);
+      } else {
+        System.setProperty(GRPC_EXPERIMENTAL_XDS_DUALSTACK_ENDPOINTS, originalDualStackProp);
+      }
+    }
+  }
+
+  private void verifyEdsDuplicateEndpoint(List<Message> localities) {
+    DiscoveryRpcCall call = startResourceWatcher(XdsEndpointResource.getInstance(), EDS_RESOURCE,
+        edsResourceWatcher);
+    Any assignment = Any.pack(mf.buildClusterLoadAssignment(EDS_RESOURCE, localities,
+        ImmutableList.of()));
+    call.sendResponse(EDS, assignment, VERSION_1, "0000");
+    call.verifyRequestNack(EDS, EDS_RESOURCE, "", "0000", NODE,
+        ImmutableList.of("EDS response ClusterLoadAssignment '" + EDS_RESOURCE
+            + "' validation error: ClusterLoadAssignment has duplicate endpoint address:"));
+    verify(edsResourceWatcher).onResourceChanged(edsUpdateCaptor.capture());
+    assertThat(edsUpdateCaptor.getValue().hasValue()).isFalse();
+  }
+
+  @Test
+  public void edsEndpointsWithSameIpAndDifferentPorts() {
+    DiscoveryRpcCall call = startResourceWatcher(XdsEndpointResource.getInstance(), EDS_RESOURCE,
+        edsResourceWatcher);
+    Any assignment = Any.pack(mf.buildClusterLoadAssignment(EDS_RESOURCE,
+        ImmutableList.of(
+            mf.buildLocalityLbEndpoints("region1", "zone1", "subzone1",
+                mf.buildLbEndpoint("172.44.2.2", 8000, "healthy", 1, "host1"), 1, 0),
+            mf.buildLocalityLbEndpoints("region2", "zone2", "subzone2",
+                mf.buildLbEndpoint("172.44.2.2", 8001, "healthy", 1, "host2"), 1, 0)),
+        ImmutableList.of()));
+    call.sendResponse(EDS, assignment, VERSION_1, "0000");
+    call.verifyRequest(EDS, EDS_RESOURCE, VERSION_1, "0000", NODE);
+    verify(edsResourceWatcher).onResourceChanged(edsUpdateCaptor.capture());
+    assertThat(edsUpdateCaptor.getValue().getValue().localityLbEndpointsMap).hasSize(2);
+  }
+
+  @Test
+  public void edsDuplicateEndpointInZeroWeightLocalityIgnored() {
+    DiscoveryRpcCall call = startResourceWatcher(XdsEndpointResource.getInstance(), EDS_RESOURCE,
+        edsResourceWatcher);
+    Any assignment = Any.pack(mf.buildClusterLoadAssignment(EDS_RESOURCE,
+        ImmutableList.of(lbEndpointHealthy,
+            mf.buildLocalityLbEndpoints("region2", "zone2", "subzone2",
+                mf.buildLbEndpoint("192.168.0.1", 8080, "healthy", 1, "host2"), 0, 0)),
+        ImmutableList.of()));
+    call.sendResponse(EDS, assignment, VERSION_1, "0000");
+    call.verifyRequest(EDS, EDS_RESOURCE, VERSION_1, "0000", NODE);
+    verify(edsResourceWatcher).onResourceChanged(edsUpdateCaptor.capture());
+    assertThat(edsUpdateCaptor.getValue().getValue().localityLbEndpointsMap).hasSize(1);
   }
 
   @Test
@@ -5126,7 +5326,7 @@ public abstract class GrpcXdsClientImplTestBase {
   private XdsClientImpl createXdsClient(String serverUri) {
     BootstrapInfo bootstrapInfo = buildBootStrap(serverUri);
     return new XdsClientImpl(
-        new GrpcXdsTransportFactory(null),
+        new GrpcXdsTransportFactory(null, null),
         bootstrapInfo,
         fakeClock.getScheduledExecutorService(),
         backoffPolicyProvider,

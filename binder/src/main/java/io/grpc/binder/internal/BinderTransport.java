@@ -54,7 +54,6 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.annotation.Nullable;
-import javax.annotation.concurrent.ThreadSafe;
 
 /**
  * Base class for binder-based gRPC transport.
@@ -76,8 +75,9 @@ import javax.annotation.concurrent.ThreadSafe;
  *
  * <p><b>IMPORTANT</b>: This implementation must comply with this published wire format.
  * https://github.com/grpc/proposal/blob/master/L73-java-binderchannel/wireformat.md
+ *
+ * <p>This class is thread-safe.
  */
-@ThreadSafe
 public abstract class BinderTransport implements IBinder.DeathRecipient {
 
   private static final Logger logger = Logger.getLogger(BinderTransport.class.getName());
@@ -163,7 +163,7 @@ public abstract class BinderTransport implements IBinder.DeathRecipient {
   @GuardedBy("this")
   private final LeakSafeOneWayBinder incomingBinder;
 
-  protected final ConcurrentHashMap<Integer, Inbound<?>> ongoingCalls;
+  protected final ConcurrentHashMap<Integer, Inbound<?, ?>> ongoingCalls;
   protected final OneWayBinderProxy.Decorator binderDecorator;
 
   @GuardedBy("this")
@@ -251,6 +251,8 @@ public abstract class BinderTransport implements IBinder.DeathRecipient {
   @GuardedBy("this")
   abstract void notifyTerminated();
 
+  void notifyTerminatedUnlocked() {}
+
   void releaseExecutors() {
     executorServicePool.returnObject(scheduledExecutorService);
   }
@@ -291,7 +293,7 @@ public abstract class BinderTransport implements IBinder.DeathRecipient {
     binder = binderDecorator.decorate(binder);
     this.outgoingBinder = binder;
     try {
-      binder.getDelegate().linkToDeath(this, 0);
+      binder.linkToDeath(this, 0);
       return true;
     } catch (RemoteException re) {
       return false;
@@ -318,13 +320,13 @@ public abstract class BinderTransport implements IBinder.DeathRecipient {
       incomingBinder.detach();
       setState(TransportState.SHUTDOWN_TERMINATED);
       sendShutdownTransaction();
-      ArrayList<Inbound<?>> calls = new ArrayList<>(ongoingCalls.values());
+      ArrayList<Inbound<?, ?>> calls = new ArrayList<>(ongoingCalls.values());
       ongoingCalls.clear();
       ArrayList<Future<?>> futuresToCancel = new ArrayList<>(ownedFutures);
       ownedFutures.clear();
       scheduledExecutorService.execute(
           () -> {
-            for (Inbound<?> inbound : calls) {
+            for (Inbound<?, ?> inbound : calls) {
               synchronized (inbound) {
                 inbound.closeAbnormal(shutdownStatus);
               }
@@ -334,6 +336,8 @@ public abstract class BinderTransport implements IBinder.DeathRecipient {
               // Not holding any locks here just in case some listener runs on a direct Executor.
               future.cancel(false); // No effect if already isDone().
             }
+
+            notifyTerminatedUnlocked();
 
             synchronized (this) {
               notifyTerminated();
@@ -363,7 +367,7 @@ public abstract class BinderTransport implements IBinder.DeathRecipient {
   private final void sendShutdownTransaction() {
     if (outgoingBinder != null) {
       try {
-        outgoingBinder.getDelegate().unlinkToDeath(this, 0);
+        outgoingBinder.unlinkToDeath(this, 0);
       } catch (NoSuchElementException e) {
         // Ignore.
       }
@@ -392,24 +396,37 @@ public abstract class BinderTransport implements IBinder.DeathRecipient {
     }
   }
 
-  protected void unregisterInbound(Inbound<?> inbound) {
-    unregisterCall(inbound.callId);
+  /**
+   * Removes {@code inbound} from the set of ongoing calls, if it's there.
+   *
+   * @return true iff {@code inbound} was registered (and now isn't)
+   */
+  protected boolean unregisterInbound(Inbound<?, ?> inbound) {
+    return unregisterCall(inbound.callId);
   }
 
-  final void unregisterCall(int callId) {
+  /**
+   * Removes the call identified by {@code callId} from the set of ongoing calls, if it's there.
+   *
+   * @return true iff {@code callId} was registered (and now isn't)
+   */
+  final boolean unregisterCall(int callId) {
     boolean removed = (ongoingCalls.remove(callId) != null);
     if (removed && ongoingCalls.isEmpty()) {
-      // Possibly shutdown (not synchronously, since inbound is held).
+      // If inState(SHUTDOWN), we'd need to terminate (as the last call to finish). But we can't
+      // even check our state safely right now because inbound/outbound is held. Instead, do the
+      // check later on a clean stack.
       scheduledExecutorService.execute(
           () -> {
             synchronized (this) {
               if (inState(TransportState.SHUTDOWN)) {
-                // No more ongoing calls, and we're shutdown. Finish the shutdown.
-                shutdownInternal(shutdownStatus, true);
+                // Don't forceTerminate because ongoingCalls may no longer be empty.
+                shutdownInternal(shutdownStatus, /* forceTerminate= */ false);
               }
             }
           });
     }
+    return removed;
   }
 
   final void sendTransaction(int callId, ParcelHolder parcel) throws StatusException {
@@ -481,13 +498,13 @@ public abstract class BinderTransport implements IBinder.DeathRecipient {
       }
     } else {
       int size = parcel.dataSize();
-      Inbound<?> inbound = ongoingCalls.get(code);
+      Inbound<?, ?> inbound = ongoingCalls.get(code);
       if (inbound == null) {
         synchronized (this) {
           if (!isShutdown()) {
             inbound = createInbound(code);
             if (inbound != null) {
-              Inbound<?> existing = ongoingCalls.put(code, inbound);
+              Inbound<?, ?> existing = ongoingCalls.put(code, inbound);
               // Can't happen as only one invocation of handleTransaction() is running at a time.
               Verify.verify(existing == null, "impossible appearance of %s", existing);
             }
@@ -519,7 +536,7 @@ public abstract class BinderTransport implements IBinder.DeathRecipient {
 
   @Nullable
   @GuardedBy("this")
-  protected Inbound<?> createInbound(int callId) {
+  protected Inbound<?, ?> createInbound(int callId) {
     return null;
   }
 
@@ -566,7 +583,7 @@ public abstract class BinderTransport implements IBinder.DeathRecipient {
 
       Iterator<Integer> i = callIdsToNotifyWhenReady.iterator();
       while (isReady() && i.hasNext()) {
-        Inbound<?> inbound = ongoingCalls.get(i.next());
+        Inbound<?, ?> inbound = ongoingCalls.get(i.next());
         i.remove();
         if (inbound != null) { // Calls can be removed out from under us.
           inbound.onTransportReady();
@@ -598,7 +615,7 @@ public abstract class BinderTransport implements IBinder.DeathRecipient {
   }
 
   @VisibleForTesting
-  Map<Integer, Inbound<?>> getOngoingCalls() {
+  Map<Integer, Inbound<?, ?>> getOngoingCalls() {
     return ongoingCalls;
   }
 

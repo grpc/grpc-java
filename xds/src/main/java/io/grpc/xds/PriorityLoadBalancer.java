@@ -28,6 +28,7 @@ import io.grpc.LoadBalancer;
 import io.grpc.Status;
 import io.grpc.SynchronizationContext;
 import io.grpc.SynchronizationContext.ScheduledHandle;
+import io.grpc.internal.GrpcUtil;
 import io.grpc.util.ForwardingLoadBalancerHelper;
 import io.grpc.util.GracefulSwitchLoadBalancer;
 import io.grpc.xds.PriorityLoadBalancerProvider.PriorityLbConfig;
@@ -73,6 +74,8 @@ final class PriorityLoadBalancer extends LoadBalancer {
   private SubchannelPicker currentPicker;
   // Set to true if currently in the process of handling resolved addresses.
   private boolean handlingResolvedAddresses;
+  static boolean enablePriorityLbChildPolicyCache =
+      GrpcUtil.getFlag("GRPC_EXPERIMENTAL_ENABLE_PRIORITY_LB_CHILD_POLICY_CACHE", false);
 
   PriorityLoadBalancer(Helper helper) {
     this.helper = checkNotNull(helper, "helper");
@@ -98,7 +101,12 @@ final class PriorityLoadBalancer extends LoadBalancer {
       if (!prioritySet.contains(priority)) {
         ChildLbState childLbState = children.get(priority);
         if (childLbState != null) {
-          childLbState.deactivate();
+          if (enablePriorityLbChildPolicyCache) {
+            childLbState.deactivate();
+          } else {
+            childLbState.tearDown();
+            children.remove(priority);
+          }
         }
       }
     }
@@ -217,7 +225,8 @@ final class PriorityLoadBalancer extends LoadBalancer {
     // deactivated.
     @Nullable ScheduledHandle deletionTimer;
     ConnectivityState connectivityState = CONNECTING;
-    SubchannelPicker picker = new FixedResultPicker(PickResult.withNoResult());
+    SubchannelPicker picker = new FixedResultPicker(
+        PickResult.withNoResult("connecting", "priority child state uninitialized"));
 
     ChildLbState(final String priority, boolean ignoreReresolution) {
       this.priority = priority;
@@ -322,7 +331,12 @@ final class PriorityLoadBalancer extends LoadBalancer {
         }
         ConnectivityState oldState = connectivityState;
         connectivityState = newState;
-        picker = newPicker;
+        int priorityIndex = priorityNames.indexOf(priority);
+        if (priorityIndex >= 0 && (newState == CONNECTING || newState == IDLE)) {
+          picker = new PriorityPicker(newPicker, String.valueOf(priorityIndex));
+        } else {
+          picker = newPicker;
+        }
 
         if (deletionTimer != null && deletionTimer.isPending()) {
           return;
@@ -355,6 +369,46 @@ final class PriorityLoadBalancer extends LoadBalancer {
       protected Helper delegate() {
         return helper;
       }
+    }
+  }
+
+  private static final class PriorityPicker extends SubchannelPicker {
+    private final SubchannelPicker delegate;
+    private final String priority;
+
+    PriorityPicker(SubchannelPicker delegate, String priority) {
+      this.delegate = checkNotNull(delegate, "delegate");
+      this.priority = checkNotNull(priority, "priority");
+    }
+
+    @Override
+    public PickResult pickSubchannel(PickSubchannelArgs args) {
+      PickResult childResult = delegate.pickSubchannel(args);
+      if (!childResult.hasResult() && childResult.getDelayType() != null) {
+        String childReason = childResult.getDelayReason();
+        String composedType = priority + ":" + childResult.getDelayType();
+        String reason = "waiting on priority group " + priority + " ("
+            + (childReason != null ? childReason : "connecting") + ")";
+        return PickResult.withNoResult(composedType, reason);
+      }
+      return childResult;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (o == null || getClass() != o.getClass()) {
+        return false;
+      }
+      PriorityPicker that = (PriorityPicker) o;
+      return delegate.equals(that.delegate) && priority.equals(that.priority);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(delegate, priority);
     }
   }
 }

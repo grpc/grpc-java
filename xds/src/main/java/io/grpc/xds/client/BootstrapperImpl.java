@@ -34,6 +34,8 @@ import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import javax.annotation.Nullable;
 
 /**
  * A {@link Bootstrapper} implementation that reads xDS configurations from local file system.
@@ -45,6 +47,8 @@ public abstract class BootstrapperImpl extends Bootstrapper {
       "GRPC_EXPERIMENTAL_XDS_FALLBACK";
   public static final String GRPC_EXPERIMENTAL_XDS_DATA_ERROR_HANDLING =
       "GRPC_EXPERIMENTAL_XDS_DATA_ERROR_HANDLING";
+  public static final String GRPC_EXPERIMENTAL_XDS_ENDPOINT_FALLBACK =
+      "GRPC_EXPERIMENTAL_XDS_ENDPOINT_FALLBACK";
 
   // Client features.
   @VisibleForTesting
@@ -52,6 +56,9 @@ public abstract class BootstrapperImpl extends Bootstrapper {
       "envoy.lb.does_not_support_overprovisioning";
   @VisibleForTesting
   public static final String CLIENT_FEATURE_RESOURCE_IN_SOTW = "xds.config.resource-in-sotw";
+  @VisibleForTesting
+  public static final String CLIENT_FEATURE_LB_ENDPOINT_COLLECTION =
+      "xds.endpoint.supports_lb_endpoint_collection";
 
   // Server features.
   private static final String SERVER_FEATURE_IGNORE_RESOURCE_DELETION = "ignore_resource_deletion";
@@ -62,6 +69,10 @@ public abstract class BootstrapperImpl extends Bootstrapper {
 
   @VisibleForTesting
   static boolean enableXdsFallback = GrpcUtil.getFlag(GRPC_EXPERIMENTAL_XDS_FALLBACK, true);
+
+  @VisibleForTesting
+  public static boolean enableEndpointFallback =
+      GrpcUtil.getFlag(GRPC_EXPERIMENTAL_XDS_ENDPOINT_FALLBACK, false);
 
   @VisibleForTesting
   public static boolean xdsDataErrorHandlingEnabled
@@ -168,6 +179,9 @@ public abstract class BootstrapperImpl extends Bootstrapper {
     nodeBuilder.setUserAgentVersion(buildVersion.getImplementationVersion());
     nodeBuilder.addClientFeatures(CLIENT_FEATURE_DISABLE_OVERPROVISIONING);
     nodeBuilder.addClientFeatures(CLIENT_FEATURE_RESOURCE_IN_SOTW);
+    if (enableEndpointFallback) {
+      nodeBuilder.addClientFeatures(CLIENT_FEATURE_LB_ENDPOINT_COLLECTION);
+    }
     builder.node(nodeBuilder.build());
 
     Map<String, ?> certProvidersBlob = JsonUtil.getObject(rawData, "certificate_providers");
@@ -233,13 +247,27 @@ public abstract class BootstrapperImpl extends Bootstrapper {
           }
           authorityServers = parseServerInfos(rawAuthorityServers, logger);
         }
+        // gRFC A95: fall back based solely on primary server reachability.
+        boolean fallbackOnReachabilityOnly = enableEndpointFallback
+            && Boolean.TRUE.equals(
+                JsonUtil.getBoolean(rawAuthority, "fallback_on_reachability_only"));
         authorityInfoMapBuilder.put(
-            authorityName, AuthorityInfo.create(clientListnerTemplate, authorityServers));
+            authorityName, AuthorityInfo.create(
+                clientListnerTemplate, authorityServers, fallbackOnReachabilityOnly));
       }
       builder.authorities(authorityInfoMapBuilder.buildOrThrow());
     }
 
+    Map<String, ?> rawAllowedGrpcServices = JsonUtil.getObject(rawData, "allowed_grpc_services");
+    builder.implSpecificObject(parseImplSpecificObject(rawAllowedGrpcServices));
+
     return builder;
+  }
+
+  protected Optional<Object> parseImplSpecificObject(
+      @Nullable Map<String, ?> rawAllowedGrpcServices)
+      throws XdsInitializationException {
+    return Optional.empty();
   }
 
   private List<ServerInfo> parseServerInfos(List<?> rawServerConfigs, XdsLogger logger)

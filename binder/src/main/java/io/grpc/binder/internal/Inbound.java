@@ -42,9 +42,10 @@ import javax.annotation.Nullable;
  *
  * <p>Out-of-order messages are reassembled into their correct order.
  */
-abstract class Inbound<L extends StreamListener> implements StreamListener.MessageProducer {
+abstract class Inbound<L extends StreamListener, T extends BinderTransport>
+    implements StreamListener.MessageProducer {
 
-  protected final BinderTransport transport;
+  protected final T transport;
   protected final Attributes attributes;
   final int callId;
 
@@ -145,7 +146,7 @@ abstract class Inbound<L extends StreamListener> implements StreamListener.Messa
   @GuardedBy("this")
   private boolean producingMessages;
 
-  private Inbound(BinderTransport transport, Attributes attributes, int callId) {
+  private Inbound(T transport, Attributes attributes, int callId) {
     this.transport = transport;
     this.attributes = attributes;
     this.callId = callId;
@@ -153,12 +154,11 @@ abstract class Inbound<L extends StreamListener> implements StreamListener.Messa
 
   @GuardedBy("this")
   final void init(Outbound outbound, L listener) {
+    checkState(isUninitialized(), "init() in state %s", deliveryState);
     this.outbound = outbound;
     this.statsTraceContext = outbound.getStatsTraceContext();
     this.listener = listener;
-    if (!isClosed()) {
-      onDeliveryState(State.INITIALIZED);
-    }
+    onDeliveryState(State.INITIALIZED);
   }
 
   final void unregister() {
@@ -181,6 +181,12 @@ abstract class Inbound<L extends StreamListener> implements StreamListener.Messa
   @GuardedBy("this")
   protected final boolean isClosed() {
     return deliveryState == State.CLOSED;
+  }
+
+  /** Returns true iff our delivery state is still {@link State#UNINITIALIZED}. */
+  @GuardedBy("this")
+  final boolean isUninitialized() {
+    return deliveryState == State.UNINITIALIZED;
   }
 
   @GuardedBy("this")
@@ -284,7 +290,7 @@ abstract class Inbound<L extends StreamListener> implements StreamListener.Messa
   private final void closeAbnormal(
       Status outboundStatus, Status internalStatus, boolean isOobFromRemote) {
     if (!isClosed()) {
-      boolean wasInitialized = (deliveryState != State.UNINITIALIZED);
+      boolean wasInitialized = !isUninitialized();
       onDeliveryState(State.CLOSED);
       if (wasInitialized) {
         statsTraceContext.streamClosed(internalStatus);
@@ -307,8 +313,13 @@ abstract class Inbound<L extends StreamListener> implements StreamListener.Messa
     Outbound outbound = null;
     StreamListener listener = null;
     synchronized (this) {
+      // closed() is always the listener's final callback.
+      if (!isClosed()) {
+        listener = this.listener;
+      }
+      // But poke the Outbound even if we're closed since a server stream's close could be sitting
+      // in it, blocked on flow control.
       outbound = this.outbound;
-      listener = this.listener;
     }
     if (listener != null) {
       listener.onReady();
@@ -366,6 +377,7 @@ abstract class Inbound<L extends StreamListener> implements StreamListener.Messa
           // The first transaction arrived, but it contained no message data.
           queuedTransactionData.remove(0);
           firstQueuedTransactionIndex += 1;
+          lookForCompleteMessage();
         }
       }
       reportInboundSize(parcel.dataSize());
@@ -399,6 +411,13 @@ abstract class Inbound<L extends StreamListener> implements StreamListener.Messa
       numBytes = parcel.dataPosition() - startPos;
     } else {
       numBytes = parcel.readInt();
+      if (numBytes > parcel.dataAvail()) {
+        throw Status.INTERNAL
+            .withDescription(
+                "Message size is larger than remaining parcel size: "
+                + numBytes + " > " + parcel.dataAvail())
+            .asException();
+      }
       block = BlockPool.acquireBlock(numBytes);
       if (numBytes > 0) {
         parcel.readByteArray(block);
@@ -551,7 +570,7 @@ abstract class Inbound<L extends StreamListener> implements StreamListener.Messa
 
   // ======================================
   // Client-side inbound transactions.
-  static final class ClientInbound extends Inbound<ClientStreamListener> {
+  static final class ClientInbound extends Inbound<ClientStreamListener, BinderClientTransport> {
 
     private final boolean countsForInUse;
 
@@ -564,7 +583,10 @@ abstract class Inbound<L extends StreamListener> implements StreamListener.Messa
     private Metadata trailers;
 
     ClientInbound(
-        BinderTransport transport, Attributes attributes, int callId, boolean countsForInUse) {
+        BinderClientTransport transport,
+        Attributes attributes,
+        int callId,
+        boolean countsForInUse) {
       super(transport, attributes, callId);
       this.countsForInUse = countsForInUse;
     }
@@ -604,17 +626,41 @@ abstract class Inbound<L extends StreamListener> implements StreamListener.Messa
     protected void deliverCloseAbnormal(Status status) {
       listener.closed(status, RpcProgress.PROCESSED, new Metadata());
     }
+
+    /**
+     * Handles {@link io.grpc.internal.ClientStream#cancel}, which "may only be called after
+     * start()".
+     *
+     * <p>Nothing can reach us before we're registered, which happens at start(), so still being
+     * {@link State#UNINITIALIZED} here can only mean that contract was broken.
+     */
+    @GuardedBy("this")
+    void cancel(Status status) {
+      checkState(!isUninitialized(), "cancel() before start()");
+      closeOnCancel(status);
+    }
+
+    /**
+     * Closes a stream that couldn't be registered because its transport had already shut down.
+     *
+     * <p>Nothing has been sent on the stream's behalf, so this is reported as {@link
+     * RpcProgress#MISCARRIED}. And since the stream was never registered, there's no out-of-band
+     * close to send and nothing to unregister().
+     */
+    @GuardedBy("this")
+    void closeMiscarried(Status status) {
+      checkState(!isClosed(), "already closed");
+      onDeliveryState(State.CLOSED);
+      statsTraceContext.streamClosed(status);
+      listener.closed(status, RpcProgress.MISCARRIED, new Metadata());
+    }
   }
 
   // ======================================
   // Server-side inbound transactions.
-  static final class ServerInbound extends Inbound<ServerStreamListener> {
-
-    private final BinderServerTransport serverTransport;
-
+  static final class ServerInbound extends Inbound<ServerStreamListener, BinderServerTransport> {
     ServerInbound(BinderServerTransport transport, Attributes attributes, int callId) {
       super(transport, attributes, callId);
-      this.serverTransport = transport;
     }
 
     @GuardedBy("this")
@@ -623,17 +669,16 @@ abstract class Inbound<L extends StreamListener> implements StreamListener.Messa
       String methodName = parcel.readString();
       Metadata headers = MetadataHelper.readMetadata(parcel, attributes);
 
-      StatsTraceContext statsTraceContext =
-          serverTransport.createStatsTraceContext(methodName, headers);
+      StatsTraceContext statsTraceContext = transport.createStatsTraceContext(methodName, headers);
       Outbound.ServerOutbound outbound =
-          new Outbound.ServerOutbound(serverTransport, callId, statsTraceContext);
+          new Outbound.ServerOutbound(transport, callId, statsTraceContext);
       ServerStream stream;
       if ((flags & TransactionUtils.FLAG_EXPECT_SINGLE_MESSAGE) != 0) {
         stream = new SingleMessageServerStream(this, outbound, attributes);
       } else {
         stream = new MultiMessageServerStream(this, outbound, attributes);
       }
-      Status status = serverTransport.startStream(stream, methodName, headers);
+      Status status = transport.startStream(stream, methodName, headers);
       if (status.isOk()) {
         checkNotNull(listener); // Is it ok to assume this will happen synchronously?
         if (transport.isReady()) {
@@ -660,6 +705,17 @@ abstract class Inbound<L extends StreamListener> implements StreamListener.Messa
     @GuardedBy("this")
     protected void deliverCloseAbnormal(Status status) {
       listener.closed(status);
+    }
+
+    void triggerEvent(Object event) {
+      synchronized (this) {
+        if (isClosed()) {
+          return;
+        }
+        if (listener != null) {
+          listener.triggerEvent(event);
+        }
+      }
     }
 
     @GuardedBy("this")

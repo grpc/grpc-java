@@ -17,16 +17,20 @@
 package io.grpc.xds;
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static io.grpc.ConnectivityState.CONNECTING;
 import static io.grpc.ConnectivityState.TRANSIENT_FAILURE;
 import static io.grpc.xds.XdsLbPolicies.CDS_POLICY_NAME;
 import static io.grpc.xds.XdsLbPolicies.PRIORITY_POLICY_NAME;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.primitives.UnsignedInts;
 import com.google.errorprone.annotations.CheckReturnValue;
 import io.grpc.Attributes;
+import io.grpc.ConnectivityState;
 import io.grpc.EquivalentAddressGroup;
 import io.grpc.HttpConnectProxiedSocketAddress;
+import io.grpc.InternalEquivalentAddressGroup;
 import io.grpc.InternalLogId;
 import io.grpc.LoadBalancer;
 import io.grpc.LoadBalancerProvider;
@@ -35,6 +39,7 @@ import io.grpc.NameResolver;
 import io.grpc.Status;
 import io.grpc.StatusOr;
 import io.grpc.internal.GrpcUtil;
+import io.grpc.util.ForwardingLoadBalancerHelper;
 import io.grpc.util.GracefulSwitchLoadBalancer;
 import io.grpc.util.OutlierDetectionLoadBalancer.OutlierDetectionLoadBalancerConfig;
 import io.grpc.xds.CdsLoadBalancerProvider.CdsConfig;
@@ -54,10 +59,10 @@ import io.grpc.xds.XdsConfig.XdsClusterConfig;
 import io.grpc.xds.XdsConfig.XdsClusterConfig.AggregateConfig;
 import io.grpc.xds.XdsConfig.XdsClusterConfig.EndpointConfig;
 import io.grpc.xds.XdsEndpointResource.EdsUpdate;
+import io.grpc.xds.XdsLbEndpointCollectionResource.LbEndpointCollectionUpdate;
 import io.grpc.xds.client.Locality;
 import io.grpc.xds.client.XdsLogger;
 import io.grpc.xds.client.XdsLogger.XdsLogLevel;
-import io.grpc.xds.internal.XdsInternalAttributes;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.ArrayList;
@@ -83,7 +88,9 @@ final class CdsLoadBalancer2 extends LoadBalancer {
   private final Helper helper;
   private final LoadBalancerRegistry lbRegistry;
   private final ClusterState clusterState = new ClusterState();
+  private final CdsLbHelper cdsLbHelper = new CdsLbHelper();
   private GracefulSwitchLoadBalancer delegate;
+  private boolean addBackendServicePickDetailsLabel;
   // Following fields are effectively final.
   private String clusterName;
   private Subscription clusterSubscription;
@@ -91,7 +98,7 @@ final class CdsLoadBalancer2 extends LoadBalancer {
   CdsLoadBalancer2(Helper helper, LoadBalancerRegistry lbRegistry) {
     this.helper = checkNotNull(helper, "helper");
     this.lbRegistry = checkNotNull(lbRegistry, "lbRegistry");
-    this.delegate = new GracefulSwitchLoadBalancer(helper);
+    this.delegate = new GracefulSwitchLoadBalancer(cdsLbHelper);
     logger = XdsLogger.withLogId(InternalLogId.allocate("cds-lb", helper.getAuthority()));
     logger.log(XdsLogLevel.INFO, "Created");
   }
@@ -118,6 +125,12 @@ final class CdsLoadBalancer2 extends LoadBalancer {
             errorPrefix() + "Unable to find non-dynamic cluster"));
       }
       // The dynamic cluster must not have loaded yet
+      helper.updateBalancingState(
+          CONNECTING,
+          new FixedResultPicker(
+              PickResult.withNoResult(
+                  "cds_dynamic_discovery",
+                  "waiting for CDS resource definition for cluster " + clusterName)));
       return Status.OK;
     }
     if (!clusterConfigOr.hasValue()) {
@@ -125,25 +138,15 @@ final class CdsLoadBalancer2 extends LoadBalancer {
     }
     XdsClusterConfig clusterConfig = clusterConfigOr.getValue();
 
-    NameResolver.ConfigOrError configOrError;
     if (clusterConfig.getChildren() instanceof EndpointConfig) {
-      // The LB policy config is provided in service_config.proto/JSON format.
-      configOrError =
-              GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(
-                      Arrays.asList(clusterConfig.getClusterResource().lbPolicyConfig()),
-                      lbRegistry);
-      if (configOrError.getError() != null) {
-        // Should be impossible, because XdsClusterResource validated this
-        return fail(Status.INTERNAL.withDescription(
-                errorPrefix() + "Unable to parse the LB config: " + configOrError.getError()));
-      }
-
-      StatusOr<EdsUpdate> edsUpdate = getEdsUpdate(xdsConfig, clusterName);
+      addBackendServicePickDetailsLabel = true;
+      StatusOr<XdsClusterConfig.EndpointConfig> endpointConfig =
+          getEndpointConfig(xdsConfig, clusterName);
       StatusOr<ClusterResolutionResult> statusOrResult = clusterState.edsUpdateToResult(
           clusterName,
           clusterConfig.getClusterResource(),
-          configOrError.getConfig(),
-          edsUpdate);
+          clusterConfig.getClusterResource().lbPolicyConfig(),
+          endpointConfig);
       if (!statusOrResult.hasValue()) {
         Status status = Status.UNAVAILABLE
             .withDescription(statusOrResult.getStatus().getDescription())
@@ -156,8 +159,7 @@ final class CdsLoadBalancer2 extends LoadBalancer {
       if (addresses.isEmpty()) {
         Status status = Status.UNAVAILABLE
             .withDescription("No usable endpoint from cluster: " + clusterName);
-        delegate.handleNameResolutionError(status);
-        return status;
+        return fail(status);
       }
       Object gracefulConfig = GracefulSwitchLoadBalancer.createLoadBalancingPolicyConfig(
           lbRegistry.getProvider(PRIORITY_POLICY_NAME),
@@ -168,8 +170,12 @@ final class CdsLoadBalancer2 extends LoadBalancer {
           resolvedAddresses.toBuilder()
             .setLoadBalancingPolicyConfig(gracefulConfig)
             .setAddresses(Collections.unmodifiableList(addresses))
+            .setAttributes(resolvedAddresses.getAttributes().toBuilder()
+                .set(NameResolver.ATTR_BACKEND_SERVICE, clusterName)
+                .build())
             .build());
     } else if (clusterConfig.getChildren() instanceof AggregateConfig) {
+      addBackendServicePickDetailsLabel = false;
       Map<String, PriorityChildConfig> priorityChildConfigs = new HashMap<>();
       List<String> leafClusters = ((AggregateConfig) clusterConfig.getChildren()).getLeafNames();
       for (String childCluster: leafClusters) {
@@ -208,7 +214,8 @@ final class CdsLoadBalancer2 extends LoadBalancer {
   public void shutdown() {
     logger.log(XdsLogLevel.INFO, "Shutdown");
     delegate.shutdown();
-    delegate = new GracefulSwitchLoadBalancer(helper);
+    delegate = new GracefulSwitchLoadBalancer(cdsLbHelper);
+    addBackendServicePickDetailsLabel = false;
     if (clusterSubscription != null) {
       clusterSubscription.close();
       clusterSubscription = null;
@@ -218,6 +225,8 @@ final class CdsLoadBalancer2 extends LoadBalancer {
   @CheckReturnValue // don't forget to return up the stack after the fail call
   private Status fail(Status error) {
     delegate.shutdown();
+    delegate = new GracefulSwitchLoadBalancer(cdsLbHelper);
+    addBackendServicePickDetailsLabel = false;
     helper.updateBalancingState(
         TRANSIENT_FAILURE, new FixedResultPicker(PickResult.withError(error)));
     return Status.OK; // XdsNameResolver isn't a polling NR, so this value doesn't matter
@@ -225,6 +234,38 @@ final class CdsLoadBalancer2 extends LoadBalancer {
 
   private String errorPrefix() {
     return "CdsLb for " + clusterName + ": ";
+  }
+
+  private final class CdsLbHelper extends ForwardingLoadBalancerHelper {
+    @Override
+    public void updateBalancingState(ConnectivityState newState, SubchannelPicker newPicker) {
+      if (addBackendServicePickDetailsLabel) {
+        newPicker = new BackendServiceMetricLabelSubchannelPicker(newPicker, clusterName);
+      }
+      delegate().updateBalancingState(newState, newPicker);
+    }
+
+    @Override
+    protected Helper delegate() {
+      return helper;
+    }
+  }
+
+  private static final class BackendServiceMetricLabelSubchannelPicker extends SubchannelPicker {
+    private final SubchannelPicker delegate;
+    private final String backendService;
+
+    private BackendServiceMetricLabelSubchannelPicker(
+        SubchannelPicker delegate, String backendService) {
+      this.delegate = checkNotNull(delegate, "delegate");
+      this.backendService = checkNotNull(backendService, "backendService");
+    }
+
+    @Override
+    public PickResult pickSubchannel(PickSubchannelArgs args) {
+      args.getPickDetailsConsumer().addOptionalLabel("grpc.lb.backend_service", backendService);
+      return delegate.pickSubchannel(args);
+    }
   }
 
   /**
@@ -247,7 +288,8 @@ final class CdsLoadBalancer2 extends LoadBalancer {
     return (a * b) >> FIXED_POINT_FRACTIONAL_BITS;
   }
 
-  private static StatusOr<EdsUpdate> getEdsUpdate(XdsConfig xdsConfig, String cluster) {
+  private static StatusOr<XdsClusterConfig.EndpointConfig> getEndpointConfig(
+      XdsConfig xdsConfig, String cluster) {
     StatusOr<XdsClusterConfig> clusterConfig = xdsConfig.getClusters().get(cluster);
     if (clusterConfig == null) {
       return StatusOr.fromStatus(Status.INTERNAL
@@ -260,9 +302,8 @@ final class CdsLoadBalancer2 extends LoadBalancer {
       return StatusOr.fromStatus(Status.INTERNAL
           .withDescription("BUG: cluster resolver cluster with children of unknown type"));
     }
-    XdsClusterConfig.EndpointConfig endpointConfig =
-        (XdsClusterConfig.EndpointConfig) clusterConfig.getValue().getChildren();
-    return endpointConfig.getEndpoint();
+    return StatusOr.fromValue(
+        (XdsClusterConfig.EndpointConfig) clusterConfig.getValue().getChildren());
   }
 
   /**
@@ -293,7 +334,12 @@ final class CdsLoadBalancer2 extends LoadBalancer {
         String clusterName,
         CdsUpdate discovery,
         Object lbConfig,
-        StatusOr<EdsUpdate> updateOr) {
+        StatusOr<XdsClusterConfig.EndpointConfig> endpointConfigOr) {
+      if (!endpointConfigOr.hasValue()) {
+        return StatusOr.fromStatus(endpointConfigOr.getStatus());
+      }
+      XdsClusterConfig.EndpointConfig endpointConfig = endpointConfigOr.getValue();
+      StatusOr<EdsUpdate> updateOr = endpointConfig.getEndpoint();
       if (!updateOr.hasValue()) {
         return StatusOr.fromStatus(updateOr.getStatus());
       }
@@ -330,7 +376,12 @@ final class CdsLoadBalancer2 extends LoadBalancer {
 
       for (Locality locality : localityLbEndpoints.keySet()) {
         LocalityLbEndpoints localityLbInfo = localityLbEndpoints.get(locality);
+        List<LbEndpoint> localityEndpoints = resolveEndpoints(localityLbInfo, endpointConfig);
         String priorityName = localityPriorityNames.get(locality);
+        String localityName = localityName(locality);
+        AddressFilter.PathChain pathChain =
+            AddressFilter.createPathChain(Arrays.asList(priorityName, localityName));
+
         boolean discard = true;
         // These sums _should_ fit in uint32, but XdsEndpointResource isn't actually verifying that
         // is true today. Since we are using long to avoid signedness trouble, the math happens to
@@ -339,13 +390,13 @@ final class CdsLoadBalancer2 extends LoadBalancer {
         long endpointWeightSum = 0;
         if (pickFirstWeightedShuffling) {
           localityWeightSum = priorityLocalityWeightSums.get(priorityName);
-          for (LbEndpoint endpoint : localityLbInfo.endpoints()) {
+          for (LbEndpoint endpoint : localityEndpoints) {
             if (endpoint.isHealthy()) {
               endpointWeightSum += UnsignedInts.toLong(endpoint.loadBalancingWeight());
             }
           }
         }
-        for (LbEndpoint endpoint : localityLbInfo.endpoints()) {
+        for (LbEndpoint endpoint : localityEndpoints) {
           if (endpoint.isHealthy()) {
             discard = false;
             long weight;
@@ -366,15 +417,16 @@ final class CdsLoadBalancer2 extends LoadBalancer {
               }
             }
 
-            String localityName = localityName(locality);
             Attributes attr =
                 endpoint.eag().getAttributes().toBuilder()
+                    .set(InternalEquivalentAddressGroup.ATTR_BACKEND_SERVICE, clusterName)
                     .set(io.grpc.xds.XdsAttributes.ATTR_LOCALITY, locality)
                     .set(EquivalentAddressGroup.ATTR_LOCALITY_NAME, localityName)
                     .set(io.grpc.xds.XdsAttributes.ATTR_LOCALITY_WEIGHT,
                         localityLbInfo.localityWeight())
                     .set(io.grpc.xds.XdsAttributes.ATTR_SERVER_WEIGHT, weight)
-                    .set(XdsInternalAttributes.ATTR_ADDRESS_NAME, endpoint.hostname())
+                    .set(InternalEquivalentAddressGroup.ATTR_ADDRESS_NAME, endpoint.hostname())
+                    .set(AddressFilter.PATH_CHAIN_KEY, pathChain)
                     .build();
             EquivalentAddressGroup eag;
             if (discovery.isHttp11ProxyAvailable()) {
@@ -387,7 +439,6 @@ final class CdsLoadBalancer2 extends LoadBalancer {
             } else {
               eag = new EquivalentAddressGroup(endpoint.eag().getAddresses(), attr);
             }
-            eag = AddressFilter.setPathFilter(eag, Arrays.asList(priorityName, localityName));
             addresses.add(eag);
           }
         }
@@ -414,6 +465,34 @@ final class CdsLoadBalancer2 extends LoadBalancer {
               prioritizedLocalityWeights, dropOverloads);
       return StatusOr.fromValue(new ClusterResolutionResult(addresses, priorityChildConfigs,
           sortedPriorityNames));
+    }
+
+    /**
+     * Returns the endpoints of a locality, which are either inlined in the EDS resource or fetched
+     * as a separate {@code LbEndpointCollection} resource (gRFC A95). If the referenced collection
+     * is missing or invalid, the locality is treated as unreachable.
+     */
+    private List<LbEndpoint> resolveEndpoints(
+        LocalityLbEndpoints localityLbInfo, XdsClusterConfig.EndpointConfig endpointConfig) {
+      if (localityLbInfo.endpointCollection() != null) {
+        return localityLbInfo.endpointCollection().endpoints();
+      }
+      String collectionName = localityLbInfo.lbEndpointCollectionName();
+      StatusOr<LbEndpointCollectionUpdate> collectionOr =
+          endpointConfig.getLbEndpointCollectionResources().get(collectionName);
+      if (collectionOr == null) {
+        logger.log(XdsLogLevel.INFO,
+            "LbEndpointCollection {0} not found; treating locality as unreachable",
+            collectionName);
+        return ImmutableList.of();
+      }
+      if (!collectionOr.hasValue()) {
+        logger.log(XdsLogLevel.INFO,
+            "LbEndpointCollection {0} unavailable ({1}); treating locality as unreachable",
+            collectionName, collectionOr.getStatus());
+        return ImmutableList.of();
+      }
+      return collectionOr.getValue().getEndpointCollection().endpoints();
     }
 
     private SocketAddress rewriteAddress(SocketAddress addr,

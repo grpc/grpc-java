@@ -38,15 +38,19 @@ import io.grpc.ClientInterceptor;
 import io.grpc.CompositeCallCredentials;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
+import io.grpc.SecurityLevel;
 import io.grpc.Status;
 import io.grpc.StatusOr;
 import io.grpc.auth.MoreCallCredentials;
+import io.grpc.xds.Filter.FilterConfigParseContext;
+import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.GcpAuthenticationFilter.AudienceMetadataParser.AudienceWrapper;
 import io.grpc.xds.MetadataRegistry.MetadataValueParser;
 import io.grpc.xds.XdsConfig.XdsClusterConfig;
 import io.grpc.xds.client.XdsResourceType.ResourceInvalidException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Function;
 import javax.annotation.Nullable;
@@ -81,12 +85,13 @@ final class GcpAuthenticationFilter implements Filter {
     }
 
     @Override
-    public GcpAuthenticationFilter newInstance(String name) {
-      return new GcpAuthenticationFilter(name, cacheSize);
+    public GcpAuthenticationFilter newInstance(FilterContext context) {
+      return new GcpAuthenticationFilter(context.filterName(), cacheSize);
     }
 
     @Override
-    public ConfigOrError<GcpAuthenticationConfig> parseFilterConfig(Message rawProtoMessage) {
+    public ConfigOrError<GcpAuthenticationConfig> parseFilterConfig(
+        Message rawProtoMessage, FilterConfigParseContext context) {
       GcpAuthnFilterConfig gcpAuthnProto;
       if (!(rawProtoMessage instanceof Any)) {
         return ConfigOrError.fromError("Invalid config type: " + rawProtoMessage.getClass());
@@ -121,8 +126,8 @@ final class GcpAuthenticationFilter implements Filter {
 
     @Override
     public ConfigOrError<GcpAuthenticationConfig> parseFilterConfigOverride(
-        Message rawProtoMessage) {
-      return parseFilterConfig(rawProtoMessage);
+        Message rawProtoMessage, FilterConfigParseContext context) {
+      return parseFilterConfig(rawProtoMessage, context);
     }
   }
 
@@ -206,8 +211,37 @@ final class GcpAuthenticationFilter implements Filter {
             .setIdTokenProvider(credentials)
             .setTargetAudience(audience)
             .build();
-        return MoreCallCredentials.from(creds);
+        // IdTokenCredentials is not a GoogleCredentials, so MoreCallCredentials does not enforce
+        // a private channel for it. ID tokens are bearer tokens and must never be sent in the
+        // clear, so explicitly require PRIVACY_AND_INTEGRITY.
+        return new PrivacyRequiringCallCredentials(MoreCallCredentials.from(creds));
       });
+    }
+  }
+
+  /**
+   * {@link CallCredentials} that only delegates to the wrapped credentials when the transport
+   * provides {@link SecurityLevel#PRIVACY_AND_INTEGRITY}, and fails the RPC otherwise.
+   */
+  @VisibleForTesting
+  static final class PrivacyRequiringCallCredentials extends CallCredentials {
+    private final CallCredentials delegate;
+
+    PrivacyRequiringCallCredentials(CallCredentials delegate) {
+      this.delegate = checkNotNull(delegate, "delegate");
+    }
+
+    @Override
+    public void applyRequestMetadata(
+        RequestInfo requestInfo, Executor appExecutor, MetadataApplier applier) {
+      if (!allowedSecurityLevel(requestInfo, SecurityLevel.PRIVACY_AND_INTEGRITY)) {
+        applier.fail(Status.UNAUTHENTICATED.withDescription(
+            "GCP Authn filter requires a channel with PRIVACY_AND_INTEGRITY security level to "
+                + "send ID tokens. Observed security level: "
+                + requestInfo.getSecurityLevel()));
+        return;
+      }
+      delegate.applyRequestMetadata(requestInfo, appExecutor, applier);
     }
   }
 

@@ -19,13 +19,13 @@ package io.grpc;
 import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.common.base.MoreObjects;
-import javax.annotation.concurrent.ThreadSafe;
 
 /**
  * {@link StreamTracer} for the client-side.
+ *
+ * <p>This class is thread-safe.
  */
 @ExperimentalApi("https://github.com/grpc/grpc-java/issues/2861")
-@ThreadSafe
 public abstract class ClientStreamTracer extends StreamTracer {
   /**
    * Indicates how long the call was delayed, in nanoseconds, due to waiting for name resolution
@@ -55,6 +55,48 @@ public abstract class ClientStreamTracer extends StreamTracer {
    * the RPC comes do not go through the pending process, thus this callback will not be invoked.
    */
   public void createPendingStream() {
+  }
+
+  /**
+   * Called when an attempt-level delay (such as waiting for a load balancing pick or connection
+   * establishment) starts, or when the {@code delayType} of the ongoing delay changes, in which
+   * case {@link #recordDelayEnd} is called for the previous delay first.
+   *
+   * <p>Implementations should start a timer and open a child tracing span (named strictly
+   * {@code "Delay"}) carrying the canonical {@code grpc.delay_type} attribute.
+   *
+   * @param delayType canonical low-cardinality label categorizing the delay (e.g., "connecting")
+   * @param delayReason high-cardinality diagnostic string describing granular runtime conditions
+   * @since 1.86.0
+   */
+  public void recordDelayStart(String delayType, String delayReason) {
+  }
+
+  /**
+   * Called when an attempt-level delay reason changes while the delay type remains constant (for
+   * example, when a load balancing policy updates its connection status detail).
+   *
+   * <p>Implementations should record a structured event (such as {@code "Delay triggered"}) on
+   * the active delay span without recreating the span or resetting cumulative timers.
+   *
+   * @param delayType canonical low-cardinality label of the ongoing delay
+   * @param delayReason updated high-cardinality diagnostic string describing new conditions
+   * @since 1.86.0
+   */
+  public void recordDelayReasonChanged(String delayType, String delayReason) {
+  }
+
+  /**
+   * Called when an attempt-level delay ends upon successful pick or stream creation, or when the
+   * attempt is cancelled or reaches its deadline while still waiting.
+   *
+   * <p>Implementations should close the active child tracing span and record the elapsed duration
+   * to the {@code grpc.client.attempt.delay.duration} histogram labeled with {@code delayType}.
+   *
+   * @param delayType canonical low-cardinality label of the delay being ended
+   * @since 1.86.0
+   */
+  public void recordDelayEnd(String delayType) {
   }
 
   /**
@@ -116,6 +158,47 @@ public abstract class ClientStreamTracer extends StreamTracer {
      */
     public ClientStreamTracer newClientStreamTracer(StreamInfo info, Metadata headers) {
       throw new UnsupportedOperationException("Not implemented");
+    }
+
+    /**
+     * Called when a call-level delay (such as waiting for name resolution) starts before any
+     * individual RPC attempt is created, or when the {@code delayType} of the ongoing delay
+     * changes, in which case {@link #recordDelayEnd} is called for the previous delay first.
+     *
+     * <p>Implementations should start a timer and open a child tracing span (named strictly
+     * {@code "Delay"}) carrying the canonical {@code grpc.delay_type} attribute.
+     *
+     * @param delayType canonical low-cardinality label categorizing the delay (e.g., "resolving")
+     * @param delayReason high-cardinality diagnostic string describing granular runtime conditions
+     * @since 1.86.0
+     */
+    public void recordDelayStart(String delayType, String delayReason) {
+    }
+
+    /**
+     * Called when a call-level delay reason changes while the delay type remains constant.
+     *
+     * <p>Implementations should record a structured event (such as {@code "Delay triggered"}) on
+     * the active call delay span without recreating the span or resetting timers.
+     *
+     * @param delayType canonical low-cardinality label of the ongoing delay
+     * @param delayReason updated high-cardinality diagnostic string describing new conditions
+     * @since 1.86.0
+     */
+    public void recordDelayReasonChanged(String delayType, String delayReason) {
+    }
+
+    /**
+     * Called when a call-level delay ends upon successful name resolution, or when the RPC is
+     * cancelled or reaches its deadline before resolution completes.
+     *
+     * <p>Implementations should close the active call delay span and record the elapsed duration
+     * to the {@code grpc.client.call.delay.duration} histogram labeled with {@code delayType}.
+     *
+     * @param delayType canonical low-cardinality label of the delay being ended
+     * @since 1.86.0
+     */
+    public void recordDelayEnd(String delayType) {
     }
   }
 

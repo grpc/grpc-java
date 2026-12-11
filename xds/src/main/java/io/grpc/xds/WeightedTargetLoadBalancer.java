@@ -23,11 +23,11 @@ import static io.grpc.ConnectivityState.READY;
 import static io.grpc.ConnectivityState.TRANSIENT_FAILURE;
 
 import com.google.common.collect.ImmutableMap;
-import io.grpc.Attributes;
 import io.grpc.ConnectivityState;
 import io.grpc.InternalLogId;
 import io.grpc.LoadBalancer;
 import io.grpc.Status;
+import io.grpc.internal.GrpcAttributes;
 import io.grpc.util.ForwardingLoadBalancerHelper;
 import io.grpc.util.GracefulSwitchLoadBalancer;
 import io.grpc.xds.WeightedRandomPicker.WeightedChildPicker;
@@ -43,9 +43,6 @@ import javax.annotation.Nullable;
 
 /** Load balancer for weighted_target policy. */
 final class WeightedTargetLoadBalancer extends LoadBalancer {
-  public static final Attributes.Key<String> CHILD_NAME =
-      Attributes.Key.create("io.grpc.xds.WeightedTargetLoadBalancer.CHILD_NAME");
-
   private final XdsLogger logger;
   private final Map<String, GracefulSwitchLoadBalancer> childBalancers = new HashMap<>();
   private final Map<String, ChildHelper> childHelpers = new HashMap<>();
@@ -94,7 +91,7 @@ final class WeightedTargetLoadBalancer extends LoadBalancer {
               .setAddresses(AddressFilter.filter(resolvedAddresses.getAddresses(), targetName))
               .setLoadBalancingPolicyConfig(targets.get(targetName).childConfig)
               .setAttributes(resolvedAddresses.getAttributes().toBuilder()
-                .set(CHILD_NAME, targetName)
+                .set(GrpcAttributes.ATTR_LOCALITY, targetName)
                 .build())
               .build());
       if (!newStatus.isOk()) {
@@ -128,8 +125,17 @@ final class WeightedTargetLoadBalancer extends LoadBalancer {
   }
 
   @Override
+  @Deprecated
+  @SuppressWarnings("InlineMeSuggester")
   public boolean canHandleEmptyAddressListFromNameResolution() {
     return true;
+  }
+
+  @Override
+  public void requestConnection() {
+    for (LoadBalancer childBalancer : childBalancers.values()) {
+      childBalancer.requestConnection();
+    }
   }
 
   @Override
@@ -163,7 +169,8 @@ final class WeightedTargetLoadBalancer extends LoadBalancer {
       if (overallState == TRANSIENT_FAILURE) {
         picker = new WeightedRandomPicker(errorPickers);
       } else {
-        picker = new FixedResultPicker(PickResult.withNoResult());
+        picker = new FixedResultPicker(
+            PickResult.withNoResult("connecting", "weighted_target: connecting"));
       }
     } else {
       picker = new WeightedRandomPicker(childPickers);
@@ -195,7 +202,8 @@ final class WeightedTargetLoadBalancer extends LoadBalancer {
   private final class ChildHelper extends ForwardingLoadBalancerHelper {
     String name;
     ConnectivityState currentState = CONNECTING;
-    SubchannelPicker currentPicker = new FixedResultPicker(PickResult.withNoResult());
+    SubchannelPicker currentPicker = new FixedResultPicker(
+        PickResult.withNoResult("connecting", "weighted_target: initializing"));
 
     private ChildHelper(String name) {
       this.name = name;
@@ -211,6 +219,16 @@ final class WeightedTargetLoadBalancer extends LoadBalancer {
       // will be updated at the end of it, and we don't need to trigger that update here.
       if (!resolvingAddresses && childBalancers.containsKey(name)) {
         updateOverallBalancingState();
+      }
+      // If a child reports IDLE, ask it to exit IDLE on the synchronization context so that
+      // lazy/pick_first children reconnect instead of stalling behind the queueing picker.
+      if (newState == IDLE && childBalancers.containsKey(name)) {
+        helper.getSynchronizationContext().execute(() -> {
+          LoadBalancer childBalancer = childBalancers.get(name);
+          if (childBalancer != null) {
+            childBalancer.requestConnection();
+          }
+        });
       }
     }
 

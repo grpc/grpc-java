@@ -22,14 +22,17 @@ import static io.grpc.xds.XdsLbPolicies.PRIORITY_POLICY_NAME;
 import static io.grpc.xds.XdsTestControlPlaneService.ADS_TYPE_URL_CDS;
 import static io.grpc.xds.XdsTestControlPlaneService.ADS_TYPE_URL_EDS;
 import static io.grpc.xds.XdsTestControlPlaneService.ADS_TYPE_URL_LDS;
+import static io.grpc.xds.XdsTestControlPlaneService.ADS_TYPE_URL_LEDS;
 import static io.grpc.xds.XdsTestControlPlaneService.ADS_TYPE_URL_RDS;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.github.xds.core.v3.CollectionEntry;
 import com.github.xds.type.v3.TypedStruct;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
@@ -53,14 +56,18 @@ import io.envoyproxy.envoy.config.core.v3.TypedExtensionConfig;
 import io.envoyproxy.envoy.config.endpoint.v3.ClusterLoadAssignment;
 import io.envoyproxy.envoy.config.endpoint.v3.Endpoint;
 import io.envoyproxy.envoy.config.endpoint.v3.LbEndpoint;
+import io.envoyproxy.envoy.config.endpoint.v3.LbEndpointCollection;
+import io.envoyproxy.envoy.config.endpoint.v3.LedsClusterLocalityConfig;
 import io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints;
 import io.envoyproxy.envoy.extensions.clusters.aggregate.v3.ClusterConfig;
 import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext;
 import io.grpc.Attributes;
 import io.grpc.ChannelLogger;
 import io.grpc.ConnectivityState;
+import io.grpc.EquivalentAddressGroup;
 import io.grpc.LoadBalancer;
 import io.grpc.LoadBalancer.Helper;
+import io.grpc.LoadBalancer.PickDetailsConsumer;
 import io.grpc.LoadBalancer.PickResult;
 import io.grpc.LoadBalancer.PickSubchannelArgs;
 import io.grpc.LoadBalancer.ResolvedAddresses;
@@ -71,6 +78,7 @@ import io.grpc.NameResolver;
 import io.grpc.NameResolverRegistry;
 import io.grpc.Status;
 import io.grpc.Status.Code;
+import io.grpc.StatusOr;
 import io.grpc.SynchronizationContext;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
@@ -79,8 +87,10 @@ import io.grpc.testing.GrpcCleanupRule;
 import io.grpc.util.GracefulSwitchLoadBalancerAccessor;
 import io.grpc.xds.CdsLoadBalancerProvider.CdsConfig;
 import io.grpc.xds.ClusterImplLoadBalancerProvider.ClusterImplConfig;
+import io.grpc.xds.client.BootstrapperImpl;
 import io.grpc.xds.client.XdsClient;
 import io.grpc.xds.internal.security.CommonTlsContextTestsUtil;
+import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -112,6 +122,7 @@ public class CdsLoadBalancer2Test {
   private static final String CLUSTER = "cluster-foo.googleapis.com";
   private static final String EDS_SERVICE_NAME = "backend-service-1.googleapis.com";
   private static final String NODE_ID = "node-id";
+  private static final String LEDS_NAME = "leds-collection-1";
   private final io.grpc.xds.EnvoyServerProtoData.UpstreamTlsContext upstreamTlsContext =
       CommonTlsContextTestsUtil.buildUpstreamTlsContext("cert-instance-name", true);
   private static final Cluster EDS_CLUSTER = Cluster.newBuilder()
@@ -143,6 +154,7 @@ public class CdsLoadBalancer2Test {
   private ArgumentCaptor<SubchannelPicker> pickerCaptor;
   private CdsLoadBalancer2 loadBalancer;
   private XdsConfig lastXdsConfig;
+  private boolean savedEnableEndpointFallback;
 
   @Before
   public void setUp() throws Exception {
@@ -197,10 +209,13 @@ public class CdsLoadBalancer2Test {
     controlPlaneService.setXdsConfig(ADS_TYPE_URL_EDS, ImmutableMap.of(
         EDS_SERVICE_NAME, ControlPlaneRule.buildClusterLoadAssignment(
             "127.0.0.1", "", 1234, EDS_SERVICE_NAME)));
+
+    savedEnableEndpointFallback = BootstrapperImpl.enableEndpointFallback;
   }
 
   @After
   public void tearDown() {
+    BootstrapperImpl.enableEndpointFallback = savedEnableEndpointFallback;
     if (loadBalancer != null) {
       shutdownLoadBalancer();
     }
@@ -251,13 +266,140 @@ public class CdsLoadBalancer2Test {
   }
 
   @Test
+  public void edsCluster_ledsCollection_resolvesEndpoints() {
+    BootstrapperImpl.enableEndpointFallback = true;
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(CLUSTER, EDS_CLUSTER));
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_EDS,
+        ImmutableMap.of(EDS_SERVICE_NAME, edsWithLeds(LEDS_NAME)));
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_LEDS, ImmutableMap.of(
+        LEDS_NAME, LbEndpointCollection.newBuilder()
+            .addEntries(inlineLbEndpoint("127.0.0.5", 1234))
+            .build()));
+
+    startXdsDepManager();
+
+    verify(helper, never()).updateBalancingState(eq(ConnectivityState.TRANSIENT_FAILURE), any());
+    FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
+    assertThat(childBalancer.addresses).hasSize(1);
+    assertThat(Iterables.getOnlyElement(childBalancer.addresses).getAddresses())
+        .containsExactly(new InetSocketAddress("127.0.0.5", 1234));
+  }
+
+  @Test
+  public void edsCluster_ledsCollectionEmpty_localityUnreachable() {
+    BootstrapperImpl.enableEndpointFallback = true;
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(CLUSTER, EDS_CLUSTER));
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_EDS,
+        ImmutableMap.of(EDS_SERVICE_NAME, edsWithLeds(LEDS_NAME)));
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_LEDS,
+        ImmutableMap.of(LEDS_NAME, LbEndpointCollection.getDefaultInstance()));
+
+    startXdsDepManager();
+
+    verify(helper).updateBalancingState(
+        eq(ConnectivityState.TRANSIENT_FAILURE), pickerCaptor.capture());
+    assertPickerStatus(pickerCaptor.getValue(), Status.UNAVAILABLE
+        .withDescription("No usable endpoint from cluster: " + CLUSTER));
+    assertThat(childBalancers).isEmpty();
+  }
+
+  @Test
+  public void edsCluster_ledsCollectionNotFound_localityUnreachable() {
+    BootstrapperImpl.enableEndpointFallback = true;
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(CLUSTER, EDS_CLUSTER));
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_EDS,
+        ImmutableMap.of(EDS_SERVICE_NAME, edsWithLeds(LEDS_NAME)));
+    // The control plane never sends the referenced LbEndpointCollection resource.
+
+    startXdsDepManager();
+
+    verify(helper).updateBalancingState(
+        eq(ConnectivityState.TRANSIENT_FAILURE), pickerCaptor.capture());
+    assertPickerStatus(pickerCaptor.getValue(), Status.UNAVAILABLE
+        .withDescription("No usable endpoint from cluster: " + CLUSTER));
+    assertThat(childBalancers).isEmpty();
+  }
+
+  /**
+   * XdsDependencyManager always puts an entry in the collection map for every collection a locality
+   * refers to, but the locality must still be treated as unreachable if that ever stops holding.
+   */
+  @Test
+  public void edsCluster_ledsCollectionAbsentFromConfig_localityUnreachable() {
+    BootstrapperImpl.enableEndpointFallback = true;
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(CLUSTER, EDS_CLUSTER));
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_EDS,
+        ImmutableMap.of(EDS_SERVICE_NAME, edsWithLeds(LEDS_NAME)));
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_LEDS, ImmutableMap.of(
+        LEDS_NAME, LbEndpointCollection.newBuilder()
+            .addEntries(inlineLbEndpoint("127.0.0.5", 1234))
+            .build()));
+    startXdsDepManager();
+
+    // Re-deliver the published config with the collection dropped from the endpoint config.
+    XdsConfig.XdsClusterConfig clusterConfig = lastXdsConfig.getClusters().get(CLUSTER).getValue();
+    XdsConfig.XdsClusterConfig.EndpointConfig endpointConfig =
+        (XdsConfig.XdsClusterConfig.EndpointConfig) clusterConfig.getChildren();
+    XdsConfig strippedConfig = new XdsConfig.XdsConfigBuilder()
+        .setListener(lastXdsConfig.getListener())
+        .setRoute(lastXdsConfig.getRoute())
+        .setVirtualHost(lastXdsConfig.getVirtualHost())
+        .addCluster(CLUSTER, StatusOr.fromValue(new XdsConfig.XdsClusterConfig(
+            CLUSTER, clusterConfig.getClusterResource(),
+            new XdsConfig.XdsClusterConfig.EndpointConfig(endpointConfig.getEndpoint()))))
+        .build();
+
+    loadBalancer.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
+        .setAddresses(Collections.emptyList())
+        .setAttributes(Attributes.newBuilder()
+            .set(XdsAttributes.XDS_CONFIG, strippedConfig)
+            .set(XdsAttributes.XDS_CLUSTER_SUBSCRIPT_REGISTRY, xdsDepManager)
+            .build())
+        .setLoadBalancingPolicyConfig(new CdsConfig(CLUSTER))
+        .build());
+
+    // An empty address list fails the cluster via the picker (see CdsLoadBalancer2.fail()).
+    verify(helper).updateBalancingState(
+        eq(ConnectivityState.TRANSIENT_FAILURE), pickerCaptor.capture());
+    assertPickerStatus(pickerCaptor.getValue(), Status.UNAVAILABLE
+        .withDescription("No usable endpoint from cluster: " + CLUSTER));
+    assertThat(childBalancers).isEmpty();
+  }
+
+  private static ClusterLoadAssignment edsWithLeds(String collectionName) {
+    return ClusterLoadAssignment.newBuilder()
+        .setClusterName(EDS_SERVICE_NAME)
+        .addEndpoints(LocalityLbEndpoints.newBuilder()
+            .setLoadBalancingWeight(UInt32Value.of(10))
+            .setPriority(0)
+            .setLedsClusterLocalityConfig(LedsClusterLocalityConfig.newBuilder()
+                .setLedsConfig(ConfigSource.newBuilder()
+                    .setSelf(SelfConfigSource.getDefaultInstance()))
+                .setLedsCollectionName(collectionName)))
+        .build();
+  }
+
+  private static CollectionEntry inlineLbEndpoint(String address, int port) {
+    return CollectionEntry.newBuilder()
+        .setInlineEntry(CollectionEntry.InlineEntry.newBuilder()
+            .setResource(Any.pack(LbEndpoint.newBuilder()
+                .setEndpoint(Endpoint.newBuilder()
+                    .setAddress(Address.newBuilder()
+                        .setSocketAddress(SocketAddress.newBuilder()
+                            .setAddress(address)
+                            .setPortValue(port))))
+                .build())))
+        .build();
+  }
+
+  @Test
   public void nonAggregateCluster_resourceNotExist_returnErrorPicker() {
     startXdsDepManager();
     verify(helper).updateBalancingState(
         eq(ConnectivityState.TRANSIENT_FAILURE), pickerCaptor.capture());
-    String expectedDescription = "Error retrieving CDS resource " + CLUSTER + ": NOT_FOUND. "
-        + "Details: Timed out waiting for resource " + CLUSTER
-        + " from xDS server nodeID: " + NODE_ID;
+    String expectedDescription = "Error retrieving CDS resource " + CLUSTER
+        + " nodeID: " + NODE_ID
+        + ": NOT_FOUND: Timed out waiting for resource " + CLUSTER + " from xDS server";
     Status unavailable = Status.UNAVAILABLE.withDescription(expectedDescription);
     assertPickerStatus(pickerCaptor.getValue(), unavailable);
     assertThat(childBalancers).isEmpty();
@@ -297,6 +439,24 @@ public class CdsLoadBalancer2Test {
   }
 
   @Test
+  public void nonAggregateCluster_addsBackendServiceAttributeAndPickDetailsLabel() {
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(CLUSTER, EDS_CLUSTER));
+    startXdsDepManager();
+
+    FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
+    assertThat(childBalancer.attributes.get(NameResolver.ATTR_BACKEND_SERVICE)).isEqualTo(CLUSTER);
+    childBalancer.deliverSubchannelState(PickResult.withNoResult(), ConnectivityState.READY);
+
+    verify(helper).updateBalancingState(eq(ConnectivityState.READY), pickerCaptor.capture());
+    PickDetailsConsumer detailsConsumer = mock(PickDetailsConsumer.class);
+    PickResult result =
+        pickerCaptor.getValue().pickSubchannel(newPickSubchannelArgs(detailsConsumer));
+
+    assertThat(result.getStatus().isOk()).isTrue();
+    verify(detailsConsumer).addOptionalLabel("grpc.lb.backend_service", CLUSTER);
+  }
+
+  @Test
   public void nonAggregateCluster_resourceRevoked() {
     lbRegistry.register(new PriorityLoadBalancerProvider());
     controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(CLUSTER, EDS_CLUSTER));
@@ -311,8 +471,9 @@ public class CdsLoadBalancer2Test {
     controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of());
 
     assertThat(childBalancer.shutdown).isTrue();
-    String expectedDescription = "Error retrieving CDS resource " + CLUSTER + ": NOT_FOUND. "
-        + "Details: Resource " + CLUSTER + " does not exist nodeID: " + NODE_ID;
+    String expectedDescription = "Error retrieving CDS resource " + CLUSTER
+        + " nodeID: " + NODE_ID
+        + ": NOT_FOUND: Resource " + CLUSTER + " does not exist";
     Status unavailable = Status.UNAVAILABLE.withDescription(expectedDescription);
     verify(helper).updateBalancingState(
         eq(ConnectivityState.TRANSIENT_FAILURE), pickerCaptor.capture());
@@ -340,6 +501,36 @@ public class CdsLoadBalancer2Test {
     assertThat(this.lastXdsConfig.getClusters()).containsKey(clusterName);
     shutdownLoadBalancer();
     assertThat(this.lastXdsConfig.getClusters()).doesNotContainKey(clusterName);
+  }
+
+  @Test
+  public void discoverDynamicCluster_pending_emitsToken() {
+    String clusterName = "cluster2";
+    CdsConfig cdsConfig = new CdsConfig(clusterName, /*dynamic=*/ true);
+    
+    XdsConfig xdsConfig = new XdsConfig(null, null, null, ImmutableMap.of());
+    
+    loadBalancer.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
+        .setAddresses(Collections.emptyList())
+        .setAttributes(Attributes.newBuilder()
+          .set(XdsAttributes.XDS_CONFIG, xdsConfig)
+          .set(
+              XdsAttributes.XDS_CLUSTER_SUBSCRIPT_REGISTRY,
+              new XdsConfig.XdsClusterSubscriptionRegistry() {
+                @Override
+                public XdsConfig.Subscription subscribeToCluster(String clusterName) {
+                  return mock(XdsConfig.Subscription.class);
+                }
+              })
+          .build())
+        .setLoadBalancingPolicyConfig(cdsConfig)
+        .build());
+        
+    verify(helper).updateBalancingState(eq(ConnectivityState.CONNECTING), pickerCaptor.capture());
+    PickResult result = pickerCaptor.getValue().pickSubchannel(mock(PickSubchannelArgs.class));
+    assertThat(result.getDelayType()).isEqualTo("cds_dynamic_discovery");
+    assertThat(result.getDelayReason())
+        .isEqualTo("waiting for CDS resource definition for cluster cluster2");
   }
 
   @Test
@@ -429,6 +620,73 @@ public class CdsLoadBalancer2Test {
   }
 
   @Test
+  public void aggregateCluster_doesNotAddBackendServiceAttributeAndPickDetailsLabelFromRoot() {
+    String cluster1 = "cluster-01.googleapis.com";
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        // CLUSTER (aggr.) -> [cluster1 (EDS)]
+        CLUSTER, Cluster.newBuilder()
+          .setName(CLUSTER)
+          .setClusterType(Cluster.CustomClusterType.newBuilder()
+            .setName("envoy.clusters.aggregate")
+            .setTypedConfig(Any.pack(ClusterConfig.newBuilder()
+                .addClusters(cluster1)
+                .build())))
+          .build(),
+        cluster1, EDS_CLUSTER.toBuilder().setName(cluster1).build()));
+    startXdsDepManager();
+
+    FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
+    assertThat(childBalancer.attributes.get(NameResolver.ATTR_BACKEND_SERVICE)).isNull();
+    childBalancer.deliverSubchannelState(PickResult.withNoResult(), ConnectivityState.READY);
+
+    verify(helper).updateBalancingState(eq(ConnectivityState.READY), pickerCaptor.capture());
+    PickDetailsConsumer detailsConsumer = mock(PickDetailsConsumer.class);
+    PickResult result =
+        pickerCaptor.getValue().pickSubchannel(newPickSubchannelArgs(detailsConsumer));
+
+    assertThat(result.getStatus().isOk()).isTrue();
+    verify(detailsConsumer, never()).addOptionalLabel(eq("grpc.lb.backend_service"), any());
+  }
+
+  @Test
+  public void aggregateCluster_leafAddsBackendServicePickDetailsLabel() {
+    lbRegistry.register(new PriorityLoadBalancerProvider());
+    CdsLoadBalancerProvider cdsLoadBalancerProvider = new CdsLoadBalancerProvider(lbRegistry);
+    lbRegistry.register(cdsLoadBalancerProvider);
+    loadBalancer = (CdsLoadBalancer2) cdsLoadBalancerProvider.newLoadBalancer(helper);
+
+    String cluster1 = "cluster-01.googleapis.com";
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        // CLUSTER (aggr.) -> [cluster1 (EDS)]
+        CLUSTER, Cluster.newBuilder()
+          .setName(CLUSTER)
+          .setClusterType(Cluster.CustomClusterType.newBuilder()
+            .setName("envoy.clusters.aggregate")
+            .setTypedConfig(Any.pack(ClusterConfig.newBuilder()
+                .addClusters(cluster1)
+                .build())))
+          .build(),
+        cluster1, EDS_CLUSTER.toBuilder().setName(cluster1).build()));
+    startXdsDepManager();
+
+    FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
+    ClusterImplConfig clusterImplConfig = (ClusterImplConfig) childBalancer.config;
+    assertThat(clusterImplConfig.cluster).isEqualTo(cluster1);
+    assertThat(childBalancer.attributes.get(NameResolver.ATTR_BACKEND_SERVICE))
+        .isEqualTo(cluster1);
+    childBalancer.deliverSubchannelState(PickResult.withNoResult(), ConnectivityState.READY);
+
+    verify(helper).updateBalancingState(eq(ConnectivityState.READY), pickerCaptor.capture());
+    PickDetailsConsumer detailsConsumer = mock(PickDetailsConsumer.class);
+    PickResult result =
+        pickerCaptor.getValue().pickSubchannel(newPickSubchannelArgs(detailsConsumer));
+
+    assertThat(result.getStatus().isOk()).isTrue();
+    verify(detailsConsumer).addOptionalLabel("grpc.lb.backend_service", cluster1);
+    verify(detailsConsumer, never()).addOptionalLabel("grpc.lb.backend_service", CLUSTER);
+  }
+
+  @Test
   // Both priorities will get tried using real priority LB policy.
   public void discoverAggregateCluster_testChildCdsLbPolicyParsing() {
     lbRegistry.register(new PriorityLoadBalancerProvider());
@@ -461,12 +719,16 @@ public class CdsLoadBalancer2Test {
         .isEqualTo("cluster-01.googleapis.com");
     assertThat(cluster1ImplConfig.edsServiceName)
         .isEqualTo("backend-service-1.googleapis.com");
+    assertThat(childBalancers.get(0).attributes.get(NameResolver.ATTR_BACKEND_SERVICE))
+        .isEqualTo(cluster1);
     ClusterImplConfig cluster2ImplConfig =
         (ClusterImplConfig) childBalancers.get(1).config;
     assertThat(cluster2ImplConfig.cluster)
         .isEqualTo("cluster-02.googleapis.com");
     assertThat(cluster2ImplConfig.edsServiceName)
         .isEqualTo("backend-service-1.googleapis.com");
+    assertThat(childBalancers.get(1).attributes.get(NameResolver.ATTR_BACKEND_SERVICE))
+        .isEqualTo(cluster2);
   }
 
   @Test
@@ -515,9 +777,9 @@ public class CdsLoadBalancer2Test {
 
     verify(helper).updateBalancingState(
         eq(ConnectivityState.TRANSIENT_FAILURE), pickerCaptor.capture());
-    String expectedDescription = "Error retrieving CDS resource " + cluster1 + ": NOT_FOUND. "
-        + "Details: Timed out waiting for resource " + cluster1 + " from xDS server nodeID: "
-        + NODE_ID;
+    String expectedDescription = "Error retrieving CDS resource " + cluster1
+        + " nodeID: " + NODE_ID
+        + ": NOT_FOUND: Timed out waiting for resource " + cluster1 + " from xDS server";
     Status status = Status.UNAVAILABLE.withDescription(expectedDescription);
     assertPickerStatus(pickerCaptor.getValue(), status);
     assertThat(childBalancers).isEmpty();
@@ -576,7 +838,9 @@ public class CdsLoadBalancer2Test {
     startXdsDepManager();
     verify(helper).updateBalancingState(
         eq(ConnectivityState.TRANSIENT_FAILURE), pickerCaptor.capture());
-    PickResult result = pickerCaptor.getValue().pickSubchannel(mock(PickSubchannelArgs.class));
+    PickResult result =
+        pickerCaptor.getValue().pickSubchannel(
+            newPickSubchannelArgs(mock(PickDetailsConsumer.class)));
     Status actualStatus = result.getStatus();
     assertThat(actualStatus.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
     assertThat(actualStatus.getDescription()).contains("Invalid LoadBalancingPolicy");
@@ -604,7 +868,9 @@ public class CdsLoadBalancer2Test {
     startXdsDepManager();
     verify(helper).updateBalancingState(
         eq(ConnectivityState.TRANSIENT_FAILURE), pickerCaptor.capture());
-    PickResult result = pickerCaptor.getValue().pickSubchannel(mock(PickSubchannelArgs.class));
+    PickResult result =
+        pickerCaptor.getValue().pickSubchannel(
+            newPickSubchannelArgs(mock(PickDetailsConsumer.class)));
     Status actualStatus = result.getStatus();
     assertThat(actualStatus.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
     assertThat(actualStatus.getDescription()).contains("Invalid 'minRingSize'");
@@ -637,11 +903,30 @@ public class CdsLoadBalancer2Test {
     fakeClock.forwardTime(10, TimeUnit.MINUTES);
   }
 
+  @Test
+  public void cds_resolutionError_updatesAttemptDelay() {
+    loadBalancer.handleNameResolutionError(
+        Status.UNAVAILABLE.withDescription("cds lookup failed"));
+    verify(helper, atLeastOnce()).updateBalancingState(
+        eq(ConnectivityState.TRANSIENT_FAILURE), pickerCaptor.capture());
+    PickResult pick = pickerCaptor.getValue().pickSubchannel(
+        mock(PickSubchannelArgs.class));
+    assertThat(pick.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(pick.getStatus().getDescription()).contains("cds lookup failed");
+  }
+
   private static void assertPickerStatus(SubchannelPicker picker, Status expectedStatus)  {
-    PickResult result = picker.pickSubchannel(mock(PickSubchannelArgs.class));
+    PickResult result = picker.pickSubchannel(
+        newPickSubchannelArgs(mock(PickDetailsConsumer.class)));
     Status actualStatus = result.getStatus();
     assertThat(actualStatus.getCode()).isEqualTo(expectedStatus.getCode());
     assertThat(actualStatus.getDescription()).isEqualTo(expectedStatus.getDescription());
+  }
+
+  private static PickSubchannelArgs newPickSubchannelArgs(PickDetailsConsumer pickDetailsConsumer) {
+    PickSubchannelArgs args = mock(PickSubchannelArgs.class);
+    when(args.getPickDetailsConsumer()).thenReturn(pickDetailsConsumer);
+    return args;
   }
 
   private final class FakeLoadBalancerProvider extends LoadBalancerProvider {
@@ -659,7 +944,7 @@ public class CdsLoadBalancer2Test {
 
     @Override
     public LoadBalancer newLoadBalancer(Helper helper) {
-      FakeLoadBalancer balancer = new FakeLoadBalancer(policyName);
+      FakeLoadBalancer balancer = new FakeLoadBalancer(policyName, helper);
       childBalancers.add(balancer);
       return balancer;
     }
@@ -691,17 +976,23 @@ public class CdsLoadBalancer2Test {
 
   private final class FakeLoadBalancer extends LoadBalancer {
     private final String name;
+    private final Helper helper;
     private Object config;
+    private Attributes attributes;
+    private List<EquivalentAddressGroup> addresses;
     private Status upstreamError;
     private boolean shutdown;
 
-    FakeLoadBalancer(String name) {
+    FakeLoadBalancer(String name, Helper helper) {
       this.name = name;
+      this.helper = helper;
     }
 
     @Override
     public Status acceptResolvedAddresses(ResolvedAddresses resolvedAddresses) {
       config = resolvedAddresses.getLoadBalancingPolicyConfig();
+      attributes = resolvedAddresses.getAttributes();
+      addresses = resolvedAddresses.getAddresses();
       return Status.OK;
     }
 
@@ -714,6 +1005,16 @@ public class CdsLoadBalancer2Test {
     public void shutdown() {
       shutdown = true;
       childBalancers.remove(this);
+    }
+
+    void deliverSubchannelState(final PickResult result, ConnectivityState state) {
+      SubchannelPicker picker = new SubchannelPicker() {
+        @Override
+        public PickResult pickSubchannel(PickSubchannelArgs args) {
+          return result;
+        }
+      };
+      helper.updateBalancingState(state, picker);
     }
   }
 }

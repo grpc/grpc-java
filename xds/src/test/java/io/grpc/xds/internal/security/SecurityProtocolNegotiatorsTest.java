@@ -38,6 +38,7 @@ import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.CommonTlsContext;
 import io.grpc.Attributes;
 import io.grpc.ChannelLogger;
 import io.grpc.ChannelLogger.ChannelLogLevel;
+import io.grpc.InternalEquivalentAddressGroup;
 import io.grpc.internal.FakeClock;
 import io.grpc.internal.TestUtils.NoopChannelLogger;
 import io.grpc.netty.GrpcHttp2ConnectionHandler;
@@ -50,7 +51,6 @@ import io.grpc.xds.EnvoyServerProtoData.UpstreamTlsContext;
 import io.grpc.xds.TlsContextManager;
 import io.grpc.xds.client.Bootstrapper;
 import io.grpc.xds.client.CommonBootstrapperTestUtils;
-import io.grpc.xds.internal.XdsInternalAttributes;
 import io.grpc.xds.internal.security.SecurityProtocolNegotiators.ClientSecurityHandler;
 import io.grpc.xds.internal.security.SecurityProtocolNegotiators.ClientSecurityProtocolNegotiator;
 import io.grpc.xds.internal.security.certprovider.CommonCertProviderTestUtils;
@@ -165,7 +165,7 @@ public class SecurityProtocolNegotiatorsTest {
             Attributes.newBuilder()
                 .set(SecurityProtocolNegotiators.ATTR_SSL_CONTEXT_PROVIDER_SUPPLIER,
                     new SslContextProviderSupplier(upstreamTlsContext, mockTlsContextManager))
-                .set(XdsInternalAttributes.ATTR_ADDRESS_NAME, FAKE_AUTHORITY)
+                .set(InternalEquivalentAddressGroup.ATTR_ADDRESS_NAME, FAKE_AUTHORITY)
                 .build());
     ChannelHandler newHandler = pn.newHandler(mockHandler);
     assertThat(newHandler).isNotNull();
@@ -209,7 +209,7 @@ public class SecurityProtocolNegotiatorsTest {
           protected void onException(Throwable throwable) {
             future.set(throwable);
           }
-        }, false);
+        }, true);
     assertThat(executor.runDueTasks()).isEqualTo(1);
     channel.runPendingTasks();
     Object fromFuture = future.get(2, TimeUnit.SECONDS);
@@ -356,7 +356,7 @@ public class SecurityProtocolNegotiatorsTest {
           protected void onException(Throwable throwable) {
             future.set(throwable);
           }
-        }, false);
+        }, true);
     channel.runPendingTasks(); // need this for tasks to execute on eventLoop
     assertThat(executor.runDueTasks()).isEqualTo(1);
     Object fromFuture = future.get(2, TimeUnit.SECONDS);
@@ -493,7 +493,7 @@ public class SecurityProtocolNegotiatorsTest {
           protected void onException(Throwable throwable) {
             future.set(throwable);
           }
-        }, false);
+        }, true);
     executor.runDueTasks();
     channel.runPendingTasks(); // need this for tasks to execute on eventLoop
     Object fromFuture = future.get(5, TimeUnit.SECONDS);

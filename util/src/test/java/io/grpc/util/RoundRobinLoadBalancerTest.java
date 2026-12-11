@@ -86,7 +86,9 @@ import org.mockito.junit.MockitoRule;
 public class RoundRobinLoadBalancerTest {
   private static final Attributes.Key<String> MAJOR_KEY = Attributes.Key.create("major-key");
   private static final SubchannelPicker EMPTY_PICKER =
-      new FixedResultPicker(PickResult.withNoResult());
+      new FixedResultPicker(
+          PickResult.withNoResult("connecting",
+              "round_robin connecting: TCP/TLS handshake in progress to child balancers"));
 
   @Rule public final MockitoRule mocks = MockitoJUnit.rule();
 
@@ -253,7 +255,11 @@ public class RoundRobinLoadBalancerTest {
     assertThat(pickerCaptor.getValue().pickSubchannel(mockArgs).getStatus()).isEqualTo(error);
 
     deliverSubchannelState(subchannel, ConnectivityStateInfo.forNonError(IDLE));
-    inOrder.verify(mockHelper).refreshNameResolution();
+    if (PickFirstLoadBalancerProvider.isEnabledNewPickFirst()) {
+      inOrder.verify(mockHelper, never()).refreshNameResolution();
+    } else {
+      inOrder.verify(mockHelper).refreshNameResolution();
+    }
     inOrder.verify(mockHelper, never())
         .updateBalancingState(eq(TRANSIENT_FAILURE), any(SubchannelPicker.class));
 
@@ -574,6 +580,16 @@ public class RoundRobinLoadBalancerTest {
 
   private void deliverSubchannelState(Subchannel subchannel, ConnectivityStateInfo newState) {
     testHelperInst.deliverSubchannelState(subchannel, newState);
+  }
+
+  @Test
+  public void roundRobin_delayAttributes() {
+    acceptAddresses(servers, affinity);
+    verify(mockHelper, atLeastOnce())
+        .updateBalancingState(eq(CONNECTING), pickerCaptor.capture());
+    PickResult res = pickerCaptor.getValue().pickSubchannel(mockArgs);
+    assertThat(res.getDelayType()).isEqualTo("connecting");
+    assertThat(res.getDelayReason()).contains("TCP/TLS handshake in progress");
   }
 
   private static class FakeSocketAddress extends SocketAddress {

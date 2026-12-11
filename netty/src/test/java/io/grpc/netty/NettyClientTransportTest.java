@@ -56,6 +56,7 @@ import io.grpc.InternalChannelz;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.MethodDescriptor.Marshaller;
+import io.grpc.MetricRecorder;
 import io.grpc.ServerStreamTracer;
 import io.grpc.Status;
 import io.grpc.Status.Code;
@@ -89,14 +90,14 @@ import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.ChannelPromise;
-import io.netty.channel.DefaultEventLoopGroup;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.ReflectiveChannelFactory;
 import io.netty.channel.local.LocalChannel;
-import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannelConfig;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
+import io.netty.handler.codec.http2.Http2Connection;
+import io.netty.handler.codec.http2.Http2Exception;
 import io.netty.handler.codec.http2.StreamBufferingEncoder;
 import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.ssl.SslContext;
@@ -161,7 +162,8 @@ public class NettyClientTransportTest {
   private final List<NettyClientTransport> transports = new ArrayList<>();
   private final LinkedBlockingQueue<Attributes> serverTransportAttributesList =
       new LinkedBlockingQueue<>();
-  private final NioEventLoopGroup group = new NioEventLoopGroup(1);
+  @SuppressWarnings("deprecation") // Wait a bit before migrating to the Netty 4.2 API
+  private final EventLoopGroup group = new io.netty.channel.nio.NioEventLoopGroup(1);
   private final EchoServerListener serverListener = new EchoServerListener();
   private final InternalChannelz channelz = new InternalChannelz();
   private Runnable tooManyPingsRunnable = new Runnable() {
@@ -221,6 +223,111 @@ public class NettyClientTransportTest {
     assertEquals(GrpcUtil.getGrpcUserAgent("netty", null), headers.get(USER_AGENT_KEY));
   }
 
+  /**
+   * The server responds and closes the call before it has read the whole request, and then stops
+   * returning flow-control window. The client has already half-closed, so its END_STREAM frame is
+   * stuck in Netty's remote flow controller and can never be written. The client must reset the
+   * stream; otherwise the HTTP/2 stream stays open in the connection forever and keeps the whole
+   * call reachable.
+   */
+  @Test
+  public void earlyServerResponseBlockedEndOfStreamShouldNotLeakHttp2Stream() throws Exception {
+    // A server that answers every call immediately. It never requests any of the request stream,
+    // so it never returns window.
+    startServer(
+        new ServerListener() {
+          @Override
+          public ServerTransportListener transportCreated(ServerTransport transport) {
+            return new ServerTransportListener() {
+              @Override
+              public void streamCreated(ServerStream stream, String method, Metadata headers) {
+                stream.setListener(
+                    new ServerStreamListener() {
+                      @Override
+                      public void messagesAvailable(MessageProducer producer) {}
+
+                      @Override
+                      public void onReady() {}
+
+                      @Override
+                      public void halfClosed() {}
+
+                      @Override
+                      public void closed(Status status) {}
+
+                      @Override
+                      public void triggerEvent(Object event) {}
+                    });
+                stream.writeHeaders(new Metadata(), false);
+                stream.writeMessage(new ByteArrayInputStream(Rpc.MESSAGE.getBytes(UTF_8)));
+                stream.flush();
+                stream.close(Status.OK, new Metadata());
+              }
+
+              @Override
+              public Attributes transportReady(Attributes transportAttrs) {
+                return transportAttrs;
+              }
+
+              @Override
+              public void transportTerminated() {}
+            };
+          }
+
+          @Override
+          public void serverShutdown() {}
+        });
+    NettyClientTransport transport = newTransport(newNegotiator());
+    callMeMaybe(transport.start(clientTransportListener));
+
+    ClientStream stream =
+        transport.newStream(
+            Rpc.METHOD,
+            new Metadata(),
+            CallOptions.DEFAULT,
+            new ClientStreamTracer[] {new ClientStreamTracer() {}});
+    TestClientStreamListener listener = new TestClientStreamListener();
+    stream.start(listener);
+    stream.request(1);
+    // Larger than the initial stream window, so the tail of the request stays queued in Netty's
+    // remote flow controller.
+    stream.writeMessage(new ByteArrayInputStream(new byte[2 * DEFAULT_WINDOW_SIZE]));
+    stream.flush();
+    // Half-close while that tail is still queued, so END_STREAM is queued behind it. The server
+    // needs a round trip to answer, so this always happens before its trailers arrive.
+    stream.halfClose();
+
+    listener.responseFuture.get(10, TimeUnit.SECONDS);
+    listener.closedFuture.get(10, TimeUnit.SECONDS);
+
+    assertThat(activeStreams(transport)).isEmpty();
+  }
+
+  /** Describes the HTTP/2 streams still open in the client's connection. */
+  private static List<String> activeStreams(NettyClientTransport transport) throws Exception {
+    NettyClientHandler handler = transport.channel().pipeline().get(NettyClientHandler.class);
+    return transport
+        .channel()
+        .eventLoop()
+        .submit(
+            () -> {
+              List<String> descriptions = new ArrayList<>();
+              Http2Connection connection = handler.connection();
+              connection.forEachActiveStream(
+                  stream -> {
+                    descriptions.add(
+                        String.format(
+                            "stream %d is %s with remote flow control window %d",
+                            stream.id(),
+                            stream.state(),
+                            connection.remote().flowController().windowSize(stream)));
+                    return true;
+                  });
+              return descriptions;
+            })
+        .get(10, TimeUnit.SECONDS);
+  }
+
   @Test
   public void setSoLingerChannelOption() throws IOException, GeneralSecurityException {
     startServer();
@@ -228,30 +335,32 @@ public class NettyClientTransportTest {
     // set SO_LINGER option
     int soLinger = 123;
     channelOptions.put(ChannelOption.SO_LINGER, soLinger);
-    NettyClientTransport transport =
-        new NettyClientTransport(
-            address,
-            new ReflectiveChannelFactory<>(NioSocketChannel.class),
-            channelOptions,
-            group,
-            newNegotiator(),
-            false,
-            DEFAULT_WINDOW_SIZE,
-            DEFAULT_MAX_MESSAGE_SIZE,
-            GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE,
-            GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE,
-            KEEPALIVE_TIME_NANOS_DISABLED,
-            1L,
-            false,
-            authority,
-            null /* user agent */,
-            tooManyPingsRunnable,
-            new TransportTracer(),
-            Attributes.EMPTY,
-            new SocketPicker(),
-            new FakeChannelLogger(),
-            false,
-            Ticker.systemTicker());
+    NettyClientTransport transport = new NettyClientTransport(
+        address,
+        new ReflectiveChannelFactory<>(NioSocketChannel.class),
+        channelOptions,
+        group,
+        newNegotiator(),
+        false,
+        DEFAULT_WINDOW_SIZE,
+        Collections.<AsciiString>emptySet(),
+        DEFAULT_MAX_MESSAGE_SIZE,
+        GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE,
+        GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE,
+        KEEPALIVE_TIME_NANOS_DISABLED,
+        1L,
+        false,
+        authority,
+        null /* user agent */,
+        tooManyPingsRunnable,
+        new TransportTracer(),
+        Attributes.EMPTY,
+        new SocketPicker(),
+        new FakeChannelLogger(),
+        false,
+        new MetricRecorder() {
+        },
+        Ticker.systemTicker());
     transports.add(transport);
     callMeMaybe(transport.start(clientTransportListener));
 
@@ -503,30 +612,32 @@ public class NettyClientTransportTest {
   public void failingToConstructChannelShouldFailGracefully() throws Exception {
     address = TestUtils.testServerAddress(new InetSocketAddress(12345));
     authority = GrpcUtil.authorityFromHostAndPort(address.getHostString(), address.getPort());
-    NettyClientTransport transport =
-        new NettyClientTransport(
-            address,
-            new ReflectiveChannelFactory<>(CantConstructChannel.class),
-            new HashMap<ChannelOption<?>, Object>(),
-            group,
-            newNegotiator(),
-            false,
-            DEFAULT_WINDOW_SIZE,
-            DEFAULT_MAX_MESSAGE_SIZE,
-            GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE,
-            GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE,
-            KEEPALIVE_TIME_NANOS_DISABLED,
-            1,
-            false,
-            authority,
-            null,
-            tooManyPingsRunnable,
-            new TransportTracer(),
-            Attributes.EMPTY,
-            new SocketPicker(),
-            new FakeChannelLogger(),
-            false,
-            Ticker.systemTicker());
+    NettyClientTransport transport = new NettyClientTransport(
+        address,
+        new ReflectiveChannelFactory<>(CantConstructChannel.class),
+        new HashMap<ChannelOption<?>, Object>(),
+        group,
+        newNegotiator(),
+        false,
+        DEFAULT_WINDOW_SIZE,
+        Collections.<AsciiString>emptySet(),
+        DEFAULT_MAX_MESSAGE_SIZE,
+        GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE,
+        GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE,
+        KEEPALIVE_TIME_NANOS_DISABLED,
+        1,
+        false,
+        authority,
+        null,
+        tooManyPingsRunnable,
+        new TransportTracer(),
+        Attributes.EMPTY,
+        new SocketPicker(),
+        new FakeChannelLogger(),
+        false,
+        new MetricRecorder() {
+        },
+        Ticker.systemTicker());
     transports.add(transport);
 
     // Should not throw
@@ -587,7 +698,8 @@ public class NettyClientTransportTest {
   @Test
   public void channelFactoryShouldNNotSetSocketOptionKeepAlive() throws Exception {
     startServer();
-    DefaultEventLoopGroup group = new DefaultEventLoopGroup(1);
+    @SuppressWarnings("deprecation") // Wait a bit before migrating to the Netty 4.2 API
+    EventLoopGroup group = new io.netty.channel.DefaultEventLoopGroup(1);
     try {
       NettyClientTransport transport = newTransport(newNegotiator(),
           DEFAULT_MAX_MESSAGE_SIZE, GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE, "testUserAgent", true,
@@ -607,8 +719,12 @@ public class NettyClientTransportTest {
   public void maxHeaderListSizeShouldBeEnforcedOnClient() throws Exception {
     startServer();
 
+    // We want the header list size limit to be half-way close to the RPC's header size, otherwise
+    // Netty will kill the connection instead of just the stream. While we can kill the connection,
+    // we want to make sure there's a more graceful failure first. We don't want a cliff where if an
+    // app adds one byte suddenly RPCs kill the connection.
     NettyClientTransport transport =
-        newTransport(newNegotiator(), DEFAULT_MAX_MESSAGE_SIZE, 1, null, true);
+        newTransport(newNegotiator(), DEFAULT_MAX_MESSAGE_SIZE, 75, null, true);
     callMeMaybe(transport.start(clientTransportListener));
     verify(clientTransportListener, timeout(5000)).transportReady();
 
@@ -618,11 +734,17 @@ public class NettyClientTransportTest {
       fail("The stream should have been failed due to client received header exceeds header list"
           + " size limit!");
     } catch (Exception e) {
-      Throwable rootCause = getRootCause(e);
-      Status status = ((StatusException) rootCause).getStatus();
+      Status status = ((StatusException) e.getCause()).getStatus();
       assertEquals(Status.Code.INTERNAL, status.getCode());
-      assertEquals("RST_STREAM closed stream. HTTP/2 error code: PROTOCOL_ERROR",
-          status.getDescription());
+      if (status.getCause() instanceof Http2Exception.StreamException) {
+        // Netty 4.1.135+ stream-level error that is generated by the client.
+        assertThat(status.getCause()).hasMessageThat()
+            .contains("Header size exceeded max allowed size");
+      } else {
+        // Older Netty failed the stream on the the server-side.
+        assertEquals("RST_STREAM closed stream. HTTP/2 error code: PROTOCOL_ERROR",
+            status.getDescription());
+      }
     }
   }
 
@@ -989,7 +1111,7 @@ public class NettyClientTransportTest {
 
       new Rpc(transport, new Metadata(), "foo.test.google.fr").waitForResponse();
     } finally {
-      NettyClientHandler.enablePerRpcAuthorityCheck = false;;
+      NettyClientHandler.enablePerRpcAuthorityCheck = false;
     }
   }
 
@@ -1012,7 +1134,7 @@ public class NettyClientTransportTest {
 
       new Rpc(transport, new Metadata(), "foo.test.google.fr:12345").waitForResponse();
     } finally {
-      NettyClientHandler.enablePerRpcAuthorityCheck = false;;
+      NettyClientHandler.enablePerRpcAuthorityCheck = false;
     }
   }
 
@@ -1046,7 +1168,7 @@ public class NettyClientTransportTest {
           "No subject alternative names matching IP address 2001:db8:3333:4444:5555:6666:1.2.3.4 "
               + "found");
     } finally {
-      NettyClientHandler.enablePerRpcAuthorityCheck = false;;
+      NettyClientHandler.enablePerRpcAuthorityCheck = false;
     }
   }
 
@@ -1125,30 +1247,32 @@ public class NettyClientTransportTest {
     if (!enableKeepAlive) {
       keepAliveTimeNano = KEEPALIVE_TIME_NANOS_DISABLED;
     }
-    NettyClientTransport transport =
-        new NettyClientTransport(
-            address,
-            channelFactory,
-            new HashMap<ChannelOption<?>, Object>(),
-            group,
-            negotiator,
-            false,
-            DEFAULT_WINDOW_SIZE,
-            maxMsgSize,
-            maxHeaderListSize,
-            maxHeaderListSize,
-            keepAliveTimeNano,
-            keepAliveTimeoutNano,
-            false,
-            authority,
-            userAgent,
-            tooManyPingsRunnable,
-            new TransportTracer(),
-            eagAttributes,
-            new SocketPicker(),
-            new FakeChannelLogger(),
-            false,
-            Ticker.systemTicker());
+    NettyClientTransport transport = new NettyClientTransport(
+        address,
+        channelFactory,
+        new HashMap<ChannelOption<?>, Object>(),
+        group,
+        negotiator,
+        false,
+        DEFAULT_WINDOW_SIZE,
+        Collections.<AsciiString>emptySet(),
+        maxMsgSize,
+        maxHeaderListSize,
+        maxHeaderListSize,
+        keepAliveTimeNano,
+        keepAliveTimeoutNano,
+        false,
+        authority,
+        userAgent,
+        tooManyPingsRunnable,
+        new TransportTracer(),
+        eagAttributes,
+        new SocketPicker(),
+        new FakeChannelLogger(),
+        false,
+        new MetricRecorder() {
+        },
+        Ticker.systemTicker());
     transports.add(transport);
     return transport;
   }
@@ -1167,35 +1291,36 @@ public class NettyClientTransportTest {
 
   private void startServer(int maxStreamsPerConnection, int maxHeaderListSize,
       ServerListener serverListener) throws IOException {
-    server =
-        new NettyServer(
-            TestUtils.testServerAddresses(new InetSocketAddress(0)),
-            new ReflectiveChannelFactory<>(NioServerSocketChannel.class),
-            new HashMap<ChannelOption<?>, Object>(),
-            new HashMap<ChannelOption<?>, Object>(),
-            new FixedObjectPool<>(group),
-            new FixedObjectPool<>(group),
-            false,
-            negotiator,
-            Collections.<ServerStreamTracer.Factory>emptyList(),
-            TransportTracer.getDefaultFactory(),
-            maxStreamsPerConnection,
-            false,
-            DEFAULT_WINDOW_SIZE,
-            DEFAULT_MAX_MESSAGE_SIZE,
-            maxHeaderListSize,
-            maxHeaderListSize,
-            DEFAULT_SERVER_KEEPALIVE_TIME_NANOS,
-            DEFAULT_SERVER_KEEPALIVE_TIMEOUT_NANOS,
-            MAX_CONNECTION_IDLE_NANOS_DISABLED,
-            MAX_CONNECTION_AGE_NANOS_DISABLED,
-            MAX_CONNECTION_AGE_GRACE_NANOS_INFINITE,
-            true,
-            0,
-            MAX_RST_COUNT_DISABLED,
-            0,
-            Attributes.EMPTY,
-            channelz);
+    server = new NettyServer(
+        TestUtils.testServerAddresses(new InetSocketAddress(0)),
+        new ReflectiveChannelFactory<>(NioServerSocketChannel.class),
+        new HashMap<ChannelOption<?>, Object>(),
+        new HashMap<ChannelOption<?>, Object>(),
+        new FixedObjectPool<>(group),
+        new FixedObjectPool<>(group),
+        false,
+        negotiator,
+        Collections.<ServerStreamTracer.Factory>emptyList(),
+        TransportTracer.getDefaultFactory(),
+        maxStreamsPerConnection,
+        false,
+        DEFAULT_WINDOW_SIZE,
+        Collections.<AsciiString>emptySet(),
+        DEFAULT_MAX_MESSAGE_SIZE,
+        maxHeaderListSize,
+        maxHeaderListSize,
+        DEFAULT_SERVER_KEEPALIVE_TIME_NANOS,
+        DEFAULT_SERVER_KEEPALIVE_TIMEOUT_NANOS,
+        MAX_CONNECTION_IDLE_NANOS_DISABLED,
+        MAX_CONNECTION_AGE_NANOS_DISABLED,
+        MAX_CONNECTION_AGE_GRACE_NANOS_INFINITE,
+        true,
+        0,
+        MAX_RST_COUNT_DISABLED,
+        0,
+        Attributes.EMPTY,
+        channelz,
+        new MetricRecorder() {});
     server.start(serverListener);
     address = TestUtils.testServerAddress((InetSocketAddress) server.getListenSocketAddress());
     authority = GrpcUtil.authorityFromHostAndPort(address.getHostString(), address.getPort());
@@ -1327,6 +1452,10 @@ public class NettyClientTransportTest {
 
     @Override
     public void closed(Status status) {
+    }
+
+    @Override
+    public void triggerEvent(Object event) {
     }
   }
 
