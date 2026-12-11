@@ -193,7 +193,7 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
               ctx.fireExceptionCaught(future.cause());
               return;
             }
-            if (ctx.isRemoved() || !ctx.channel().isActive()) {
+            if (ctx.isRemoved()) {
               semaphoreRelease();
               return;
             }
