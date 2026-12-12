@@ -90,7 +90,7 @@ public final class NettyChannelBuilder extends ForwardingChannelBuilder2<NettyCh
   private static final long AS_LARGE_AS_INFINITE = TimeUnit.DAYS.toNanos(1000L);
 
   private static final ChannelFactory<? extends Channel> DEFAULT_CHANNEL_FACTORY =
-      new ReflectiveChannelFactory<>(Utils.DEFAULT_CLIENT_CHANNEL_TYPE);
+      Utils.DEFAULT_CLIENT_CHANNEL_FACTORY;
   private static final ObjectPool<? extends EventLoopGroup> DEFAULT_EVENT_LOOP_GROUP_POOL =
       SharedResourcePool.forResource(Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP);
 
