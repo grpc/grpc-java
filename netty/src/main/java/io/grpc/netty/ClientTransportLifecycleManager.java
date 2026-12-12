@@ -21,6 +21,9 @@ import io.grpc.Attributes;
 import io.grpc.Status;
 import io.grpc.internal.DisconnectError;
 import io.grpc.internal.ManagedClientTransport;
+import io.grpc.internal.SimpleDisconnectError;
+import io.netty.handler.codec.http2.StreamBufferingEncoder.Http2ChannelClosedException;
+import java.nio.channels.ClosedChannelException;
 
 /** Maintainer of transport lifecycle status. */
 final class ClientTransportLifecycleManager {
@@ -30,6 +33,8 @@ final class ClientTransportLifecycleManager {
   private boolean transportInUse;
   /** null iff !transportShutdown. */
   private Status shutdownStatus;
+  /** The DisconnectError that produced shutdownStatus. Valid iff shutdownStatus != null. */
+  private DisconnectError shutdownDisconnectError;
   /** null iff !transportShutdown. */
   private boolean transportTerminated;
 
@@ -69,9 +74,29 @@ final class ClientTransportLifecycleManager {
   public boolean notifyShutdown(Status s, DisconnectError disconnectError) {
     notifyGracefulShutdown(s, disconnectError);
     if (shutdownStatus != null) {
+      // A self-initiated shutdown (e.g. parent channel/subchannel shutdown) only reflects the
+      // caller's intent, not the actual reason the transport went away. If the transport then
+      // dies for a real, independent reason (network reset, socket error, GOAWAY, etc.), surface
+      // that reason instead so open RPCs don't fail with a misleading "shutdown invoked" status.
+      // A later status is only treated as the "real" reason when it carries an actual diagnostic
+      // cause: statuses without one (e.g. "Transport closed for unknown reason", or routine
+      // closure artifacts like ClosedChannelException/Http2ChannelClosedException) are themselves
+      // just side effects of the shutdown completing, not independent evidence of a failure.
+      boolean wasSelfInitiated =
+          shutdownDisconnectError == SimpleDisconnectError.SUBCHANNEL_SHUTDOWN;
+      boolean hasDiagnosticCause = s.getCause() != null
+          && !(s.getCause() instanceof ClosedChannelException)
+          && !(s.getCause() instanceof Http2ChannelClosedException);
+      if (wasSelfInitiated
+          && disconnectError != SimpleDisconnectError.SUBCHANNEL_SHUTDOWN
+          && hasDiagnosticCause) {
+        shutdownStatus = s;
+        shutdownDisconnectError = disconnectError;
+      }
       return false;
     }
     shutdownStatus = s;
+    shutdownDisconnectError = disconnectError;
     return true;
   }
 
