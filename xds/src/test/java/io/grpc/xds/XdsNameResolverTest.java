@@ -23,6 +23,7 @@ import static io.grpc.xds.FaultFilter.HEADER_ABORT_HTTP_STATUS_KEY;
 import static io.grpc.xds.FaultFilter.HEADER_ABORT_PERCENTAGE_KEY;
 import static io.grpc.xds.FaultFilter.HEADER_DELAY_KEY;
 import static io.grpc.xds.FaultFilter.HEADER_DELAY_PERCENTAGE_KEY;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -75,6 +76,7 @@ import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.Status.Code;
 import io.grpc.StatusOr;
+import io.grpc.StatusRuntimeException;
 import io.grpc.SynchronizationContext;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
@@ -823,6 +825,18 @@ public class XdsNameResolverTest {
   }
 
   @Test
+  public void resolved_configReused() {
+    InternalConfigSelector selector = resolveToClusters();
+    Result first = selector.selectConfig(
+        newPickSubchannelArgs(call1.methodDescriptor, new Metadata(), CallOptions.DEFAULT));
+    Result second = selector.selectConfig(
+        newPickSubchannelArgs(call1.methodDescriptor, new Metadata(), CallOptions.DEFAULT));
+    assertThat(first.getStatus().isOk()).isTrue();
+    assertThat(second.getStatus().isOk()).isTrue();
+    assertThat(second.getConfig()).isSameInstanceAs(first.getConfig());
+  }
+
+  @Test
   public void resolved_simpleCallFailedToRoute_noMatchingRoute() {
     InternalConfigSelector configSelector = resolveToClusters();
     CallInfo call = new CallInfo("FooService", "barMethod");
@@ -945,6 +959,87 @@ public class XdsNameResolverTest {
 
     assertThat(hash2).isEqualTo(hash1);
     assertThat(hash3).isNotEqualTo(hash1);
+  }
+
+  @Test
+  public void resolved_rpcHashingByHeader_mixedCaseContentType() {
+    when(mockRandom.nextLong()).thenReturn(123L);
+    resolver.start(mockListener);
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+    xdsClient.deliverLdsUpdate(
+        Collections.singletonList(
+            Route.forAction(
+                RouteMatch.withPathExactOnly(
+                    "/" + TestMethodDescriptors.voidMethod().getFullMethodName()),
+                RouteAction.forCluster(
+                    cluster1,
+                    Collections.singletonList(
+                        HashPolicy.forHeader(false, "content-type", null, null)),
+                    null,
+                    null,
+                    false),
+                ImmutableMap.of())));
+    verify(mockListener).onResult2(resolutionResultCaptor.capture());
+    InternalConfigSelector configSelector =
+        resolutionResultCaptor.getValue().getAttributes().get(InternalConfigSelector.KEY);
+
+    startNewCall(TestMethodDescriptors.voidMethod(), configSelector,
+        Collections.emptyMap(), CallOptions.DEFAULT);
+    long lowerCaseHash = testCall.callOptions.getOption(XdsNameResolver.RPC_HASH_KEY);
+
+    xdsClient.deliverLdsUpdate(
+        Collections.singletonList(
+            Route.forAction(
+                RouteMatch.withPathExactOnly(
+                    "/" + TestMethodDescriptors.voidMethod().getFullMethodName()),
+                RouteAction.forCluster(
+                    cluster1,
+                    Collections.singletonList(
+                        HashPolicy.forHeader(false, "Content-Type", null, null)),
+                    null,
+                    null,
+                    false),
+                ImmutableMap.of())));
+    startNewCall(TestMethodDescriptors.voidMethod(), configSelector,
+        Collections.emptyMap(), CallOptions.DEFAULT);
+    long mixedCaseHash = testCall.callOptions.getOption(XdsNameResolver.RPC_HASH_KEY);
+
+    assertThat(mixedCaseHash).isEqualTo(lowerCaseHash);
+    assertThat(mixedCaseHash).isNotEqualTo(123L);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void resolved_rpcHashingByHeader_mixedCaseBinaryHeader() {
+    when(mockRandom.nextLong()).thenReturn(123L);
+    resolver.start(mockListener);
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+    xdsClient.deliverLdsUpdate(
+        Collections.singletonList(
+            Route.forAction(
+                RouteMatch.withPathExactOnly(
+                    "/" + TestMethodDescriptors.voidMethod().getFullMethodName()),
+                RouteAction.forCluster(
+                    cluster1,
+                    Collections.singletonList(
+                        HashPolicy.forHeader(false, "Custom-BIN", null, null)),
+                    null,
+                    null,
+                    false),
+                ImmutableMap.of())));
+    verify(mockListener).onResult2(resolutionResultCaptor.capture());
+    InternalConfigSelector configSelector =
+        resolutionResultCaptor.getValue().getAttributes().get(InternalConfigSelector.KEY);
+
+    Metadata metadata = new Metadata();
+    metadata.put(Metadata.Key.of("custom-bin", Metadata.BINARY_BYTE_MARSHALLER), new byte[] {1, 2});
+    Result result = configSelector.selectConfig(
+        newPickSubchannelArgs(TestMethodDescriptors.voidMethod(), metadata, CallOptions.DEFAULT));
+    ClientCall<Void, Void> call = ClientInterceptors.intercept(channel, result.getInterceptor())
+        .newCall(TestMethodDescriptors.voidMethod(), CallOptions.DEFAULT);
+    call.start(mock(ClientCall.Listener.class), metadata);
+
+    assertThat(testCall.callOptions.getOption(XdsNameResolver.RPC_HASH_KEY)).isEqualTo(123L);
   }
 
   @Test
@@ -3227,6 +3322,10 @@ public class XdsNameResolverTest {
       ClientCall.Listener<String> listener = mock(ClientCall.Listener.class);
       call.start(listener, new Metadata());
       call.sendMessage("World");
+      // Subsequent sendMessage and halfClose after internal sendMessage cancellation are no-ops
+      // and must not throw IllegalStateException.
+      call.sendMessage("World2");
+      call.halfClose();
 
       ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
       verify(listener).onClose(statusCaptor.capture(), any(Metadata.class));
@@ -3235,6 +3334,82 @@ public class XdsNameResolverTest {
       assertThat(status.getDescription())
           .isEqualTo("Failed to read message for raw message interceptor");
       assertThat(status.getCause()).isSameInstanceAs(ioException);
+
+      // Verify ClientCalls.blockingUnaryCall (which calls sendMessage followed by halfClose)
+      // surfaces StatusRuntimeException(CANCELLED) rather than IllegalStateException.
+      StatusRuntimeException sre = assertThrows(
+          StatusRuntimeException.class,
+          () -> ClientCalls.blockingUnaryCall(
+              interceptedChannel, failingRequestMethod, CallOptions.DEFAULT, "World"));
+      assertThat(sre.getStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
+      assertThat(sre.getStatus().getDescription())
+          .isEqualTo("Failed to read message for raw message interceptor");
+      assertThat(sre.getStatus().getCause()).isSameInstanceAs(ioException);
+
+      // Verify explicit application cancellation still causes subsequent sendMessage and halfClose
+      // to throw IllegalStateException.
+      ClientCall<String, String> explicitlyCancelledCall =
+          interceptedChannel.newCall(failingRequestMethod, CallOptions.DEFAULT);
+      @SuppressWarnings("unchecked")
+      ClientCall.Listener<String> explicitCancelListener = mock(ClientCall.Listener.class);
+      explicitlyCancelledCall.start(explicitCancelListener, new Metadata());
+      explicitlyCancelledCall.cancel("Application cancelled", null);
+      assertThrows(
+          IllegalStateException.class, () -> explicitlyCancelledCall.sendMessage("World"));
+      assertThrows(IllegalStateException.class, explicitlyCancelledCall::halfClose);
+    }
+  }
+
+  @Test
+  public void rawMessageClientInterceptor_explicitCancel_throwsIllegalStateException()
+      throws Exception {
+    String serverName = InProcessServerBuilder.generateName();
+    ServerServiceDefinition serviceDef = ServerServiceDefinition.builder("test.TestService")
+        .addMethod(METHOD_SAY_HELLO, new ServerCallHandler<String, String>() {
+          @Override
+          public ServerCall.Listener<String> startCall(
+              ServerCall<String, String> call, Metadata headers) {
+            call.request(1);
+            return new ServerCall.Listener<String>() {};
+          }
+        }).build();
+    grpcCleanup.register(InProcessServerBuilder.forName(serverName)
+        .directExecutor()
+        .addService(serviceDef)
+        .build()
+        .start());
+
+    boolean[][] modes = new boolean[][] {{true, true}, {true, false}, {false, true}};
+    for (boolean[] mode : modes) {
+      Channel interceptedChannel = grpcCleanup.register(InProcessChannelBuilder.forName(serverName)
+          .directExecutor()
+          .intercept(new XdsNameResolver.RawMessageClientInterceptor(mode[0], mode[1]))
+          .build());
+
+      // cancel() before start() must cause start() to throw IllegalStateException.
+      ClientCall<String, String> cancelledBeforeStart =
+          interceptedChannel.newCall(METHOD_SAY_HELLO, CallOptions.DEFAULT);
+      cancelledBeforeStart.cancel("Cancelled before start", null);
+      @SuppressWarnings("unchecked")
+      ClientCall.Listener<String> listener1 = mock(ClientCall.Listener.class);
+      IllegalStateException startEx = assertThrows(
+          IllegalStateException.class,
+          () -> cancelledBeforeStart.start(listener1, new Metadata()));
+      assertThat(startEx).hasMessageThat().isEqualTo("call was cancelled");
+
+      // cancel() after start() must cause sendMessage() and halfClose() to throw.
+      ClientCall<String, String> cancelledAfterStart =
+          interceptedChannel.newCall(METHOD_SAY_HELLO, CallOptions.DEFAULT);
+      @SuppressWarnings("unchecked")
+      ClientCall.Listener<String> listener2 = mock(ClientCall.Listener.class);
+      cancelledAfterStart.start(listener2, new Metadata());
+      cancelledAfterStart.cancel("Cancelled after start", null);
+      IllegalStateException sendEx = assertThrows(
+          IllegalStateException.class, () -> cancelledAfterStart.sendMessage("World"));
+      assertThat(sendEx).hasMessageThat().isEqualTo("call was cancelled");
+      IllegalStateException halfCloseEx = assertThrows(
+          IllegalStateException.class, cancelledAfterStart::halfClose);
+      assertThat(halfCloseEx).hasMessageThat().isEqualTo("call was cancelled");
     }
   }
 

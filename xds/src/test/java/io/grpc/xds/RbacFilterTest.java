@@ -228,6 +228,68 @@ public class RbacFilterTest {
   }
 
   @Test
+  public void headerParser_mixedCaseDisallowedHeaderNames() {
+    List<Permission> anyPermission = Arrays.asList(Permission.newBuilder().setAny(true).build());
+    List<Principal> anyPrincipal = Arrays.asList(Principal.newBuilder().setAny(true).build());
+
+    HeaderMatcher grpcPermissionHeader = HeaderMatcher.newBuilder()
+        .setName("GRPC-Timeout")
+        .setStringMatch(StringMatcher.newBuilder().setExact("10S").build())
+        .build();
+    ConfigOrError<RbacConfig> result = parse(
+        Arrays.asList(Permission.newBuilder().setHeader(grpcPermissionHeader).build()),
+        anyPrincipal);
+    assertThat(result.errorDetail).contains("[grpc-] prefixed header name is not allowed.");
+
+    HeaderMatcher grpcPrincipalHeader = HeaderMatcher.newBuilder()
+        .setName("Grpc-Status")
+        .setStringMatch(StringMatcher.newBuilder().setExact("0").build())
+        .build();
+    result = parseOverride(
+        anyPermission,
+        Arrays.asList(Principal.newBuilder().setHeader(grpcPrincipalHeader).build()));
+    assertThat(result.errorDetail).contains("[grpc-] prefixed header name is not allowed.");
+
+    HeaderMatcher schemePermissionHeader = HeaderMatcher.newBuilder()
+        .setName(":Scheme")
+        .setStringMatch(StringMatcher.newBuilder().setExact("http").build())
+        .build();
+    result = parse(
+        Arrays.asList(Permission.newBuilder().setHeader(schemePermissionHeader).build()),
+        anyPrincipal);
+    assertThat(result.errorDetail).contains("header name [:scheme] is not allowed.");
+
+    HeaderMatcher schemePrincipalHeader = HeaderMatcher.newBuilder()
+        .setName(":SCHEME")
+        .setStringMatch(StringMatcher.newBuilder().setExact("http").build())
+        .build();
+    result = parseOverride(
+        anyPermission,
+        Arrays.asList(Principal.newBuilder().setHeader(schemePrincipalHeader).build()));
+    assertThat(result.errorDetail).contains("header name [:scheme] is not allowed.");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void headerParser_mixedCaseHeaderName() {
+    HeaderMatcher headerMatcher = HeaderMatcher.newBuilder()
+        .setName("X-Role")
+        .setStringMatch(StringMatcher.newBuilder().setExact("blocked").build())
+        .build();
+    List<Permission> permissionList = Arrays.asList(
+        Permission.newBuilder().setHeader(headerMatcher).build());
+    List<Principal> principalList = Arrays.asList(
+        Principal.newBuilder().setAny(true).build());
+    ConfigOrError<RbacConfig> result = parse(permissionList, principalList);
+    assertThat(result.errorDetail).isNull();
+    ServerCall<Void, Void> serverCall = mock(ServerCall.class);
+    GrpcAuthorizationEngine engine =
+        new GrpcAuthorizationEngine(result.config.authConfig());
+    AuthDecision decision = engine.evaluate(metadata("x-role", "blocked"), serverCall);
+    assertThat(decision.decision()).isEqualTo(GrpcAuthorizationEngine.Action.DENY);
+  }
+
+  @Test
   @SuppressWarnings("unchecked")
   public void compositeRules() {
     MetadataMatcher metadataMatcher = MetadataMatcher.newBuilder().build();
@@ -377,6 +439,140 @@ public class RbacFilterTest {
                     FILTER_PROVIDER.parseFilterConfig(Any.pack(rawProto), getFilterContext());
 
     assertThat(ascFirst.config).isEqualTo(decFirst.config);
+  }
+
+  @Test
+  @SuppressWarnings("deprecation") // source_ip is deprecated.
+  public void denyAllIpv4_upperHalfPeerDenied() {
+    CidrRange allIpv4 = CidrRange.newBuilder()
+        .setAddressPrefix("0.0.0.0")
+        .setPrefixLen(UInt32Value.of(0))
+        .build();
+    for (Principal principal : Arrays.asList(
+        Principal.newBuilder().setDirectRemoteIp(allIpv4).build(),
+        Principal.newBuilder().setRemoteIp(allIpv4).build(),
+        Principal.newBuilder().setSourceIp(allIpv4).build())) {
+      ConfigOrError<RbacConfig> result = parseRaw(
+          Collections.singletonList(Permission.newBuilder().setAny(true).build()),
+          Collections.singletonList(principal));
+      assertThat(result.errorDetail).isNull();
+      ServerInterceptor interceptor = FILTER_PROVIDER
+          .newInstance(Filter.FilterContext.create(name, new io.grpc.MetricRecorder() {}))
+          .buildServerInterceptor(result.config, null);
+      for (String peerIp : Arrays.asList(
+          "0.0.0.0", "127.255.255.255", "128.0.0.0", "172.30.1.49", "255.255.255.255")) {
+        assertDenied(interceptor, peerIp);
+      }
+    }
+  }
+
+  @Test
+  @SuppressWarnings("deprecation") // source_ip is deprecated.
+  public void denyAllIpv6_upperHalfPeerDenied() {
+    CidrRange allIpv6 = CidrRange.newBuilder()
+        .setAddressPrefix("::")
+        .setPrefixLen(UInt32Value.of(0))
+        .build();
+    for (Principal principal : Arrays.asList(
+        Principal.newBuilder().setDirectRemoteIp(allIpv6).build(),
+        Principal.newBuilder().setRemoteIp(allIpv6).build(),
+        Principal.newBuilder().setSourceIp(allIpv6).build())) {
+      ConfigOrError<RbacConfig> result = parseRaw(
+          Collections.singletonList(Permission.newBuilder().setAny(true).build()),
+          Collections.singletonList(principal));
+      assertThat(result.errorDetail).isNull();
+      ServerInterceptor interceptor = FILTER_PROVIDER
+          .newInstance(Filter.FilterContext.create(name, new io.grpc.MetricRecorder() {}))
+          .buildServerInterceptor(result.config, null);
+      for (String peerIp : Arrays.asList("::", "::1", "7fff::1", "8000::", "fc00::1", "fe80::1",
+          "ffff::1")) {
+        assertDenied(interceptor, peerIp);
+      }
+    }
+  }
+
+  @Test
+  public void invalidCidrRange_rejected() {
+    CidrRange emptyPrefix = CidrRange.newBuilder().setAddressPrefix("").build();
+    ConfigOrError<RbacConfig> result = parseRaw(
+        Collections.singletonList(Permission.newBuilder().setAny(true).build()),
+        Collections.singletonList(Principal.newBuilder().setDirectRemoteIp(emptyPrefix).build()));
+    assertThat(result.errorDetail).isNotNull();
+  }
+
+  @Test
+  @SuppressWarnings({"unchecked", "deprecation"}) // Mockito raw mock; exact_match is deprecated.
+  public void denyWithTreatMissingHeaderAsEmpty_missingHeaderDenied() {
+    HeaderMatcher header = HeaderMatcher.newBuilder()
+        .setName("x-access")
+        .setExactMatch("trusted")
+        .setInvertMatch(true)
+        .setTreatMissingHeaderAsEmpty(true)
+        .build();
+    ConfigOrError<RbacConfig> result = parseRaw(
+        Collections.singletonList(Permission.newBuilder().setHeader(header).build()),
+        Collections.singletonList(Principal.newBuilder().setAny(true).build()));
+    assertThat(result.errorDetail).isNull();
+    GrpcAuthorizationEngine engine = new GrpcAuthorizationEngine(result.config.authConfig());
+    ServerCall<Void, Void> mockCall = mock(ServerCall.class);
+    assertThat(engine.evaluate(new Metadata(), mockCall).decision())
+        .isEqualTo(GrpcAuthorizationEngine.Action.DENY);
+    assertThat(engine.evaluate(metadata("x-access", "trusted"), mockCall).decision())
+        .isEqualTo(GrpcAuthorizationEngine.Action.ALLOW);
+    assertThat(engine.evaluate(metadata("x-access", "untrusted"), mockCall).decision())
+        .isEqualTo(GrpcAuthorizationEngine.Action.DENY);
+  }
+
+  @Test
+  public void allowWithNotAllIpv4_upperHalfPeerDenied() {
+    CidrRange allIpv4 = CidrRange.newBuilder()
+        .setAddressPrefix("0.0.0.0")
+        .setPrefixLen(UInt32Value.of(0))
+        .build();
+    io.envoyproxy.envoy.extensions.filters.http.rbac.v3.RBAC rbacProto =
+        io.envoyproxy.envoy.extensions.filters.http.rbac.v3.RBAC.newBuilder()
+            .setRules(buildRbacRule(
+                "allow-not-ipv4",
+                Action.ALLOW,
+                Collections.singletonList(Permission.newBuilder().setAny(true).build()),
+                Collections.singletonList(Principal.newBuilder()
+                    .setNotId(Principal.newBuilder().setRemoteIp(allIpv4).build())
+                    .build())))
+            .build();
+    ConfigOrError<RbacConfig> result =
+        FILTER_PROVIDER.parseFilterConfig(Any.pack(rbacProto), getFilterContext());
+    assertThat(result.errorDetail).isNull();
+    GrpcAuthorizationEngine engine = new GrpcAuthorizationEngine(result.config.authConfig());
+    assertThat(evaluateWithRemoteAddr(engine, "172.30.1.49"))
+        .isEqualTo(GrpcAuthorizationEngine.Action.DENY);
+    assertThat(evaluateWithRemoteAddr(engine, "10.0.0.1"))
+        .isEqualTo(GrpcAuthorizationEngine.Action.DENY);
+    assertThat(evaluateWithRemoteAddr(engine, "2001:db8::1"))
+        .isEqualTo(GrpcAuthorizationEngine.Action.ALLOW);
+  }
+
+  @SuppressWarnings("unchecked") // Mockito raw ServerCall/ServerCallHandler mocks.
+  private static void assertDenied(ServerInterceptor interceptor, String peerIp) {
+    ServerCall<Void, Void> mockCall = mock(ServerCall.class);
+    ServerCallHandler<Void, Void> mockHandler = mock(ServerCallHandler.class);
+    when(mockCall.getAttributes()).thenReturn(Attributes.newBuilder()
+        .set(Grpc.TRANSPORT_ATTR_REMOTE_ADDR, new InetSocketAddress(peerIp, 12345))
+        .build());
+    interceptor.interceptCall(mockCall, new Metadata(), mockHandler);
+    verify(mockHandler, never()).startCall(any(ServerCall.class), any(Metadata.class));
+    ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+    verify(mockCall).close(statusCaptor.capture(), any(Metadata.class));
+    assertThat(statusCaptor.getValue().getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+  }
+
+  @SuppressWarnings("unchecked") // Mockito raw ServerCall mock.
+  private static GrpcAuthorizationEngine.Action evaluateWithRemoteAddr(
+      GrpcAuthorizationEngine engine, String peerIp) {
+    ServerCall<Void, Void> mockCall = mock(ServerCall.class);
+    when(mockCall.getAttributes()).thenReturn(Attributes.newBuilder()
+        .set(Grpc.TRANSPORT_ATTR_REMOTE_ADDR, new InetSocketAddress(peerIp, 12345))
+        .build());
+    return engine.evaluate(new Metadata(), mockCall).decision();
   }
 
   private static Metadata metadata(String key, String value) {

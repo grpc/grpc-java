@@ -53,6 +53,7 @@ import javax.annotation.Nullable;
 // TODO(carl-mastrangelo): rename this AltsProtocolNegotiators.
 public final class AltsProtocolNegotiator {
   private static final Logger logger = Logger.getLogger(AltsProtocolNegotiator.class.getName());
+  private static final long DEFAULT_HANDSHAKE_TIMEOUT_SECONDS = 20;
 
   static final String ALTS_MAX_CONCURRENT_HANDSHAKES_ENV_VARIABLE =
       "GRPC_ALTS_MAX_CONCURRENT_HANDSHAKES";
@@ -130,7 +131,7 @@ public final class AltsProtocolNegotiator {
       ChannelHandler gnh = InternalProtocolNegotiators.grpcNegotiationHandler(grpcHandler);
       ChannelHandler thh = new TsiHandshakeHandler(
           gnh, nettyHandshaker, new AltsHandshakeValidator(), handshakeSemaphore,
-          negotiationLogger);
+          DEFAULT_HANDSHAKE_TIMEOUT_SECONDS, negotiationLogger);
       ChannelHandler wuah = InternalProtocolNegotiators.waitUntilActiveHandler(thh,
           negotiationLogger);
       return wuah;
@@ -191,7 +192,7 @@ public final class AltsProtocolNegotiator {
       ChannelHandler gnh = InternalProtocolNegotiators.grpcNegotiationHandler(grpcHandler);
       ChannelHandler thh = new TsiHandshakeHandler(
           gnh, nettyHandshaker, new AltsHandshakeValidator(), handshakeSemaphore,
-          negotiationLogger);
+          DEFAULT_HANDSHAKE_TIMEOUT_SECONDS, negotiationLogger);
       ChannelHandler wuah = InternalProtocolNegotiators.waitUntilActiveHandler(thh,
           negotiationLogger);
       return wuah;
@@ -304,7 +305,7 @@ public final class AltsProtocolNegotiator {
         NettyTsiHandshaker nettyHandshaker = new NettyTsiHandshaker(handshaker);
         securityHandler = new TsiHandshakeHandler(
             gnh, nettyHandshaker, new AltsHandshakeValidator(), handshakeSemaphore,
-            negotiationLogger);
+            DEFAULT_HANDSHAKE_TIMEOUT_SECONDS, negotiationLogger);
       } else {
         securityHandler = InternalProtocolNegotiators.clientTlsHandler(
             gnh, sslContext, grpcHandler.getAuthority(), negotiationLogger);

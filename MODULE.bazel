@@ -1,6 +1,6 @@
 module(
     name = "grpc-java",
-    version = "1.86.0-SNAPSHOT",  # CURRENT_GRPC_VERSION
+    version = "1.87.0-SNAPSHOT",  # CURRENT_GRPC_VERSION
     repo_name = "io_grpc_grpc_java",
 )
 
@@ -46,6 +46,7 @@ IO_GRPC_GRPC_JAVA_ARTIFACTS = [
     "org.mockito:mockito-core:4.4.0",
     "org.checkerframework:checker-qual:3.49.5",
     "org.codehaus.mojo:animal-sniffer-annotations:1.28",
+    "org.jspecify:jspecify:1.0.0",
 ]
 # GRPC_DEPS_END
 
@@ -126,6 +127,10 @@ maven.override(
 maven.override(
     coordinates = "io.grpc:grpc-auth",
     target = "@io_grpc_grpc_java//auth",
+)
+maven.override(
+    coordinates = "io.grpc:grpc-autosharding",
+    target = "@io_grpc_grpc_java//autosharding",
 )
 maven.override(
     coordinates = "io.grpc:grpc-census",
