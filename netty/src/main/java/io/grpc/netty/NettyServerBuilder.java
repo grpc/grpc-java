@@ -87,23 +87,16 @@ public final class NettyServerBuilder extends ForwardingServerBuilder<NettyServe
   private static final long MIN_MAX_CONNECTION_IDLE_NANO = TimeUnit.SECONDS.toNanos(1L);
   private static final long MIN_MAX_CONNECTION_AGE_NANO = TimeUnit.SECONDS.toNanos(1L);
   private static final long AS_LARGE_AS_INFINITE = TimeUnit.DAYS.toNanos(1000L);
-  private static final ObjectPool<? extends EventLoopGroup> DEFAULT_BOSS_EVENT_LOOP_GROUP_POOL =
-      SharedResourcePool.forResource(Utils.DEFAULT_BOSS_EVENT_LOOP_GROUP);
-  private static final ObjectPool<? extends EventLoopGroup> DEFAULT_WORKER_EVENT_LOOP_GROUP_POOL =
-      SharedResourcePool.forResource(Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP);
 
   private final ServerImplBuilder serverImplBuilder;
   private final List<SocketAddress> listenAddresses = new ArrayList<>();
 
   private TransportTracer.Factory transportTracerFactory = TransportTracer.getDefaultFactory();
-  private ChannelFactory<? extends ServerChannel> channelFactory =
-      Utils.DEFAULT_SERVER_CHANNEL_FACTORY;
+  private ChannelFactory<? extends ServerChannel> channelFactory;
   private final Map<ChannelOption<?>, Object> channelOptions = new HashMap<>();
   private final Map<ChannelOption<?>, Object> childChannelOptions = new HashMap<>();
-  private ObjectPool<? extends EventLoopGroup> bossEventLoopGroupPool =
-      DEFAULT_BOSS_EVENT_LOOP_GROUP_POOL;
-  private ObjectPool<? extends EventLoopGroup> workerEventLoopGroupPool =
-      DEFAULT_WORKER_EVENT_LOOP_GROUP_POOL;
+  private ObjectPool<? extends EventLoopGroup> bossEventLoopGroupPool;
+  private ObjectPool<? extends EventLoopGroup> workerEventLoopGroupPool;
   private boolean forceHeapBuffer;
   private ProtocolNegotiator.ServerFactory protocolNegotiatorFactory;
   private final boolean freezeProtocolNegotiatorFactory;
@@ -217,7 +210,7 @@ public final class NettyServerBuilder extends ForwardingServerBuilder<NettyServe
    * {@link ServerChannel} implementation has no no-args constructor.
    *
    * <p>It's an optional parameter. If the user has not provided an Channel type or ChannelFactory
-   * when the channel is built, the builder will use the default one which is static.
+   * when the channel is built, the builder will use the default for the available transport.
    *
    * <p>You must also provide corresponding {@link EventLoopGroup} using {@link
    * #workerEventLoopGroup(EventLoopGroup)} and {@link #bossEventLoopGroup(EventLoopGroup)}. For
@@ -237,7 +230,7 @@ public final class NettyServerBuilder extends ForwardingServerBuilder<NettyServe
    * #channelType(Class)}.
    *
    * <p>It's an optional parameter. If the user has not provided an Channel type or ChannelFactory
-   * when the channel is built, the builder will use the default one which is static.
+   * when the channel is built, the builder will use the default for the available transport.
    *
    * <p>You must also provide corresponding {@link EventLoopGroup} using {@link
    * #workerEventLoopGroup(EventLoopGroup)} and {@link #bossEventLoopGroup(EventLoopGroup)}. For
@@ -278,7 +271,7 @@ public final class NettyServerBuilder extends ForwardingServerBuilder<NettyServe
    * Provides the boss EventGroupLoop to the server.
    *
    * <p>It's an optional parameter. If the user has not provided one when the server is built, the
-   * builder will use the default one which is static.
+   * builder will use the default for the available transport.
    *
    * <p>You must also provide corresponding {@link io.netty.channel.Channel} type using {@link
    * #channelType(Class)} and {@link #workerEventLoopGroup(EventLoopGroup)}. For example, {@link
@@ -302,7 +295,8 @@ public final class NettyServerBuilder extends ForwardingServerBuilder<NettyServe
     if (group != null) {
       return bossEventLoopGroupPool(new FixedObjectPool<>(group));
     }
-    return bossEventLoopGroupPool(DEFAULT_BOSS_EVENT_LOOP_GROUP_POOL);
+    this.bossEventLoopGroupPool = null;
+    return this;
   }
 
   @CanIgnoreReturnValue
@@ -340,7 +334,8 @@ public final class NettyServerBuilder extends ForwardingServerBuilder<NettyServe
     if (group != null) {
       return workerEventLoopGroupPool(new FixedObjectPool<>(group));
     }
-    return workerEventLoopGroupPool(DEFAULT_WORKER_EVENT_LOOP_GROUP_POOL);
+    this.workerEventLoopGroupPool = null;
+    return this;
   }
 
   @CanIgnoreReturnValue
@@ -755,6 +750,21 @@ public final class NettyServerBuilder extends ForwardingServerBuilder<NettyServe
       MetricRecorder metricRecorder) {
     assertEventLoopsAndChannelType();
 
+    ChannelFactory<? extends ServerChannel> channelFactory = this.channelFactory;
+    if (channelFactory == null) {
+      channelFactory = Utils.defaultServerChannelFactory();
+    }
+    ObjectPool<? extends EventLoopGroup> bossEventLoopGroupPool = this.bossEventLoopGroupPool;
+    if (bossEventLoopGroupPool == null) {
+      bossEventLoopGroupPool =
+          SharedResourcePool.forResource(Utils.defaultBossEventLoopGroup());
+    }
+    ObjectPool<? extends EventLoopGroup> workerEventLoopGroupPool = this.workerEventLoopGroupPool;
+    if (workerEventLoopGroupPool == null) {
+      workerEventLoopGroupPool =
+          SharedResourcePool.forResource(Utils.defaultWorkerEventLoopGroup());
+    }
+
     ProtocolNegotiator negotiator = protocolNegotiatorFactory.newNegotiator(
         this.serverImplBuilder.getExecutorPool());
 
@@ -792,12 +802,12 @@ public final class NettyServerBuilder extends ForwardingServerBuilder<NettyServe
 
   @VisibleForTesting
   void assertEventLoopsAndChannelType() {
-    boolean allProvided = channelFactory != Utils.DEFAULT_SERVER_CHANNEL_FACTORY
-        && bossEventLoopGroupPool != DEFAULT_BOSS_EVENT_LOOP_GROUP_POOL
-        && workerEventLoopGroupPool != DEFAULT_WORKER_EVENT_LOOP_GROUP_POOL;
-    boolean nonProvided = channelFactory == Utils.DEFAULT_SERVER_CHANNEL_FACTORY
-        && bossEventLoopGroupPool == DEFAULT_BOSS_EVENT_LOOP_GROUP_POOL
-        && workerEventLoopGroupPool == DEFAULT_WORKER_EVENT_LOOP_GROUP_POOL;
+    boolean allProvided = channelFactory != null
+        && bossEventLoopGroupPool != null
+        && workerEventLoopGroupPool != null;
+    boolean nonProvided = channelFactory == null
+        && bossEventLoopGroupPool == null
+        && workerEventLoopGroupPool == null;
     checkState(
         allProvided || nonProvided,
         "All of BossEventLoopGroup, WorkerEventLoopGroup and ChannelType should be provided or "
