@@ -172,6 +172,7 @@ class DelayedStream implements ClientStream {
     assert !passThrough;
     List<Runnable> toRun = new ArrayList<>();
     DelayedStreamListener delayedListener = null;
+    drainOut:
     while (true) {
       synchronized (this) {
         if (pendingCalls.isEmpty()) {
@@ -189,8 +190,19 @@ class DelayedStream implements ClientStream {
       }
       for (Runnable runnable : toRun) {
         // Must not call transport while lock is held to prevent deadlocks.
-        // TODO(ejona): exception handling
-        runnable.run();
+        try {
+          runnable.run();
+        } catch (Throwable t) {
+          Status status =
+              Status.CANCELLED.withDescription("Failed to drain pending calls").withCause(t);
+          realStream.cancel(status);
+          synchronized (this) {
+            pendingCalls = null;
+            passThrough = true;
+            delayedListener = this.delayedListener;
+          }
+          break drainOut;
+        }
       }
       toRun.clear();
     }

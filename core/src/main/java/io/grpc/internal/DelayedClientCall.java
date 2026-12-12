@@ -302,6 +302,7 @@ public class DelayedClientCall<ReqT, RespT> extends ClientCall<ReqT, RespT> {
     assert !passThrough;
     List<Runnable> toRun = new ArrayList<>();
     DelayedListener<RespT> delayedListener ;
+    drainOut:
     while (true) {
       synchronized (this) {
         if (pendingRunnables.isEmpty()) {
@@ -319,8 +320,17 @@ public class DelayedClientCall<ReqT, RespT> extends ClientCall<ReqT, RespT> {
       }
       for (Runnable runnable : toRun) {
         // Must not call transport while lock is held to prevent deadlocks.
-        // TODO(ejona): exception handling
-        runnable.run();
+        try {
+          runnable.run();
+        } catch (Throwable t) {
+          realCall.cancel("Failed to drain pending calls", t);
+          synchronized (this) {
+            pendingRunnables = null;
+            passThrough = true;
+            delayedListener = this.delayedListener;
+          }
+          break drainOut;
+        }
       }
       toRun.clear();
     }

@@ -22,6 +22,8 @@ import io.grpc.Decompressor;
 import io.grpc.InternalStatus;
 import io.grpc.Metadata;
 import io.grpc.Status;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import javax.annotation.Nullable;
 
 /**
@@ -70,6 +72,8 @@ public abstract class AbstractServerStream extends AbstractStream
     void cancel(Status status);
   }
 
+  private static final Logger log = Logger.getLogger(AbstractServerStream.class.getName());
+
   private final MessageFramer framer;
   private final StatsTraceContext statsTraceCtx;
   private boolean outboundClosed;
@@ -117,6 +121,18 @@ public abstract class AbstractServerStream extends AbstractStream
       flush = false;
     }
     abstractServerStreamSink().writeFrame(frame, flush, numMessages);
+  }
+
+  @Override
+  protected void framingFailed(Throwable t) {
+    Status status = Status.fromThrowable(t);
+    if (status.getCause() != null) {
+      // The status description may be mostly useless (e.g., with UNKNOWN or INTERNAL), with most
+      // details actually in the cause. We can't propagate those details to the client, so log
+      // instead.
+      log.log(Level.SEVERE, "Failed framing message. Closing RPC: " + status, status.getCause());
+    }
+    close(status, new Metadata());
   }
 
   @Override

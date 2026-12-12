@@ -47,6 +47,13 @@ public abstract class AbstractStream implements Stream {
    */
   protected abstract TransportState transportState();
 
+  /**
+   * Called when a message framing operation failed, to kill the RPC and report the failure.
+   *
+   * @param cause the actual failure
+   */
+  protected abstract void framingFailed(Throwable cause);
+
   @Override
   public void optimizeForDirectExecutor() {
     transportState().optimizeForDirectExecutor();
@@ -69,6 +76,9 @@ public abstract class AbstractStream implements Stream {
       if (!framer().isClosed()) {
         framer().writePayload(message);
       }
+    } catch (Throwable t) {
+      framer().dispose();
+      framingFailed(t);
     } finally {
       GrpcUtil.closeQuietly(message);
     }

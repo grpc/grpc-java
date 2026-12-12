@@ -26,6 +26,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -470,6 +471,40 @@ public class DelayedStreamTest {
     stream.appendTimeoutInsight(insight);
     assertThat(insight.toString())
         .matches("\\[test_op_delay=[0-9]+ns, remote_addr=127\\.0\\.0\\.1:443\\]");
+  }
+
+  @Test
+  public void drainPendingCallFails_cancelsRealStreamAndPassesThrough() {
+    stream.start(listener);
+    stream.request(1);
+    stream.request(2);
+    final RuntimeException error = new RuntimeException("fail");
+    doThrow(error).when(realStream).request(1);
+
+    Runnable runnable = stream.setStream(realStream);
+    assertNotNull(runnable);
+    // Must not throw
+    runnable.run();
+
+    ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+    verify(realStream).cancel(statusCaptor.capture());
+    assertThat(statusCaptor.getValue().getCode()).isEqualTo(Status.Code.CANCELLED);
+    assertThat(statusCaptor.getValue().getDescription())
+        .isEqualTo("Failed to drain pending calls");
+    assertThat(statusCaptor.getValue().getCause()).isSameInstanceAs(error);
+    // Remaining pending calls are discarded
+    verify(realStream, never()).request(2);
+
+    // Now in pass-through mode
+    stream.request(3);
+    verify(realStream).request(3);
+
+    // Callbacks from the real stream are delivered to the application listener
+    verify(realStream).start(listenerCaptor.capture());
+    listenerCaptor.getValue().closed(
+        statusCaptor.getValue(), RpcProgress.PROCESSED, new Metadata());
+    verify(listener).closed(
+        same(statusCaptor.getValue()), any(RpcProgress.class), any(Metadata.class));
   }
 
   private void callMeMaybe(Runnable r) {

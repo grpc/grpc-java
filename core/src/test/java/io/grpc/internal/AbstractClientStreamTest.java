@@ -445,6 +445,67 @@ public class AbstractClientStreamTest {
   }
 
   @Test
+  public void writeMessage_framingFailure_cancelsStream() throws IOException {
+    AbstractClientStream.Sink sink = mock(AbstractClientStream.Sink.class);
+    AbstractClientStream stream = new BaseAbstractClientStream(
+        allocator, new BaseTransportState(statsTraceCtx, transportTracer), sink, statsTraceCtx,
+        transportTracer);
+    stream.start(mockListener);
+    stream.framer().setMaxOutboundMessageSize(1);
+    InputStream input = mock(InputStream.class, delegatesTo(new ByteArrayInputStream(new byte[2])));
+
+    // Must not throw
+    stream.writeMessage(input);
+
+    ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+    verify(sink).cancel(statusCaptor.capture());
+    Status status = statusCaptor.getValue();
+    assertEquals(Code.CANCELLED, status.getCode());
+    assertEquals("Unable to frame message", status.getDescription());
+    assertEquals(Code.RESOURCE_EXHAUSTED, Status.fromThrowable(status.getCause()).getCode());
+    assertTrue(stream.framer().isClosed());
+    assertFalse(stream.isReady());
+    verify(input).close();
+    verify(sink, never())
+        .writeFrame(any(WritableBuffer.class), anyBoolean(), anyBoolean(), anyInt());
+
+    // Subsequent writes, flushes, and halfClose are no-ops on the framer and do not throw.
+    stream.writeMessage(new ByteArrayInputStream(new byte[1]));
+    stream.flush();
+    stream.halfClose();
+    verify(sink).cancel(any(Status.class));
+    verify(sink, never())
+        .writeFrame(any(WritableBuffer.class), anyBoolean(), anyBoolean(), anyInt());
+  }
+
+  @Test
+  public void writeMessage_inputStreamThrows_cancelsStream() throws IOException {
+    AbstractClientStream.Sink sink = mock(AbstractClientStream.Sink.class);
+    AbstractClientStream stream = new BaseAbstractClientStream(
+        allocator, new BaseTransportState(statsTraceCtx, transportTracer), sink, statsTraceCtx,
+        transportTracer);
+    stream.start(mockListener);
+    final RuntimeException error = new RuntimeException("fake marshaller failure");
+    InputStream input = new InputStream() {
+      @Override
+      public int read() {
+        throw error;
+      }
+    };
+
+    stream.writeMessage(input);
+
+    ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+    verify(sink).cancel(statusCaptor.capture());
+    assertEquals(Code.CANCELLED, statusCaptor.getValue().getCode());
+    // MessageFramer wraps the exception in an INTERNAL StatusRuntimeException
+    Throwable cause = statusCaptor.getValue().getCause();
+    assertEquals(Code.INTERNAL, Status.fromThrowable(cause).getCode());
+    assertSame(error, cause.getCause());
+    assertTrue(stream.framer().isClosed());
+  }
+
+  @Test
   public void deadlineTimeoutPopulatedToHeaders() {
     AbstractClientStream.Sink sink = mock(AbstractClientStream.Sink.class);
     ClientStream stream = new BaseAbstractClientStream(
