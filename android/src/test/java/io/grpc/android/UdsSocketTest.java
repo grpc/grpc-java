@@ -29,25 +29,15 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.SocketException;
 import java.util.Arrays;
-import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
-import org.robolectric.annotation.Implementation;
-import org.robolectric.annotation.Implements;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(shadows = {UdsSocketTest.ShadowLocalSocket.class})
 public final class UdsSocketTest {
 
   private final UdsSocket socket =
       new UdsSocket.Client(new LocalSocketAddress("uds-socket-test", Namespace.ABSTRACT));
-
-  @Before
-  public void setUp() {
-    ShadowLocalSocket.outputStream = new RecordingOutputStream();
-  }
 
   /**
    * grpc-okhttp's channelz support ({@code Utils.getSocketOptions}) reads these options and logs
@@ -106,6 +96,7 @@ public final class UdsSocketTest {
 
   @Test
   public void outputStream_bulkWriteIsDelegatedInOneCall() throws IOException {
+    RecordingOutputStream underlying = new RecordingOutputStream();
     byte[] buffer = new byte[1024];
     for (int i = 0; i < buffer.length; i++) {
       buffer[i] = (byte) i;
@@ -113,9 +104,8 @@ public final class UdsSocketTest {
     int offset = 7;
     int length = 1000;
 
-    socket.getOutputStream().write(buffer, offset, length);
+    socketWritingTo(underlying).getOutputStream().write(buffer, offset, length);
 
-    RecordingOutputStream underlying = ShadowLocalSocket.outputStream;
     assertThat(underlying.singleByteWrites).isEqualTo(0);
     assertThat(underlying.bulkWrites).isEqualTo(1);
     assertThat(underlying.lastOffset).isEqualTo(offset);
@@ -126,11 +116,11 @@ public final class UdsSocketTest {
 
   @Test
   public void outputStream_wholeArrayWriteIsDelegatedInOneCall() throws IOException {
+    RecordingOutputStream underlying = new RecordingOutputStream();
     byte[] buffer = new byte[] {1, 2, 3, 4, 5};
 
-    socket.getOutputStream().write(buffer);
+    socketWritingTo(underlying).getOutputStream().write(buffer);
 
-    RecordingOutputStream underlying = ShadowLocalSocket.outputStream;
     assertThat(underlying.singleByteWrites).isEqualTo(0);
     assertThat(underlying.bulkWrites).isEqualTo(1);
     assertThat(underlying.toByteArray()).isEqualTo(buffer);
@@ -138,9 +128,9 @@ public final class UdsSocketTest {
 
   @Test
   public void outputStream_singleByteWriteIsDelegated() throws IOException {
-    socket.getOutputStream().write(42);
+    RecordingOutputStream underlying = new RecordingOutputStream();
+    socketWritingTo(underlying).getOutputStream().write(42);
 
-    RecordingOutputStream underlying = ShadowLocalSocket.outputStream;
     assertThat(underlying.singleByteWrites).isEqualTo(1);
     assertThat(underlying.bulkWrites).isEqualTo(0);
     assertThat(underlying.toByteArray()).isEqualTo(new byte[] {42});
@@ -174,14 +164,18 @@ public final class UdsSocketTest {
     }
   }
 
-  /** Replaces the native-backed LocalSocket streams with a recording stream. */
-  @Implements(LocalSocket.class)
-  public static class ShadowLocalSocket {
-    static RecordingOutputStream outputStream;
-
-    @Implementation
-    protected OutputStream getOutputStream() {
-      return outputStream;
-    }
+  /** Returns a socket whose underlying {@link LocalSocket} writes to {@code out}. */
+  private static UdsSocket socketWritingTo(OutputStream out) {
+    LocalSocket localSocket =
+        new LocalSocket() {
+          @Override
+          public OutputStream getOutputStream() {
+            return out;
+          }
+        };
+    return new UdsSocket.Accepted(
+        localSocket,
+        UdsSocketAddress.forAbstractName("test"),
+        new UdsPeerSocketAddress(10187, 10188, 4242));
   }
 }
