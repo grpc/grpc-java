@@ -32,6 +32,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import javax.annotation.concurrent.ThreadSafe;
 
 /**
@@ -39,6 +41,27 @@ import javax.annotation.concurrent.ThreadSafe;
  */
 @ThreadSafe
 public final class StatsTraceContext {
+  private static final Logger logger = Logger.getLogger(StatsTraceContext.class.getName());
+
+  /** A single, possibly-throwing operation to run against one {@link StreamTracer}. */
+  private interface TracerOp {
+    void run(StreamTracer tracer);
+  }
+
+  /**
+   * Runs {@code op} against {@code tracer}, catching and logging any exception it throws.
+   * User-implemented {@link StreamTracer}s must not be allowed to break the caller: a throwing
+   * tracer previously could abort whatever internal method triggered it partway through (e.g.
+   * {@code notifyClientClose}), leaving an RPC never notified of completion and hanging forever.
+   */
+  private static void runQuietly(StreamTracer tracer, TracerOp op) {
+    try {
+      op.run(tracer);
+    } catch (Throwable t) {
+      logger.log(Level.WARNING, "Exception thrown by stream tracer " + tracer, t);
+    }
+  }
+
   /**
    * Internal hook for server tracers that can use the resolved method descriptor before
    * {@link ServerStreamTracer#serverCallStarted(ServerCallInfo)} runs.
@@ -59,7 +82,7 @@ public final class StatsTraceContext {
       ClientStreamTracer[] tracers, Attributes transportAtts, Metadata headers) {
     StatsTraceContext ctx = new StatsTraceContext(tracers);
     for (ClientStreamTracer tracer : tracers) {
-      tracer.streamCreated(transportAtts, headers);
+      runQuietly(tracer, t -> ((ClientStreamTracer) t).streamCreated(transportAtts, headers));
     }
     return ctx;
   }
@@ -101,7 +124,7 @@ public final class StatsTraceContext {
    */
   public void clientOutboundHeaders() {
     for (StreamTracer tracer : tracers) {
-      ((ClientStreamTracer) tracer).outboundHeaders();
+      runQuietly(tracer, t -> ((ClientStreamTracer) t).outboundHeaders());
     }
   }
 
@@ -112,7 +135,7 @@ public final class StatsTraceContext {
    */
   public void clientInboundHeaders(Metadata headers) {
     for (StreamTracer tracer : tracers) {
-      ((ClientStreamTracer) tracer).inboundHeaders(headers);
+      runQuietly(tracer, t -> ((ClientStreamTracer) t).inboundHeaders(headers));
     }
   }
 
@@ -123,7 +146,7 @@ public final class StatsTraceContext {
    */
   public void clientInboundTrailers(Metadata trailers) {
     for (StreamTracer tracer : tracers) {
-      ((ClientStreamTracer) tracer).inboundTrailers(trailers);
+      runQuietly(tracer, t -> ((ClientStreamTracer) t).inboundTrailers(trailers));
     }
   }
 
@@ -136,10 +159,19 @@ public final class StatsTraceContext {
   public <ReqT, RespT> Context serverFilterContext(Context context) {
     Context ctx = checkNotNull(context, "context");
     for (StreamTracer tracer : tracers) {
-      ctx = ((ServerStreamTracer) tracer).filterContext(ctx);
-      checkNotNull(ctx, "%s returns null context", tracer);
+      ctx = filterContextQuietly(tracer, ctx);
     }
     return ctx;
+  }
+
+  private static Context filterContextQuietly(StreamTracer tracer, Context ctx) {
+    try {
+      Context newCtx = ((ServerStreamTracer) tracer).filterContext(ctx);
+      return checkNotNull(newCtx, "%s returns null context", tracer);
+    } catch (Throwable t) {
+      logger.log(Level.WARNING, "Exception thrown by stream tracer " + tracer, t);
+      return ctx;
+    }
   }
 
   /**
@@ -149,7 +181,7 @@ public final class StatsTraceContext {
    */
   public void serverCallStarted(ServerCallInfo<?, ?> callInfo) {
     for (StreamTracer tracer : tracers) {
-      ((ServerStreamTracer) tracer).serverCallStarted(callInfo);
+      runQuietly(tracer, t -> ((ServerStreamTracer) t).serverCallStarted(callInfo));
     }
   }
 
@@ -162,7 +194,7 @@ public final class StatsTraceContext {
   public void serverCallMethodResolved(MethodDescriptor<?, ?> method) {
     for (StreamTracer tracer : tracers) {
       if (tracer instanceof ServerCallMethodListener) {
-        ((ServerCallMethodListener) tracer).serverCallMethodResolved(method);
+        runQuietly(tracer, t -> ((ServerCallMethodListener) t).serverCallMethodResolved(method));
       }
     }
   }
@@ -176,7 +208,7 @@ public final class StatsTraceContext {
   public void streamClosed(Status status) {
     if (closed.compareAndSet(false, true)) {
       for (StreamTracer tracer : tracers) {
-        tracer.streamClosed(status);
+        runQuietly(tracer, t -> t.streamClosed(status));
       }
     }
   }
@@ -188,7 +220,7 @@ public final class StatsTraceContext {
    */
   public void outboundMessage(int seqNo) {
     for (StreamTracer tracer : tracers) {
-      tracer.outboundMessage(seqNo);
+      runQuietly(tracer, t -> t.outboundMessage(seqNo));
     }
   }
 
@@ -199,7 +231,7 @@ public final class StatsTraceContext {
    */
   public void inboundMessage(int seqNo) {
     for (StreamTracer tracer : tracers) {
-      tracer.inboundMessage(seqNo);
+      runQuietly(tracer, t -> t.inboundMessage(seqNo));
     }
   }
 
@@ -210,7 +242,8 @@ public final class StatsTraceContext {
    */
   public void outboundMessageSent(int seqNo, long optionalWireSize, long optionalUncompressedSize) {
     for (StreamTracer tracer : tracers) {
-      tracer.outboundMessageSent(seqNo, optionalWireSize, optionalUncompressedSize);
+      runQuietly(
+          tracer, t -> t.outboundMessageSent(seqNo, optionalWireSize, optionalUncompressedSize));
     }
   }
 
@@ -221,7 +254,8 @@ public final class StatsTraceContext {
    */
   public void inboundMessageRead(int seqNo, long optionalWireSize, long optionalUncompressedSize) {
     for (StreamTracer tracer : tracers) {
-      tracer.inboundMessageRead(seqNo, optionalWireSize, optionalUncompressedSize);
+      runQuietly(
+          tracer, t -> t.inboundMessageRead(seqNo, optionalWireSize, optionalUncompressedSize));
     }
   }
 
@@ -232,7 +266,7 @@ public final class StatsTraceContext {
    */
   public void outboundUncompressedSize(long bytes) {
     for (StreamTracer tracer : tracers) {
-      tracer.outboundUncompressedSize(bytes);
+      runQuietly(tracer, t -> t.outboundUncompressedSize(bytes));
     }
   }
 
@@ -243,7 +277,7 @@ public final class StatsTraceContext {
    */
   public void outboundWireSize(long bytes) {
     for (StreamTracer tracer : tracers) {
-      tracer.outboundWireSize(bytes);
+      runQuietly(tracer, t -> t.outboundWireSize(bytes));
     }
   }
 
@@ -254,7 +288,7 @@ public final class StatsTraceContext {
    */
   public void inboundUncompressedSize(long bytes) {
     for (StreamTracer tracer : tracers) {
-      tracer.inboundUncompressedSize(bytes);
+      runQuietly(tracer, t -> t.inboundUncompressedSize(bytes));
     }
   }
 
@@ -265,7 +299,7 @@ public final class StatsTraceContext {
    */
   public void inboundWireSize(long bytes) {
     for (StreamTracer tracer : tracers) {
-      tracer.inboundWireSize(bytes);
+      runQuietly(tracer, t -> t.inboundWireSize(bytes));
     }
   }
 }
