@@ -32,6 +32,7 @@ import com.google.errorprone.annotations.CheckReturnValue;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.grpc.ChannelLogger;
 import io.grpc.ChannelLogger.ChannelLogLevel;
+import io.grpc.ClientStreamTracer;
 import io.grpc.ConnectivityState;
 import io.grpc.Grpc;
 import io.grpc.LoadBalancer.Helper;
@@ -999,6 +1000,29 @@ final class CachingRlsLbClient {
   static final Metadata.Key<String> RLS_DATA_KEY =
       Metadata.Key.of("X-Google-RLS-Data", Metadata.ASCII_STRING_MARSHALLER);
 
+  /** Attaches the RLS header only if this pick is used to create a stream. */
+  private static final class RlsHeaderAttachingTracerFactory extends ClientStreamTracer.Factory {
+    private static final ClientStreamTracer NOOP_TRACER = new ClientStreamTracer() {};
+
+    @Nullable
+    private final ClientStreamTracer.Factory delegate;
+    private final String headerData;
+
+    RlsHeaderAttachingTracerFactory(@Nullable ClientStreamTracer.Factory delegate,
+        String headerData) {
+      this.delegate = delegate;
+      this.headerData = headerData;
+    }
+
+    @Override
+    public ClientStreamTracer newClientStreamTracer(
+        ClientStreamTracer.StreamInfo info, Metadata headers) {
+      headers.discardAll(RLS_DATA_KEY);
+      headers.put(RLS_DATA_KEY, headerData);
+      return delegate == null ? NOOP_TRACER : delegate.newClientStreamTracer(info, headers);
+    }
+  }
+
   final class RlsPicker extends SubchannelPicker {
 
     private final RlsRequestFactory requestFactory;
@@ -1017,11 +1041,6 @@ final class CachingRlsLbClient {
           requestFactory.create(serviceName, methodName, args.getHeaders());
       final CachedRouteLookupResponse response = CachingRlsLbClient.this.get(lookupRequestKey);
 
-      if (response.getHeaderData() != null && !response.getHeaderData().isEmpty()) {
-        Metadata headers = args.getHeaders();
-        headers.discardAll(RLS_DATA_KEY);
-        headers.put(RLS_DATA_KEY, response.getHeaderData());
-      }
       String defaultTarget = lbPolicyConfig.getRouteLookupConfig().defaultTarget();
       boolean hasFallback = defaultTarget != null && !defaultTarget.isEmpty();
       if (response.hasData()) {
@@ -1045,6 +1064,11 @@ final class CachingRlsLbClient {
               pickResult.getDelayType(),
               "RLS child (" + childPolicyWrapper.getTarget() + ") delayed: "
                   + pickResult.getDelayReason());
+        }
+        String headerData = response.getHeaderData();
+        if (pickResult.getSubchannel() != null && headerData != null && !headerData.isEmpty()) {
+          return pickResult.copyWithStreamTracerFactory(
+              new RlsHeaderAttachingTracerFactory(pickResult.getStreamTracerFactory(), headerData));
         }
         return pickResult;
       } else if (response.hasError()) {
