@@ -57,7 +57,7 @@ public final class AltsProtocolNegotiator {
 
   static final String ALTS_MAX_CONCURRENT_HANDSHAKES_ENV_VARIABLE =
       "GRPC_ALTS_MAX_CONCURRENT_HANDSHAKES";
-  @VisibleForTesting static final int DEFAULT_ALTS_MAX_CONCURRENT_HANDSHAKES = 32;
+  @VisibleForTesting static final int DEFAULT_ALTS_MAX_CONCURRENT_HANDSHAKES = 100;
   private static final AsyncSemaphore handshakeSemaphore =
       new AsyncSemaphore(getAltsMaxConcurrentHandshakes());
 
