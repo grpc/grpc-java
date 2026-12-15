@@ -573,7 +573,11 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     .asRuntimeException());
                 return;
               }
-              if (!isDrainComplete(response.getRequestBody())
+              boolean isRequestDrainActive = requestDraining.get()
+                  || (response.getRequestDrainRequests()
+                      && !requestEosSent.get()
+                      && !requestDrainComplete.get());
+              if (!isRequestDrainActive
                   && expectedRequestResponse == EventType.REQUEST_HEADERS) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription(
@@ -591,7 +595,11 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     .asRuntimeException());
                 return;
               }
-              if (!isDrainComplete(response.getResponseBody())
+              boolean isResponseDrainActive = responseDraining.get()
+                  || (response.getRequestDrainResponses()
+                      && !responseTrailersSent.get()
+                      && !responseDrainComplete.get());
+              if (!isResponseDrainActive
                   && expectedResponseResponse == EventType.RESPONSE_HEADERS) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription(
@@ -1314,13 +1322,6 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       delayedCall.cancel(message, cause);
     }
 
-    private static boolean isDrainComplete(BodyResponse bodyResponse) {
-      return bodyResponse.hasResponse()
-          && bodyResponse.getResponse().hasBodyMutation()
-          && bodyResponse.getResponse().getBodyMutation().hasStreamedResponse()
-          && bodyResponse.getResponse().getBodyMutation().getStreamedResponse().getDrainComplete();
-    }
-
     @SuppressWarnings("unchecked")
     private void handleRequestBodyResponse(BodyResponse bodyResponse) {
       if (bodyResponse.hasResponse() && bodyResponse.getResponse().hasBodyMutation()) {
@@ -1600,6 +1601,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         } else {
           requestDrainComplete.set(true);
           requestDraining.set(false);
+          if (expectedRequestResponse == EventType.REQUEST_HEADERS) {
+            expectedRequestResponse = null;
+          }
         }
       }
       if (unexpected) {
@@ -1608,6 +1612,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             .asRuntimeException());
         return false;
       }
+      activateCall();
       drainPendingDrainingMessages();
       if (wrappedListener != null) {
         wrappedListener.onReadyNotify();
@@ -2063,13 +2068,16 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         if (!dataPlaneClientCall.responseDraining.get()) {
           return;
         }
-        if (savedHeaders != null) {
-          headersToDeliver = savedHeaders;
-          savedHeaders = null;
-        }
+        headersToDeliver = savedHeaders;
       }
       if (headersToDeliver != null) {
         proceedWithHeaders(headersToDeliver);
+      }
+      synchronized (dataPlaneClientCall.streamLock) {
+        if (dataPlaneClientCall.expectedResponseResponse == EventType.RESPONSE_HEADERS) {
+          dataPlaneClientCall.expectedResponseResponse = null;
+        }
+        savedHeaders = null;
       }
       dataPlaneClientCall.drainPendingMutatedResponseBodiesDirect(this);
       synchronized (dataPlaneClientCall.streamLock) {
