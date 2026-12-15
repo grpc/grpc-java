@@ -57,7 +57,9 @@ public final class AltsProtocolNegotiator {
 
   static final String ALTS_MAX_CONCURRENT_HANDSHAKES_ENV_VARIABLE =
       "GRPC_ALTS_MAX_CONCURRENT_HANDSHAKES";
-  @VisibleForTesting static final int DEFAULT_ALTS_MAX_CONCURRENT_HANDSHAKES = 100;
+  // Keep each direction at 50 so client + server handshakes stay within the handshaker
+  // server's 100-handshake limit (Java TSI blocks the event loop while waiting on the handshaker).
+  @VisibleForTesting static final int DEFAULT_ALTS_MAX_CONCURRENT_HANDSHAKES = 50;
   @VisibleForTesting
   static final AsyncSemaphore clientHandshakeSemaphore =
       new AsyncSemaphore(getAltsMaxConcurrentHandshakes());
