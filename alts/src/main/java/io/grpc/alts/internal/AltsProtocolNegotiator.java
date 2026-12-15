@@ -57,8 +57,14 @@ public final class AltsProtocolNegotiator {
 
   static final String ALTS_MAX_CONCURRENT_HANDSHAKES_ENV_VARIABLE =
       "GRPC_ALTS_MAX_CONCURRENT_HANDSHAKES";
-  @VisibleForTesting static final int DEFAULT_ALTS_MAX_CONCURRENT_HANDSHAKES = 32;
-  private static final AsyncSemaphore handshakeSemaphore =
+  // Keep each direction at 50 so client + server handshakes stay within the handshaker
+  // server's 100-handshake limit (Java TSI blocks the event loop while waiting on the handshaker).
+  @VisibleForTesting static final int DEFAULT_ALTS_MAX_CONCURRENT_HANDSHAKES = 50;
+  @VisibleForTesting
+  static final AsyncSemaphore clientHandshakeSemaphore =
+      new AsyncSemaphore(getAltsMaxConcurrentHandshakes());
+  @VisibleForTesting
+  static final AsyncSemaphore serverHandshakeSemaphore =
       new AsyncSemaphore(getAltsMaxConcurrentHandshakes());
 
   @Grpc.TransportAttr
@@ -130,7 +136,7 @@ public final class AltsProtocolNegotiator {
       NettyTsiHandshaker nettyHandshaker = new NettyTsiHandshaker(handshaker);
       ChannelHandler gnh = InternalProtocolNegotiators.grpcNegotiationHandler(grpcHandler);
       ChannelHandler thh = new TsiHandshakeHandler(
-          gnh, nettyHandshaker, new AltsHandshakeValidator(), handshakeSemaphore,
+          gnh, nettyHandshaker, new AltsHandshakeValidator(), clientHandshakeSemaphore,
           DEFAULT_HANDSHAKE_TIMEOUT_SECONDS, negotiationLogger);
       ChannelHandler wuah = InternalProtocolNegotiators.waitUntilActiveHandler(thh,
           negotiationLogger);
@@ -191,7 +197,7 @@ public final class AltsProtocolNegotiator {
       NettyTsiHandshaker nettyHandshaker = new NettyTsiHandshaker(handshaker);
       ChannelHandler gnh = InternalProtocolNegotiators.grpcNegotiationHandler(grpcHandler);
       ChannelHandler thh = new TsiHandshakeHandler(
-          gnh, nettyHandshaker, new AltsHandshakeValidator(), handshakeSemaphore,
+          gnh, nettyHandshaker, new AltsHandshakeValidator(), serverHandshakeSemaphore,
           DEFAULT_HANDSHAKE_TIMEOUT_SECONDS, negotiationLogger);
       ChannelHandler wuah = InternalProtocolNegotiators.waitUntilActiveHandler(thh,
           negotiationLogger);
@@ -304,7 +310,7 @@ public final class AltsProtocolNegotiator {
             handshakerFactory.newHandshaker(grpcHandler.getAuthority(), negotiationLogger); 
         NettyTsiHandshaker nettyHandshaker = new NettyTsiHandshaker(handshaker);
         securityHandler = new TsiHandshakeHandler(
-            gnh, nettyHandshaker, new AltsHandshakeValidator(), handshakeSemaphore,
+            gnh, nettyHandshaker, new AltsHandshakeValidator(), clientHandshakeSemaphore,
             DEFAULT_HANDSHAKE_TIMEOUT_SECONDS, negotiationLogger);
       } else {
         securityHandler = InternalProtocolNegotiators.clientTlsHandler(
@@ -444,7 +450,8 @@ public final class AltsProtocolNegotiator {
     }
   }
 
-  private static int getAltsMaxConcurrentHandshakes() {
+  @VisibleForTesting
+  static int getAltsMaxConcurrentHandshakes() {
     return getAltsMaxConcurrentHandshakes(
         System.getenv(ALTS_MAX_CONCURRENT_HANDSHAKES_ENV_VARIABLE));
   }
