@@ -23,6 +23,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
 
 import com.google.common.collect.ImmutableList;
 import io.grpc.Attributes;
@@ -46,7 +47,6 @@ import io.grpc.internal.GrpcAttributes;
 import io.grpc.internal.ObjectPool;
 import io.grpc.internal.TestUtils.NoopChannelLogger;
 import io.grpc.netty.GrpcHttp2ConnectionHandler;
-import io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.InternalProtocolNegotiationEvent;
 import io.grpc.netty.InternalProtocolNegotiator.ProtocolNegotiator;
 import io.grpc.netty.NettyChannelBuilder;
@@ -462,7 +462,6 @@ public class AltsProtocolNegotiatorTest {
     final Server handshakerServer;
     final ManagedChannel handshakerChannel;
     final ObjectPool<Channel> handshakerPool;
-    final SslContext sslContext;
     final Attributes.Key<String> originalClusterKey =
         GoogleDefaultProtocolNegotiatorFactory.clusterNameAttrKey;
     final Attributes.Key<String> testClusterKey =
@@ -480,13 +479,16 @@ public class AltsProtocolNegotiatorTest {
       handshakerServer = startFakeHandshakerServer(serverName, handshakerRequests);
       handshakerChannel = InProcessChannelBuilder.forName(serverName).directExecutor().build();
       handshakerPool = new FixedObjectPool<>(handshakerChannel);
-      sslContext = GrpcSslContexts.forClient().build();
     }
 
     void drain(AsyncSemaphore semaphore) {
       int maxHandshakes = AltsProtocolNegotiator.getAltsMaxConcurrentHandshakes();
       drainedSemaphore = semaphore;
-      drainedPermits = drainPermits(semaphore, permHolder.pipeline().firstContext(), maxHandshakes);
+      ChannelHandlerContext ctx = permHolder.pipeline().firstContext();
+      for (int i = 0; i < maxHandshakes; i++) {
+        assertThat(semaphore.acquire(ctx).isSuccess()).isTrue();
+        drainedPermits++;
+      }
     }
 
     void releaseOneDrainedPermit() {
@@ -509,7 +511,7 @@ public class AltsProtocolNegotiatorTest {
       GoogleDefaultProtocolNegotiatorFactory.clusterNameAttrKey = testClusterKey;
       return track(
           new GoogleDefaultProtocolNegotiatorFactory(
-              ImmutableList.<String>of(), handshakerPool, sslContext)
+              ImmutableList.<String>of(), handshakerPool, mock(SslContext.class))
               .newNegotiator());
     }
 
@@ -523,8 +525,8 @@ public class AltsProtocolNegotiatorTest {
       GoogleDefaultProtocolNegotiatorFactory.clusterNameAttrKey = originalClusterKey;
       // Release drained permits before closing channels so any still-queued handlers acquire and
       // immediately release via handlerRemoved0() without leaving stale promises in the queue.
-      if (drainedSemaphore != null) {
-        releasePermits(drainedSemaphore, drainedPermits);
+      for (; drainedPermits > 0; drainedPermits--) {
+        drainedSemaphore.release();
       }
       for (EmbeddedChannel testChannel : testChannels) {
         testChannel.finishAndReleaseAll();
@@ -598,22 +600,6 @@ public class AltsProtocolNegotiatorTest {
             })
         .build()
         .start();
-  }
-
-  private static int drainPermits(
-      AsyncSemaphore semaphore, ChannelHandlerContext ctx, int count) {
-    int acquired = 0;
-    for (int i = 0; i < count; i++) {
-      assertThat(semaphore.acquire(ctx).isSuccess()).isTrue();
-      acquired++;
-    }
-    return acquired;
-  }
-
-  private static void releasePermits(AsyncSemaphore semaphore, int count) {
-    for (int i = 0; i < count; i++) {
-      semaphore.release();
-    }
   }
 
   private CapturingGrpcHttp2ConnectionHandler capturingGrpcHandler() {
