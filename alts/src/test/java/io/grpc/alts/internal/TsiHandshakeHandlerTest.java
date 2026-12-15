@@ -22,6 +22,7 @@ import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -39,9 +40,11 @@ import io.netty.channel.ChannelPromise;
 import io.netty.channel.DefaultChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.mockito.ArgumentCaptor;
 
 @RunWith(JUnit4.class)
 public class TsiHandshakeHandlerTest {
@@ -53,19 +56,33 @@ public class TsiHandshakeHandlerTest {
       new AltsHandshakerClient(stub, new AltsHandshakerOptions(null), logger);
   private final HandshakeValidator validator = mock(HandshakeValidator.class);
   private Throwable failure;
-  private final EmbeddedChannel channel = new EmbeddedChannel(
-      new TsiHandshakeHandler(new ChannelInboundHandlerAdapter(),
-          new NettyTsiHandshaker(new AltsTsiHandshaker(true, client, logger)),
-          validator, semaphore, HANDSHAKE_TIMEOUT_SECONDS, logger),
-      new ChannelInboundHandlerAdapter() {
-        @Override
-        public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-          failure = cause;
-          // The transport's WriteBufferingAndExceptionHandler closes on negotiation failure.
-          ctx.close();
-        }
-      });
-  private final ChannelHandlerContext ctx = channel.pipeline().firstContext();
+  private EmbeddedChannel channel;
+  private ChannelHandlerContext ctx;
+
+  @Before
+  public void setUp() {
+    initChannel(/* isClient= */ true);
+  }
+
+  private void initChannel(boolean isClient) {
+    if (channel != null) {
+      channel.finishAndReleaseAll();
+    }
+    failure = null;
+    channel = new EmbeddedChannel(
+        new TsiHandshakeHandler(new ChannelInboundHandlerAdapter(),
+            new NettyTsiHandshaker(new AltsTsiHandshaker(isClient, client, logger)),
+            validator, semaphore, HANDSHAKE_TIMEOUT_SECONDS, logger),
+        new ChannelInboundHandlerAdapter() {
+          @Override
+          public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            failure = cause;
+            // The transport's WriteBufferingAndExceptionHandler closes on negotiation failure.
+            ctx.close();
+          }
+        });
+    ctx = channel.pipeline().firstContext();
+  }
 
   @After
   public void tearDown() {
@@ -181,6 +198,117 @@ public class TsiHandshakeHandlerTest {
 
     semaphore.release();
     assertThat(afterNext.isSuccess()).isTrue();
+    assertThat(semaphore.acquire(ctx).isDone()).isFalse();
+  }
+
+  @Test
+  public void serverSilentConnectionDoesNotAcquirePermitAndTimesOut() throws Exception {
+    initChannel(/* isClient= */ false);
+    startHandshake();
+
+    ChannelFuture probe = semaphore.acquire(ctx);
+    assertThat(probe.isSuccess()).isTrue();
+    semaphore.release();
+
+    // Empty read must not acquire a permit or invoke the handshaker.
+    channel.writeInbound(Unpooled.EMPTY_BUFFER);
+    probe = semaphore.acquire(ctx);
+    assertThat(probe.isSuccess()).isTrue();
+    semaphore.release();
+    verify(stub, never()).send(any());
+
+    channel.advanceTimeBy(HANDSHAKE_TIMEOUT_SECONDS, SECONDS);
+    channel.runScheduledPendingTasks();
+
+    assertHandshakeTimedOut();
+    verify(stub, never()).send(any());
+    assertThat(semaphore.acquire(ctx).isSuccess()).isTrue();
+  }
+
+  @Test
+  public void serverSilentDisconnectDoesNotAcquirePermit() throws Exception {
+    initChannel(/* isClient= */ false);
+    startHandshake();
+
+    channel.close();
+
+    verify(stub, never()).send(any());
+    assertThat(semaphore.acquire(ctx).isSuccess()).isTrue();
+  }
+
+  @Test
+  public void serverAcquiresPermitOnFirstByteAndCompletesHandshake() throws Exception {
+    initChannel(/* isClient= */ false);
+    byte[] peerFrame = MockAltsHandshakerResp.getOutFrame().toByteArray();
+    when(stub.send(any())).thenReturn(
+        MockAltsHandshakerResp.getEmptyOutFrameResponse(1),
+        MockAltsHandshakerResp.getFinishedResponse(peerFrame.length));
+    when(validator.validatePeerObject(any())).thenReturn(
+        new HandshakeValidator.SecurityDetails(SecurityLevel.PRIVACY_AND_INTEGRITY, null));
+
+    startHandshake();
+    ChannelFuture probe = semaphore.acquire(ctx);
+    assertThat(probe.isSuccess()).isTrue();
+    semaphore.release();
+
+    // First inbound byte acquires the permit and starts the server handshake.
+    channel.writeInbound(Unpooled.wrappedBuffer(new byte[] {1}));
+    ChannelFuture next = semaphore.acquire(ctx);
+    assertThat(next.isDone()).isFalse();
+    verify(stub, times(1)).send(any());
+
+    channel.writeInbound(Unpooled.wrappedBuffer(peerFrame));
+    assertThat(channel.pipeline().get(TsiFrameHandler.class)).isNotNull();
+    assertThat(next.isSuccess()).isTrue();
+    assertThat(semaphore.acquire(ctx).isDone()).isFalse();
+  }
+
+  @Test
+  public void serverQueuesOnFirstByteAndProcessesBufferedBytesOnPermit() throws Exception {
+    initChannel(/* isClient= */ false);
+    when(stub.send(any())).thenReturn(MockAltsHandshakerResp.getFinishedResponse(4));
+    when(validator.validatePeerObject(any())).thenReturn(
+        new HandshakeValidator.SecurityDetails(SecurityLevel.PRIVACY_AND_INTEGRITY, null));
+    assertThat(semaphore.acquire(ctx).isSuccess()).isTrue();
+
+    startHandshake();
+    // Arrival of multiple chunks before permit grant must queue once and buffer all bytes.
+    channel.writeInbound(Unpooled.wrappedBuffer(new byte[] {1, 2}));
+    channel.writeInbound(Unpooled.wrappedBuffer(new byte[] {3, 4}));
+    ChannelFuture next = semaphore.acquire(ctx);
+    assertThat(next.isDone()).isFalse();
+    assertThat(channel.outboundMessages()).isEmpty();
+    verify(stub, never()).send(any());
+
+    semaphore.release();
+    channel.runPendingTasks();
+
+    ArgumentCaptor<HandshakerReq> reqCaptor = ArgumentCaptor.forClass(HandshakerReq.class);
+    verify(stub, times(1)).send(reqCaptor.capture());
+    assertThat(reqCaptor.getValue().getServerStart().getInBytes().toByteArray())
+        .isEqualTo(new byte[] {1, 2, 3, 4});
+    assertThat(channel.outboundMessages()).hasSize(1);
+    assertThat(channel.pipeline().get(TsiFrameHandler.class)).isNotNull();
+    assertThat(next.isSuccess()).isTrue();
+    assertThat(semaphore.acquire(ctx).isDone()).isFalse();
+  }
+
+  @Test
+  public void serverChannelInactiveWhileQueuedReleasesPermitOnLateDelivery() throws Exception {
+    initChannel(/* isClient= */ false);
+    assertThat(semaphore.acquire(ctx).isSuccess()).isTrue();
+    startHandshake();
+
+    channel.writeInbound(Unpooled.wrappedBuffer(new byte[] {1}));
+    channel.pipeline().fireChannelInactive();
+    ChannelFuture next = semaphore.acquire(ctx);
+    assertThat(next.isDone()).isFalse();
+
+    semaphore.release();
+    channel.runPendingTasks();
+
+    verify(stub, never()).send(any());
+    assertThat(next.isSuccess()).isTrue();
     assertThat(semaphore.acquire(ctx).isDone()).isFalse();
   }
 

@@ -34,6 +34,7 @@ import io.grpc.internal.GrpcAttributes;
 import io.grpc.netty.InternalProtocolNegotiationEvent;
 import io.grpc.netty.ProtocolNegotiationEvent;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler;
@@ -107,8 +108,10 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
   }
 
   /**
-   * Constructs a TsHandshakeHandler. If a semaphore is provided, a permit from the semaphore is
-   * required to start the handshake and is returned when the handshake ends.
+   * Constructs a TsiHandshakeHandler. If a semaphore is provided, a permit from the semaphore is
+   * required to start the handshake and is returned when the handshake ends. When the handshaker
+   * expects peer initiation, permit acquisition is deferred until the first handshake byte arrives
+   * from the peer.
    */
   public TsiHandshakeHandler(
       ChannelHandler next, NettyTsiHandshaker handshaker, HandshakeValidator handshakeValidator,
@@ -130,6 +133,10 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
 
   @Override
   protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
+    if (!in.isReadable() || !acquirePermit(ctx)) {
+      return;
+    }
+
     // Process the data. If we need to send more data, do so now.
     if (handshaker.processBytesFromPeer(in) && handshaker.isInProgress()) {
       sendHandshake(ctx);
@@ -177,38 +184,66 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
               .asException());
         }
       }, ctx.executor());
-      ChannelFuture acquire = semaphoreAcquire(ctx);
-      if (acquire.isSuccess()) {
-        semaphoreAcquired = true;
+      if (!handshaker.expectsPeerInitiation() && acquirePermit(ctx)) {
         sendHandshake(ctx);
-      } else {
-        pendingAcquire = acquire;
-        acquire.addListener(new ChannelFutureListener() {
-          @Override public void operationComplete(ChannelFuture future) {
-            pendingAcquire = null;
-            if (future.isCancelled()) {
-              return;
-            }
-            if (!future.isSuccess()) {
-              ctx.fireExceptionCaught(future.cause());
-              return;
-            }
-            if (ctx.isRemoved()) {
-              semaphoreRelease();
-              return;
-            }
-            semaphoreAcquired = true;
-            try {
-              sendHandshake(ctx);
-            } catch (Exception ex) {
-              ctx.fireExceptionCaught(ex);
-            }
-            ctx.flush();
-          }
-        });
       }
     } else {
       super.userEventTriggered(ctx, evt);
+    }
+  }
+
+  private boolean acquirePermit(final ChannelHandlerContext ctx) {
+    if (semaphoreAcquired) {
+      return true;
+    }
+    if (pendingAcquire != null) {
+      return false;
+    }
+    ChannelFuture acquire = semaphoreAcquire(ctx);
+    if (acquire.isSuccess()) {
+      semaphoreAcquired = true;
+      return true;
+    }
+    pendingAcquire = acquire;
+    acquire.addListener(new ChannelFutureListener() {
+      @Override public void operationComplete(ChannelFuture future) {
+        pendingAcquire = null;
+        if (future.isCancelled()) {
+          return;
+        }
+        if (!future.isSuccess()) {
+          ctx.fireExceptionCaught(future.cause());
+          return;
+        }
+        if (ctx.isRemoved()) {
+          semaphoreRelease();
+          return;
+        }
+        resumeAfterPermitAcquired(ctx);
+      }
+    });
+    return false;
+  }
+
+  private void resumeAfterPermitAcquired(ChannelHandlerContext ctx) {
+    boolean expectsPeer = handshaker.expectsPeerInitiation();
+    if (expectsPeer && !internalBuffer().isReadable()) {
+      semaphoreRelease();
+      return;
+    }
+    semaphoreAcquired = true;
+    try {
+      if (!expectsPeer) {
+        sendHandshake(ctx);
+      }
+      if (!ctx.isRemoved() && internalBuffer().isReadable()) {
+        channelRead(ctx, Unpooled.EMPTY_BUFFER);
+      }
+    } catch (Exception ex) {
+      ctx.fireExceptionCaught(ex);
+    }
+    if (!ctx.isRemoved()) {
+      ctx.flush();
     }
   }
 
