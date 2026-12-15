@@ -7001,7 +7001,7 @@ public class ExternalProcessorClientInterceptorTest {
 
   @Test
   @SuppressWarnings("unchecked")
-  public void testHalfCloseEarlyWhenDrainingAndNoMessagesSent() throws Exception {
+  public void testHalfCloseDeferredWhenDrainingAndNoMessagesSent() throws Exception {
     String uniqueExtProcServerName = InProcessServerBuilder.generateName();
     ExternalProcessor proto = ExternalProcessor.newBuilder()
         .setGrpcService(GrpcService.newBuilder()
@@ -7022,6 +7022,7 @@ public class ExternalProcessorClientInterceptorTest {
     ExternalProcessorFilterConfig filterConfig = configOrError.config;
 
     final CountDownLatch drainSentLatch = new CountDownLatch(1);
+    final CountDownLatch filterSentDrainLatch = new CountDownLatch(1);
     final AtomicReference<StreamObserver<ProcessingResponse>> extProcResponseObserverRef =
         new AtomicReference<>();
     ExternalProcessorGrpc.ExternalProcessorImplBase extProcImpl =
@@ -7035,11 +7036,22 @@ public class ExternalProcessorClientInterceptorTest {
               @Override
               public void onNext(ProcessingRequest request) {
                 if (request.hasRequestHeaders()) {
-                  responseObserver.onNext(ProcessingResponse.newBuilder()
-                      .setRequestHeaders(HeadersResponse.newBuilder().build())
-                      .setRequestDrainRequests(true)
-                      .build());
+                  synchronized (responseObserver) {
+                    responseObserver.onNext(ProcessingResponse.newBuilder()
+                        .setRequestHeaders(HeadersResponse.newBuilder().build())
+                        .setRequestDrainRequests(true)
+                        .build());
+                  }
                   drainSentLatch.countDown();
+                } else if (request.hasRequestBody()
+                    && request.getRequestBody().getDrainComplete()) {
+                  filterSentDrainLatch.countDown();
+                } else if (request.hasResponseHeaders()) {
+                  synchronized (responseObserver) {
+                    responseObserver.onNext(ProcessingResponse.newBuilder()
+                        .setResponseHeaders(HeadersResponse.newBuilder().build())
+                        .build());
+                  }
                 }
               }
 
@@ -7047,7 +7059,11 @@ public class ExternalProcessorClientInterceptorTest {
               public void onError(Throwable t) {}
 
               @Override
-              public void onCompleted() {}
+              public void onCompleted() {
+                synchronized (responseObserver) {
+                  responseObserver.onCompleted();
+                }
+              }
             };
           }
         };
@@ -7065,6 +7081,8 @@ public class ExternalProcessorClientInterceptorTest {
         filterConfig, channelManager, scheduler, FAKE_CONTEXT);
 
     final CountDownLatch serverHalfClosedLatch = new CountDownLatch(1);
+    final List<String> backendReceivedMessages = new CopyOnWriteArrayList<>();
+    final CountDownLatch backendReceivedSyntheticLatch = new CountDownLatch(1);
     dataPlaneServiceRegistry.addService(ServerServiceDefinition.builder("test.TestService")
         .addMethod(METHOD_BIDI_STREAMING, ServerCalls.asyncBidiStreamingCall(
             new ServerCalls.BidiStreamingMethod<String, String>() {
@@ -7072,7 +7090,10 @@ public class ExternalProcessorClientInterceptorTest {
               public StreamObserver<String> invoke(StreamObserver<String> responseObserver) {
                 return new StreamObserver<String>() {
                   @Override
-                  public void onNext(String value) {}
+                  public void onNext(String value) {
+                    backendReceivedMessages.add(value);
+                    backendReceivedSyntheticLatch.countDown();
+                  }
 
                   @Override
                   public void onError(Throwable t) {}
@@ -7090,25 +7111,65 @@ public class ExternalProcessorClientInterceptorTest {
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName).directExecutor().build());
 
+    final AtomicReference<Status> appReceivedStatus = new AtomicReference<>();
+    final CountDownLatch appCloseLatch = new CountDownLatch(1);
     CallOptions callOptions = DEFAULT_CALL_OPTIONS.withExecutor(MoreExecutors.directExecutor());
     ClientCall<String, String> proxyCall =
         interceptCall(interceptor, METHOD_BIDI_STREAMING, callOptions, dataPlaneChannel);
-    proxyCall.start(new ClientCall.Listener<String>() {}, new Metadata());
+    proxyCall.start(new ClientCall.Listener<String>() {
+      @Override
+      public void onClose(Status status, Metadata trailers) {
+        appReceivedStatus.set(status);
+        appCloseLatch.countDown();
+      }
+    }, new Metadata());
     proxyCall.request(10);
 
     assertThat(drainSentLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(filterSentDrainLatch.await(5, TimeUnit.SECONDS)).isTrue();
 
-    // Call is now in DRAINING state. No body messages were sent.
-    // Call halfClose(). It should proceed immediately.
+    // Call is now in DRAINING state. Even with no body messages sent, halfClose() is deferred
+    // until drain completes and outboundPassThroughMode is set.
     proxyCall.halfClose();
+    assertThat(serverHalfClosedLatch.await(500, TimeUnit.MILLISECONDS)).isFalse();
 
-    // Verify downstream server receives half-close IMMEDIATELY.
-    assertThat(serverHalfClosedLatch.await(1, TimeUnit.SECONDS)).isTrue();
-
-    // Cleanup
-    if (extProcResponseObserverRef.get() != null) {
-      extProcResponseObserverRef.get().onCompleted();
+    // Ext-proc injects a synthetic request message during draining before sending drain_complete.
+    synchronized (extProcResponseObserverRef.get()) {
+      extProcResponseObserverRef.get().onNext(ProcessingResponse.newBuilder()
+          .setRequestBody(BodyResponse.newBuilder()
+              .setResponse(CommonResponse.newBuilder()
+                  .setBodyMutation(BodyMutation.newBuilder()
+                      .setStreamedResponse(StreamedBodyResponse.newBuilder()
+                          .setBody(ByteString.copyFromUtf8("synthetic-from-ext-proc"))
+                          .build())
+                      .build())
+                  .build())
+              .build())
+          .build());
     }
+    assertThat(backendReceivedSyntheticLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(backendReceivedMessages).containsExactly("synthetic-from-ext-proc");
+    assertThat(serverHalfClosedLatch.getCount()).isEqualTo(1);
+
+    // Complete request drain -> deferred half-close is now forwarded to upstream server.
+    synchronized (extProcResponseObserverRef.get()) {
+      extProcResponseObserverRef.get().onNext(ProcessingResponse.newBuilder()
+          .setRequestBody(BodyResponse.newBuilder()
+              .setResponse(CommonResponse.newBuilder()
+                  .setBodyMutation(BodyMutation.newBuilder()
+                      .setStreamedResponse(StreamedBodyResponse.newBuilder()
+                          .setDrainComplete(true)
+                          .build())
+                      .build())
+                  .build())
+              .build())
+          .build());
+    }
+    assertThat(serverHalfClosedLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(appCloseLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(appReceivedStatus.get().getCode()).isEqualTo(Status.Code.OK);
+    assertThat(backendReceivedMessages).containsExactly("synthetic-from-ext-proc");
+
     channelManager.close();
   }
 

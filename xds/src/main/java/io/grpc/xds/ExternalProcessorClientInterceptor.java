@@ -1257,24 +1257,10 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       synchronized (streamLock) {
         if (outboundPassThroughMode.get()) {
           sendHalfCloseNow = true;
-        } else if (extProcStreamState.get().isCompleted()) {
+        } else if (extProcStreamState.get().isCompleted()
+            || requestDraining.get()
+            || requestDrainComplete.get()) {
           pendingHalfClose.set(true);
-        } else if (requestDraining.get() || requestDrainComplete.get()) {
-          boolean canProceed = false;
-          if (currentProcessingMode.getRequestBodyMode() == ProcessingMode.BodySendMode.NONE) {
-            canProceed = true;
-          } else if (pendingUpstreamBodyMessages.isEmpty()
-              && pendingRequestBodyMessages.isEmpty()
-              && pendingDrainingMessages.isEmpty()) {
-            if (requestDrainComplete.get() || !bodyMessageSentToExtProc.get()) {
-              canProceed = true;
-            }
-          }
-          if (canProceed) {
-            sendHalfCloseNow = true;
-          } else {
-            pendingHalfClose.set(true);
-          }
         } else if (currentProcessingMode.getRequestBodyMode()
             == ProcessingMode.BodySendMode.NONE) {
           sendHalfCloseNow = true;
