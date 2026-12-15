@@ -748,6 +748,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                             == ProcessingMode.BodySendMode.GRPC
                         && !requestDrainComplete.get()
                         && !requestEosSent.get()
+                        && !pendingUpstreamHalfClose.get()
                         && !requestSideClosed.get());
             boolean responseDrainRequired =
                 responseDraining.get()
@@ -1121,7 +1122,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       if (aborted.get()) {
         return;
       }
-      if (requestSideClosed.get()) {
+      if (pendingUpstreamHalfClose.get() || requestSideClosed.get()) {
         // External processor already closed the request stream. Discard further messages.
         return;
       }
@@ -1142,7 +1143,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       }
 
       synchronized (streamLock) {
-        if (aborted.get() || requestSideClosed.get()) {
+        if (aborted.get() || pendingUpstreamHalfClose.get() || requestSideClosed.get()) {
           return;
         }
         if (outboundPassThroughMode.get()) {
@@ -1472,9 +1473,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           if (!pendingUpstreamBodyMessages.isEmpty() && isUpstreamReady()) {
             body = pendingUpstreamBodyMessages.poll();
             accumulatedWindowUpdateSidestreamToUpstream += body.size();
-            if (pendingUpstreamBodyMessages.isEmpty()
-                && pendingUpstreamHalfClose.compareAndSet(true, false)) {
-              triggerHalfClose = true;
+            if (pendingUpstreamBodyMessages.isEmpty() && pendingUpstreamHalfClose.get()) {
+              triggerHalfClose = requestSideClosed.compareAndSet(false, true);
+              pendingUpstreamHalfClose.set(false);
             }
           }
         }
@@ -1484,9 +1485,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         proceedWithSendMessage((ReqT) new KnownLengthInputStream(body));
         trySendAccumulatedWindowUpdates();
         if (triggerHalfClose) {
-          if (requestSideClosed.compareAndSet(false, true)) {
-            proceedWithHalfClose();
-          }
+          proceedWithHalfClose();
         }
       }
     }
@@ -1531,6 +1530,16 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       listener.closeAfterImmediateResponse();
     }
 
+    @GuardedBy("streamLock")
+    private void closePendingDrainingMessages() {
+      ReqT queued;
+      while ((queued = pendingDrainingMessages.poll()) != null) {
+        if (queued instanceof InputStream) {
+          GrpcUtil.closeQuietly((InputStream) queued);
+        }
+      }
+    }
+
     @SuppressWarnings("unchecked")
     private void drainPendingDrainingMessages() {
       while (true) {
@@ -1542,17 +1551,25 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           if (isCancelledOrAborted()) {
             pendingUpstreamBodyMessages.clear();
             pendingRequestBodyMessages.clear();
-            ReqT queued;
-            while ((queued = pendingDrainingMessages.poll()) != null) {
-              if (queued instanceof InputStream) {
-                GrpcUtil.closeQuietly((InputStream) queued);
-              }
-            }
+            closePendingDrainingMessages();
             return;
           }
           if (!pendingUpstreamBodyMessages.isEmpty() && isUpstreamReady()) {
             msg = pendingUpstreamBodyMessages.poll();
             isMutated = true;
+            if (pendingUpstreamBodyMessages.isEmpty() && pendingUpstreamHalfClose.get()) {
+              triggerHalfClose = requestSideClosed.compareAndSet(false, true);
+              pendingUpstreamHalfClose.set(false);
+              pendingRequestBodyMessages.clear();
+              closePendingDrainingMessages();
+              outboundPassThroughMode.set(true);
+            }
+          } else if (pendingUpstreamBodyMessages.isEmpty() && pendingUpstreamHalfClose.get()) {
+            triggerHalfClose = requestSideClosed.compareAndSet(false, true);
+            pendingUpstreamHalfClose.set(false);
+            pendingRequestBodyMessages.clear();
+            closePendingDrainingMessages();
+            outboundPassThroughMode.set(true);
           } else if (pendingUpstreamBodyMessages.isEmpty()
               && !pendingRequestBodyMessages.isEmpty() && isUpstreamReady()) {
             msg = pendingRequestBodyMessages.poll();
@@ -1564,31 +1581,33 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             isMutated = false;
           }
 
-          if (msg == null) {
+          if (msg == null && !triggerHalfClose) {
             if (pendingUpstreamBodyMessages.isEmpty()
                 && pendingRequestBodyMessages.isEmpty()
                 && pendingDrainingMessages.isEmpty()) {
-              outboundPassThroughMode.set(true);
               if (appHalfClosed.get()) {
-                triggerHalfClose = true;
+                triggerHalfClose = requestSideClosed.compareAndSet(false, true);
               }
+              outboundPassThroughMode.set(true);
             }
           }
         }
 
-        if (msg == null) {
-          if (triggerHalfClose) {
-            if (requestSideClosed.compareAndSet(false, true)) {
-              proceedWithHalfClose();
-            }
+        if (msg != null) {
+          if (isMutated) {
+            proceedWithSendMessage((ReqT) new KnownLengthInputStream((ByteString) msg));
+          } else {
+            proceedWithSendMessage((ReqT) msg);
           }
+        }
+
+        if (triggerHalfClose) {
+          proceedWithHalfClose();
           break;
         }
 
-        if (isMutated) {
-          proceedWithSendMessage((ReqT) new KnownLengthInputStream((ByteString) msg));
-        } else {
-          proceedWithSendMessage((ReqT) msg);
+        if (msg == null) {
+          break;
         }
       }
     }
