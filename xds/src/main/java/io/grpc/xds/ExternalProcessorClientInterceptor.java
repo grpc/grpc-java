@@ -609,7 +609,8 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
               }
             }
 
-            // 1. Client Headers
+            // Phase 1: Validate & mutate headers/trailers and validate/handle bodies before
+            // initiating any drain.
             if (response.hasRequestHeaders()) {
               if (response.getRequestHeaders().hasResponse()) {
                 if (response.getRequestHeaders().getResponse().getStatus()
@@ -625,53 +626,12 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     mutationFilter,
                     HeaderMutator.HEADER_MUTATOR);
               }
-            }
-
-            if (response.getRequestDrainRequests()
-                && currentProcessingMode.getRequestBodyMode()
-                    == ProcessingMode.BodySendMode.GRPC) {
-              synchronized (streamLock) {
-                if (!requestEosSent.get()
-                    && !requestDrainComplete.get()
-                    && requestDraining.compareAndSet(false, true)) {
-                  ProcessingRequest.Builder builder = ProcessingRequest.newBuilder()
-                      .setRequestBody(HttpBody.newBuilder()
-                          .setDrainComplete(true)
-                          .build());
-                  mergeAccumulatedWindowUpdates(builder);
-                  sendToExtProc(builder.build());
-                }
+            } else if (response.hasRequestBody()) {
+              if (!validateCompressionSupport(response.getRequestBody())
+                  || !handleRequestBodyResponse(response.getRequestBody())) {
+                return;
               }
-            }
-            if (response.getRequestDrainResponses()
-                && currentProcessingMode.getResponseBodyMode()
-                    == ProcessingMode.BodySendMode.GRPC) {
-              synchronized (streamLock) {
-                if (!responseTrailersSent.get()
-                    && !responseDrainComplete.get()
-                    && responseDraining.compareAndSet(false, true)) {
-                  ProcessingRequest.Builder builder = ProcessingRequest.newBuilder()
-                      .setResponseBody(HttpBody.newBuilder()
-                          .setDrainComplete(true)
-                          .build());
-                  mergeAccumulatedWindowUpdates(builder);
-                  sendToExtProc(builder.build());
-                }
-              }
-            }
-
-            if (response.hasRequestHeaders()) {
-              activateCall();
-            }
-
-            // 2. Client Message (Request Body)
-            if (response.hasRequestBody()) {
-              if (validateCompressionSupport(response.getRequestBody())) {
-                handleRequestBodyResponse(response.getRequestBody());
-              }
-            }
-            // 4. Server Headers
-            else if (response.hasResponseHeaders()) {
+            } else if (response.hasResponseHeaders()) {
               if (response.getResponseHeaders().hasResponse()) {
                 if (response.getResponseHeaders().getResponse().getStatus()
                     == CommonResponse.ResponseStatus.CONTINUE_AND_REPLACE) {
@@ -688,20 +648,12 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     mutationFilter,
                     HeaderMutator.HEADER_MUTATOR);
               }
-              if (wrappedListener.isTrailersOnly()) {
-                wrappedListener.proceedWithClose();
-              } else {
-                wrappedListener.proceedWithHeaders();
+            } else if (response.hasResponseBody()) {
+              if (!validateCompressionSupport(response.getResponseBody())
+                  || !handleResponseBodyResponse(response.getResponseBody(), wrappedListener)) {
+                return;
               }
-            }
-            // 5. Server Message (Response Body)
-            else if (response.hasResponseBody()) {
-              if (validateCompressionSupport(response.getResponseBody())) {
-                handleResponseBodyResponse(response.getResponseBody(), wrappedListener);
-              }
-            }
-            // 6. Response Trailers
-            else if (response.hasResponseTrailers()) {
+            } else if (response.hasResponseTrailers()) {
               if (response.getResponseTrailers().hasHeaderMutation()) {
                 applyHeaderMutations(
                     wrappedListener.getSavedTrailers(),
@@ -709,6 +661,56 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     mutationFilter,
                     HeaderMutator.HEADER_MUTATOR);
               }
+            }
+
+            // Phase 2: Initiate draining after payload validation and body handling succeed.
+            boolean isTerminalResponse = response.hasResponseTrailers()
+                || (response.hasResponseHeaders() && wrappedListener.isTrailersOnly());
+            if (!isTerminalResponse) {
+              if (response.getRequestDrainRequests()
+                  && currentProcessingMode.getRequestBodyMode()
+                      == ProcessingMode.BodySendMode.GRPC) {
+                synchronized (streamLock) {
+                  if (!requestEosSent.get()
+                      && !requestDrainComplete.get()
+                      && requestDraining.compareAndSet(false, true)) {
+                    ProcessingRequest.Builder builder = ProcessingRequest.newBuilder()
+                        .setRequestBody(HttpBody.newBuilder()
+                            .setDrainComplete(true)
+                            .build());
+                    mergeAccumulatedWindowUpdates(builder);
+                    sendToExtProc(builder.build());
+                  }
+                }
+              }
+              if (response.getRequestDrainResponses()
+                  && currentProcessingMode.getResponseBodyMode()
+                      == ProcessingMode.BodySendMode.GRPC) {
+                synchronized (streamLock) {
+                  if (!responseTrailersSent.get()
+                      && !responseDrainComplete.get()
+                      && responseDraining.compareAndSet(false, true)) {
+                    ProcessingRequest.Builder builder = ProcessingRequest.newBuilder()
+                        .setResponseBody(HttpBody.newBuilder()
+                            .setDrainComplete(true)
+                            .build());
+                    mergeAccumulatedWindowUpdates(builder);
+                    sendToExtProc(builder.build());
+                  }
+                }
+              }
+            }
+
+            // Phase 3: Activate call / deliver headers or close after drain initiation.
+            if (response.hasRequestHeaders()) {
+              activateCall();
+            } else if (response.hasResponseHeaders()) {
+              if (wrappedListener.isTrailersOnly()) {
+                wrappedListener.proceedWithClose();
+              } else {
+                wrappedListener.proceedWithHeaders();
+              }
+            } else if (response.hasResponseTrailers()) {
               wrappedListener.proceedWithClose();
             }
 
@@ -1323,7 +1325,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     }
 
     @SuppressWarnings("unchecked")
-    private void handleRequestBodyResponse(BodyResponse bodyResponse) {
+    private boolean handleRequestBodyResponse(BodyResponse bodyResponse) {
       if (bodyResponse.hasResponse() && bodyResponse.getResponse().hasBodyMutation()) {
         BodyMutation mutation = bodyResponse.getResponse().getBodyMutation();
         if (mutation.hasStreamedResponse()) {
@@ -1331,7 +1333,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           boolean isEndOfStream = streamed.getEndOfStream();
           if (streamed.getDrainComplete()) {
             if (!handleRequestDrainComplete()) {
-              return;
+              return false;
             }
           } else {
             boolean isEndOfStreamWithoutMessage =
@@ -1370,17 +1372,17 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           }
         }
       }
+      return true;
     }
 
-    private void handleResponseBodyResponse(
+    private boolean handleResponseBodyResponse(
         BodyResponse bodyResponse, DataPlaneListener<RespT> listener) {
       if (bodyResponse.hasResponse() && bodyResponse.getResponse().hasBodyMutation()) {
         BodyMutation mutation = bodyResponse.getResponse().getBodyMutation();
         if (mutation.hasStreamedResponse()) {
           StreamedBodyResponse streamed = mutation.getStreamedResponse();
           if (streamed.getDrainComplete()) {
-            handleResponseDrainComplete();
-            return;
+            return handleResponseDrainComplete();
           }
           outstandingResponseBodyMessages.updateAndGet(c -> c > 0 ? c - 1 : 0);
           ByteString body = streamed.getBody();
@@ -1391,6 +1393,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           deliverResponseBody(body, listener);
         }
       }
+      return true;
     }
 
     private void deliverResponseBody(ByteString body, DataPlaneListener<RespT> listener) {
@@ -1620,14 +1623,15 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       return true;
     }
 
-    private void handleResponseDrainComplete() {
+    private boolean handleResponseDrainComplete() {
       if (!responseDraining.get()) {
         internalOnError(Status.UNAVAILABLE
             .withDescription("Received unexpected response drain_complete from external processor")
             .asRuntimeException());
-        return;
+        return false;
       }
       wrappedListener.unblockAfterResponseDrain();
+      return true;
     }
 
     private void handleFailOpen(DataPlaneListener<RespT> listener) {
