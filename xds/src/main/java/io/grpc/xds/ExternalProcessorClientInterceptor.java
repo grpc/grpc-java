@@ -1316,31 +1316,28 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         BodyMutation mutation = bodyResponse.getResponse().getBodyMutation();
         if (mutation.hasStreamedResponse()) {
           StreamedBodyResponse streamed = mutation.getStreamedResponse();
-          boolean isEndOfStream = streamed.getEndOfStream();
           if (streamed.getDrainComplete()) {
-            if (!handleRequestDrainComplete()) {
-              return false;
+            return handleRequestDrainComplete();
+          }
+          boolean isEndOfStream = streamed.getEndOfStream();
+          boolean isEndOfStreamWithoutMessage =
+              isEndOfStream && streamed.getEndOfStreamWithoutMessage();
+          if (!isEndOfStreamWithoutMessage) {
+            outstandingRequestBodyMessages.updateAndGet(c -> c > 0 ? c - 1 : 0);
+            ByteString body = streamed.getBody();
+            boolean sendImmediately = false;
+            synchronized (streamLock) {
+              sidestreamToUpstreamWindow -= body.size();
+              if (pendingUpstreamBodyMessages.isEmpty() && isUpstreamReady()) {
+                sendImmediately = true;
+                accumulatedWindowUpdateSidestreamToUpstream += body.size();
+              } else {
+                pendingUpstreamBodyMessages.add(body);
+              }
             }
-          } else {
-            boolean isEndOfStreamWithoutMessage =
-                isEndOfStream && streamed.getEndOfStreamWithoutMessage();
-            if (!isEndOfStreamWithoutMessage) {
-              outstandingRequestBodyMessages.updateAndGet(c -> c > 0 ? c - 1 : 0);
-              ByteString body = streamed.getBody();
-              boolean sendImmediately = false;
-              synchronized (streamLock) {
-                sidestreamToUpstreamWindow -= body.size();
-                if (pendingUpstreamBodyMessages.isEmpty() && isUpstreamReady()) {
-                  sendImmediately = true;
-                  accumulatedWindowUpdateSidestreamToUpstream += body.size();
-                } else {
-                  pendingUpstreamBodyMessages.add(body);
-                }
-              }
-              if (sendImmediately) {
-                proceedWithSendMessage((ReqT) new KnownLengthInputStream(body));
-                trySendAccumulatedWindowUpdates();
-              }
+            if (sendImmediately) {
+              proceedWithSendMessage((ReqT) new KnownLengthInputStream(body));
+              trySendAccumulatedWindowUpdates();
             }
           }
           if (isEndOfStream) {
