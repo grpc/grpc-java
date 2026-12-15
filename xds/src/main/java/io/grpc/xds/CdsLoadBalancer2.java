@@ -27,6 +27,8 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.primitives.UnsignedInts;
 import com.google.errorprone.annotations.CheckReturnValue;
 import io.grpc.Attributes;
+import io.grpc.ChannelCredentials;
+import io.grpc.CompositeChannelCredentials;
 import io.grpc.ConnectivityState;
 import io.grpc.EquivalentAddressGroup;
 import io.grpc.HttpConnectProxiedSocketAddress;
@@ -35,9 +37,11 @@ import io.grpc.InternalLogId;
 import io.grpc.LoadBalancer;
 import io.grpc.LoadBalancerProvider;
 import io.grpc.LoadBalancerRegistry;
+import io.grpc.ManagedChannel;
 import io.grpc.NameResolver;
 import io.grpc.Status;
 import io.grpc.StatusOr;
+import io.grpc.autosharding.AutoShardingAttributes;
 import io.grpc.internal.GrpcUtil;
 import io.grpc.util.ForwardingLoadBalancerHelper;
 import io.grpc.util.GracefulSwitchLoadBalancer;
@@ -63,6 +67,8 @@ import io.grpc.xds.XdsLbEndpointCollectionResource.LbEndpointCollectionUpdate;
 import io.grpc.xds.client.Locality;
 import io.grpc.xds.client.XdsLogger;
 import io.grpc.xds.client.XdsLogger.XdsLogLevel;
+import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
+import io.grpc.xds.internal.grpcservice.GrpcServiceConfig.GoogleGrpcConfig;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.ArrayList;
@@ -89,6 +95,8 @@ final class CdsLoadBalancer2 extends LoadBalancer {
   private final LoadBalancerRegistry lbRegistry;
   private final ClusterState clusterState = new ClusterState();
   private final CdsLbHelper cdsLbHelper = new CdsLbHelper();
+  private final GrpcServiceChannelFactory channelFactory =
+      new GrpcServiceChannelFactory(this::createGrpcServiceChannel);
   private GracefulSwitchLoadBalancer delegate;
   private boolean addBackendServicePickDetailsLabel;
   // Following fields are effectively final.
@@ -140,6 +148,9 @@ final class CdsLoadBalancer2 extends LoadBalancer {
 
     if (clusterConfig.getChildren() instanceof EndpointConfig) {
       addBackendServicePickDetailsLabel = true;
+      ImmutableMap<String, GrpcServiceConfig> grpcServices =
+          clusterConfig.getClusterResource().grpcServices();
+      channelFactory.update(grpcServices);
       StatusOr<XdsClusterConfig.EndpointConfig> endpointConfig =
           getEndpointConfig(xdsConfig, clusterName);
       StatusOr<ClusterResolutionResult> statusOrResult = clusterState.edsUpdateToResult(
@@ -166,16 +177,21 @@ final class CdsLoadBalancer2 extends LoadBalancer {
           new PriorityLbConfig(
               Collections.unmodifiableMap(result.priorityChildConfigs),
               Collections.unmodifiableList(result.priorities)));
+      Attributes.Builder childAttributes = resolvedAddresses.getAttributes().toBuilder()
+          .set(NameResolver.ATTR_BACKEND_SERVICE, clusterName);
+      if (!grpcServices.isEmpty()) {
+        childAttributes.set(AutoShardingAttributes.ATTR_CHANNEL_FACTORY, channelFactory);
+      }
       return delegate.acceptResolvedAddresses(
           resolvedAddresses.toBuilder()
             .setLoadBalancingPolicyConfig(gracefulConfig)
             .setAddresses(Collections.unmodifiableList(addresses))
-            .setAttributes(resolvedAddresses.getAttributes().toBuilder()
-                .set(NameResolver.ATTR_BACKEND_SERVICE, clusterName)
-                .build())
+            .setAttributes(childAttributes.build())
             .build());
     } else if (clusterConfig.getChildren() instanceof AggregateConfig) {
       addBackendServicePickDetailsLabel = false;
+      // An aggregate cluster's LB policy is not used, so neither are its GrpcServices.
+      channelFactory.update(ImmutableMap.of());
       Map<String, PriorityChildConfig> priorityChildConfigs = new HashMap<>();
       List<String> leafClusters = ((AggregateConfig) clusterConfig.getChildren()).getLeafNames();
       for (String childCluster: leafClusters) {
@@ -215,6 +231,7 @@ final class CdsLoadBalancer2 extends LoadBalancer {
     logger.log(XdsLogLevel.INFO, "Shutdown");
     delegate.shutdown();
     delegate = new GracefulSwitchLoadBalancer(cdsLbHelper);
+    channelFactory.shutdown();
     addBackendServicePickDetailsLabel = false;
     if (clusterSubscription != null) {
       clusterSubscription.close();
@@ -234,6 +251,19 @@ final class CdsLoadBalancer2 extends LoadBalancer {
 
   private String errorPrefix() {
     return "CdsLb for " + clusterName + ": ";
+  }
+
+  /**
+   * Creates a channel to a GrpcService that the LB policy config refers to. The GrpcService's
+   * timeout and initial metadata are not applied.
+   */
+  private ManagedChannel createGrpcServiceChannel(GrpcServiceConfig grpcService) {
+    GoogleGrpcConfig googleGrpc = grpcService.googleGrpc();
+    ChannelCredentials creds = googleGrpc.configuredChannelCredentials().channelCredentials();
+    if (googleGrpc.callCredentials().isPresent()) {
+      creds = CompositeChannelCredentials.create(creds, googleGrpc.callCredentials().get());
+    }
+    return helper.createResolvingOobChannelBuilder(googleGrpc.target(), creds).build();
   }
 
   private final class CdsLbHelper extends ForwardingLoadBalancerHelper {

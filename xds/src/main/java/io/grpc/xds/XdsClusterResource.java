@@ -46,10 +46,14 @@ import io.grpc.internal.GrpcUtil;
 import io.grpc.util.GracefulSwitchLoadBalancer;
 import io.grpc.xds.EnvoyServerProtoData.OutlierDetection;
 import io.grpc.xds.EnvoyServerProtoData.UpstreamTlsContext;
+import io.grpc.xds.LoadBalancerConfigFactory.ConverterOptions;
+import io.grpc.xds.LoadBalancerConfigFactory.ConverterResult;
 import io.grpc.xds.XdsClusterResource.CdsUpdate;
 import io.grpc.xds.client.BackendMetricPropagation;
+import io.grpc.xds.client.Bootstrapper.BootstrapInfo;
 import io.grpc.xds.client.XdsClient.ResourceUpdate;
 import io.grpc.xds.client.XdsResourceType;
+import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.security.CommonTlsContextUtil;
 import java.util.List;
 import java.util.Locale;
@@ -68,6 +72,9 @@ class XdsClusterResource extends XdsResourceType<CdsUpdate> {
       GrpcUtil.getFlag("GRPC_EXPERIMENTAL_XDS_SYSTEM_ROOT_CERTS", true);
   static boolean isEnabledXdsHttpConnect =
       GrpcUtil.getFlag("GRPC_EXPERIMENTAL_XDS_HTTP_CONNECT", false);
+  @VisibleForTesting
+  static boolean enableAutosharding =
+      GrpcUtil.getFlag("GRPC_XDS_EXPERIMENTAL_ENABLE_AUTOSHARDING_LB", false);
 
   @VisibleForTesting
   static final String AGGREGATE_CLUSTER_TYPE_NAME = "envoy.clusters.aggregate";
@@ -128,20 +135,20 @@ class XdsClusterResource extends XdsResourceType<CdsUpdate> {
     if (!(unpackedMessage instanceof Cluster)) {
       throw new ResourceInvalidException("Invalid message type: " + unpackedMessage.getClass());
     }
-    Set<String> certProviderInstances = null;
-    if (args.getBootstrapInfo() != null && args.getBootstrapInfo().certProviders() != null) {
-      certProviderInstances = args.getBootstrapInfo().certProviders().keySet();
-    }
-    return processCluster((Cluster) unpackedMessage, certProviderInstances,
+    return processCluster((Cluster) unpackedMessage, args.getBootstrapInfo(),
         args.getServerInfo(), loadBalancerRegistry);
   }
 
   @VisibleForTesting
   static CdsUpdate processCluster(Cluster cluster,
-                                  Set<String> certProviderInstances,
+                                  @Nullable BootstrapInfo bootstrapInfo,
                                   ServerInfo serverInfo,
                                   LoadBalancerRegistry loadBalancerRegistry)
       throws ResourceInvalidException {
+    Set<String> certProviderInstances = null;
+    if (bootstrapInfo != null && bootstrapInfo.certProviders() != null) {
+      certProviderInstances = bootstrapInfo.certProviders().keySet();
+    }
     StructOrError<CdsUpdate.Builder> structOrError;
     switch (cluster.getClusterDiscoveryTypeCase()) {
       case TYPE:
@@ -161,8 +168,9 @@ class XdsClusterResource extends XdsResourceType<CdsUpdate> {
     }
     CdsUpdate.Builder updateBuilder = structOrError.getStruct();
 
-    ImmutableMap<String, ?> lbPolicyConfig = LoadBalancerConfigFactory.newConfig(cluster,
-        enableLeastRequest);
+    ConverterResult convertedLbPolicy = LoadBalancerConfigFactory.newConfig(cluster,
+        enableLeastRequest, new ConverterOptions(enableAutosharding, bootstrapInfo, serverInfo));
+    ImmutableMap<String, ?> lbPolicyConfig = convertedLbPolicy.config();
 
     NameResolver.ConfigOrError configOrError
         = GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(
@@ -174,6 +182,7 @@ class XdsClusterResource extends XdsResourceType<CdsUpdate> {
     }
 
     updateBuilder.lbPolicyConfig(configOrError.getConfig(), lbPolicyConfig);
+    updateBuilder.grpcServices(convertedLbPolicy.grpcServices());
     updateBuilder.filterMetadata(
         ImmutableMap.copyOf(cluster.getMetadata().getFilterMetadataMap()));
 
@@ -596,6 +605,18 @@ class XdsClusterResource extends XdsResourceType<CdsUpdate> {
     @Nullable
     abstract ImmutableMap<String, ?> internalLbPolicyConfigJson();
 
+    /** The GrpcServices that the LB policy config refers to, by channel factory key. */
+    ImmutableMap<String, GrpcServiceConfig> grpcServices() {
+      return internalGrpcServices().getValue();
+    }
+
+    /**
+     * Use {@link #grpcServices()} instead. Parsed GrpcService configs don't compare by value, so
+     * equals() ignores them; the channel factory keys in {@link #internalLbPolicyConfigJson()}
+     * stand for them.
+     */
+    abstract IgnoreEquals<ImmutableMap<String, GrpcServiceConfig>> internalGrpcServices();
+
     // Alternative resource name to be used in EDS requests.
     /// Only valid for EDS cluster.
     @Nullable
@@ -643,6 +664,7 @@ class XdsClusterResource extends XdsResourceType<CdsUpdate> {
     private static Builder newBuilder(String clusterName) {
       return new AutoValue_XdsClusterResource_CdsUpdate.Builder()
           .clusterName(clusterName)
+          .grpcServices(ImmutableMap.of())
           .filterMetadata(ImmutableMap.of())
           .parsedMetadata(ImmutableMap.of())
           .isHttp11ProxyAvailable(false)
@@ -747,6 +769,13 @@ class XdsClusterResource extends XdsResourceType<CdsUpdate> {
       protected abstract Builder internalLbPolicyConfig(IgnoreEquals<Object> gracefulSwitchConfig);
 
       protected abstract Builder internalLbPolicyConfigJson(ImmutableMap<String, ?> jsonConfig);
+
+      protected Builder grpcServices(ImmutableMap<String, GrpcServiceConfig> grpcServices) {
+        return internalGrpcServices(new IgnoreEquals<>(grpcServices));
+      }
+
+      protected abstract Builder internalGrpcServices(
+          IgnoreEquals<ImmutableMap<String, GrpcServiceConfig>> grpcServices);
 
       // Private, use CdsUpdate.forEds() instead.
       protected abstract Builder edsServiceName(String edsServiceName);

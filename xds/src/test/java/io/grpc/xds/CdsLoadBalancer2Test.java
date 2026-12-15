@@ -24,9 +24,11 @@ import static io.grpc.xds.XdsTestControlPlaneService.ADS_TYPE_URL_EDS;
 import static io.grpc.xds.XdsTestControlPlaneService.ADS_TYPE_URL_LDS;
 import static io.grpc.xds.XdsTestControlPlaneService.ADS_TYPE_URL_LEDS;
 import static io.grpc.xds.XdsTestControlPlaneService.ADS_TYPE_URL_RDS;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -48,6 +50,7 @@ import io.envoyproxy.envoy.config.cluster.v3.OutlierDetection;
 import io.envoyproxy.envoy.config.core.v3.Address;
 import io.envoyproxy.envoy.config.core.v3.AggregatedConfigSource;
 import io.envoyproxy.envoy.config.core.v3.ConfigSource;
+import io.envoyproxy.envoy.config.core.v3.GrpcService;
 import io.envoyproxy.envoy.config.core.v3.RoutingPriority;
 import io.envoyproxy.envoy.config.core.v3.SelfConfigSource;
 import io.envoyproxy.envoy.config.core.v3.SocketAddress;
@@ -60,9 +63,14 @@ import io.envoyproxy.envoy.config.endpoint.v3.LbEndpointCollection;
 import io.envoyproxy.envoy.config.endpoint.v3.LedsClusterLocalityConfig;
 import io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints;
 import io.envoyproxy.envoy.extensions.clusters.aggregate.v3.ClusterConfig;
+import io.envoyproxy.envoy.extensions.grpc_service.call_credentials.access_token.v3.AccessTokenCredentials;
+import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.insecure.v3.InsecureCredentials;
+import io.envoyproxy.envoy.extensions.load_balancing_policies.autosharding.v3.Autosharding;
 import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext;
 import io.grpc.Attributes;
+import io.grpc.ChannelCredentials;
 import io.grpc.ChannelLogger;
+import io.grpc.CompositeChannelCredentials;
 import io.grpc.ConnectivityState;
 import io.grpc.EquivalentAddressGroup;
 import io.grpc.LoadBalancer;
@@ -74,12 +82,16 @@ import io.grpc.LoadBalancer.ResolvedAddresses;
 import io.grpc.LoadBalancer.SubchannelPicker;
 import io.grpc.LoadBalancerProvider;
 import io.grpc.LoadBalancerRegistry;
+import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
 import io.grpc.NameResolver;
 import io.grpc.NameResolverRegistry;
 import io.grpc.Status;
 import io.grpc.Status.Code;
 import io.grpc.StatusOr;
 import io.grpc.SynchronizationContext;
+import io.grpc.autosharding.AutoShardingAttributes;
+import io.grpc.autosharding.ChannelFactory;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.internal.FakeClock;
@@ -89,6 +101,7 @@ import io.grpc.xds.CdsLoadBalancerProvider.CdsConfig;
 import io.grpc.xds.ClusterImplLoadBalancerProvider.ClusterImplConfig;
 import io.grpc.xds.client.BootstrapperImpl;
 import io.grpc.xds.client.XdsClient;
+import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.security.CommonTlsContextTestsUtil;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
@@ -123,6 +136,7 @@ public class CdsLoadBalancer2Test {
   private static final String EDS_SERVICE_NAME = "backend-service-1.googleapis.com";
   private static final String NODE_ID = "node-id";
   private static final String LEDS_NAME = "leds-collection-1";
+  private static final String SHARDING_SERVICE_TARGET = "dns:///sharding.example.com";
   private final io.grpc.xds.EnvoyServerProtoData.UpstreamTlsContext upstreamTlsContext =
       CommonTlsContextTestsUtil.buildUpstreamTlsContext("cert-instance-name", true);
   private static final Cluster EDS_CLUSTER = Cluster.newBuilder()
@@ -155,6 +169,7 @@ public class CdsLoadBalancer2Test {
   private CdsLoadBalancer2 loadBalancer;
   private XdsConfig lastXdsConfig;
   private boolean savedEnableEndpointFallback;
+  private boolean savedEnableAutosharding;
 
   @Before
   public void setUp() throws Exception {
@@ -211,11 +226,13 @@ public class CdsLoadBalancer2Test {
             "127.0.0.1", "", 1234, EDS_SERVICE_NAME)));
 
     savedEnableEndpointFallback = BootstrapperImpl.enableEndpointFallback;
+    savedEnableAutosharding = XdsClusterResource.enableAutosharding;
   }
 
   @After
   public void tearDown() {
     BootstrapperImpl.enableEndpointFallback = savedEnableEndpointFallback;
+    XdsClusterResource.enableAutosharding = savedEnableAutosharding;
     if (loadBalancer != null) {
       shutdownLoadBalancer();
     }
@@ -874,6 +891,198 @@ public class CdsLoadBalancer2Test {
     Status actualStatus = result.getStatus();
     assertThat(actualStatus.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
     assertThat(actualStatus.getDescription()).contains("Invalid 'minRingSize'");
+  }
+
+  @Test
+  public void grpcServiceInLbPolicy_childGetsAChannelFactoryForIt() {
+    XdsClusterResource.enableAutosharding = true;
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        CLUSTER, autoshardingCluster(shardingServiceGoogleGrpc())));
+    startXdsDepManager();
+    ManagedChannel channel = stubResolvingOobChannel();
+
+    ChannelFactory.ChannelLease lease =
+        childChannelFactory().createChannel(clusterGrpcService().getKey());
+
+    assertThat(lease.channel()).isSameInstanceAs(channel);
+    ArgumentCaptor<ChannelCredentials> credsCaptor =
+        ArgumentCaptor.forClass(ChannelCredentials.class);
+    verify(helper).createResolvingOobChannelBuilder(
+        eq(SHARDING_SERVICE_TARGET), credsCaptor.capture());
+    assertThat(credsCaptor.getValue()).isSameInstanceAs(
+        clusterGrpcService().getValue().googleGrpc().configuredChannelCredentials()
+            .channelCredentials());
+  }
+
+  @Test
+  public void grpcServiceWithCallCredentials_channelGetsCompositeCredentials() {
+    XdsClusterResource.enableAutosharding = true;
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        CLUSTER, autoshardingCluster(shardingServiceGoogleGrpc()
+            .addCallCredentialsPlugin(Any.pack(
+                AccessTokenCredentials.newBuilder().setToken("token").build())))));
+    startXdsDepManager();
+    stubResolvingOobChannel();
+
+    childChannelFactory().createChannel(clusterGrpcService().getKey());
+
+    ArgumentCaptor<ChannelCredentials> credsCaptor =
+        ArgumentCaptor.forClass(ChannelCredentials.class);
+    verify(helper).createResolvingOobChannelBuilder(
+        eq(SHARDING_SERVICE_TARGET), credsCaptor.capture());
+    CompositeChannelCredentials creds = (CompositeChannelCredentials) credsCaptor.getValue();
+    GrpcServiceConfig.GoogleGrpcConfig googleGrpc = clusterGrpcService().getValue().googleGrpc();
+    assertThat(creds.getChannelCredentials())
+        .isSameInstanceAs(googleGrpc.configuredChannelCredentials().channelCredentials());
+    assertThat(creds.getCallCredentials()).isSameInstanceAs(googleGrpc.callCredentials().get());
+  }
+
+  @Test
+  public void noGrpcServiceInLbPolicy_childGetsNoChannelFactory() {
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(CLUSTER, EDS_CLUSTER));
+    startXdsDepManager();
+
+    FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
+    assertThat(childBalancer.attributes.get(AutoShardingAttributes.ATTR_CHANNEL_FACTORY)).isNull();
+  }
+
+  @Test
+  public void clusterUpdateWithoutTheGrpcService_removesItFromTheChannelFactory() {
+    XdsClusterResource.enableAutosharding = true;
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        CLUSTER, autoshardingCluster(shardingServiceGoogleGrpc())));
+    startXdsDepManager();
+    ChannelFactory channelFactory = childChannelFactory();
+    String channelFactoryKey = clusterGrpcService().getKey();
+
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(CLUSTER, EDS_CLUSTER));
+
+    FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
+    assertThat(childBalancer.attributes.get(AutoShardingAttributes.ATTR_CHANNEL_FACTORY)).isNull();
+    assertThrows(
+        IllegalArgumentException.class, () -> channelFactory.createChannel(channelFactoryKey));
+  }
+
+  @Test
+  public void clusterUpdateKeepingTheGrpcService_keepsItsChannel() {
+    XdsClusterResource.enableAutosharding = true;
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        CLUSTER, autoshardingCluster(shardingServiceGoogleGrpc())));
+    startXdsDepManager();
+    ManagedChannel channel = stubResolvingOobChannel();
+    childChannelFactory().createChannel(clusterGrpcService().getKey());
+
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        CLUSTER, autoshardingCluster(shardingServiceGoogleGrpc()).toBuilder()
+            .setCircuitBreakers(CircuitBreakers.newBuilder()
+                .addThresholds(CircuitBreakers.Thresholds.newBuilder()
+                    .setPriority(RoutingPriority.DEFAULT)
+                    .setMaxRequests(UInt32Value.newBuilder().setValue(100))))
+            .build()));
+    assertThat(lastXdsConfig.getClusters().get(CLUSTER).getValue().getClusterResource()
+        .maxConcurrentRequests()).isEqualTo(100L);
+    ChannelFactory.ChannelLease lease =
+        childChannelFactory().createChannel(clusterGrpcService().getKey());
+
+    assertThat(lease.channel()).isSameInstanceAs(channel);
+    verify(helper).createResolvingOobChannelBuilder(any(), any(ChannelCredentials.class));
+  }
+
+  @Test
+  public void aggregateCluster_childGetsNoChannelFactory() {
+    XdsClusterResource.enableAutosharding = true;
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        CLUSTER, autoshardingCluster(shardingServiceGoogleGrpc())));
+    startXdsDepManager();
+    ChannelFactory channelFactory = childChannelFactory();
+    String channelFactoryKey = clusterGrpcService().getKey();
+
+    String cluster1 = "cluster-01.googleapis.com";
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        // CLUSTER (aggr.) -> [cluster1 (EDS)]
+        CLUSTER, Cluster.newBuilder()
+          .setName(CLUSTER)
+          .setClusterType(Cluster.CustomClusterType.newBuilder()
+            .setName("envoy.clusters.aggregate")
+            .setTypedConfig(Any.pack(ClusterConfig.newBuilder()
+                .addClusters(cluster1)
+                .build())))
+          .setLoadBalancingPolicy(autoshardingPolicy(shardingServiceGoogleGrpc()))
+          .build(),
+        cluster1, EDS_CLUSTER.toBuilder().setName(cluster1).build()));
+
+    // An aggregate cluster's LB policy is not used, so neither is its GrpcService.
+    assertThat(clusterGrpcService().getKey()).isEqualTo(channelFactoryKey);
+    FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
+    PriorityLoadBalancerProvider.PriorityLbConfig childLbConfig =
+        (PriorityLoadBalancerProvider.PriorityLbConfig) childBalancer.config;
+    assertThat(childLbConfig.priorities).containsExactly(cluster1);
+    assertThat(childBalancer.attributes.get(AutoShardingAttributes.ATTR_CHANNEL_FACTORY)).isNull();
+    assertThrows(
+        IllegalArgumentException.class, () -> channelFactory.createChannel(channelFactoryKey));
+  }
+
+  @Test
+  public void shutdown_shutsDownTheChannelsToGrpcServices() {
+    XdsClusterResource.enableAutosharding = true;
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        CLUSTER, autoshardingCluster(shardingServiceGoogleGrpc())));
+    startXdsDepManager();
+    ManagedChannel channel = stubResolvingOobChannel();
+    childChannelFactory().createChannel(clusterGrpcService().getKey());
+
+    shutdownLoadBalancer();
+
+    verify(channel).shutdown();
+  }
+
+  private static GrpcService.GoogleGrpc.Builder shardingServiceGoogleGrpc() {
+    return GrpcService.GoogleGrpc.newBuilder()
+        .setTargetUri(SHARDING_SERVICE_TARGET)
+        .addChannelCredentialsPlugin(Any.pack(InsecureCredentials.getDefaultInstance()));
+  }
+
+  private static LoadBalancingPolicy autoshardingPolicy(GrpcService.GoogleGrpc.Builder googleGrpc) {
+    return LoadBalancingPolicy.newBuilder()
+        .addPolicies(Policy.newBuilder()
+          .setTypedExtensionConfig(TypedExtensionConfig.newBuilder()
+            .setTypedConfig(Any.pack(Autosharding.newBuilder()
+                .setGrpcService(GrpcService.newBuilder().setGoogleGrpc(googleGrpc))
+                .setAutoshardingTarget("my-service/%s")
+                .setKeyHeaderName("x-shard-key")
+                .build()))))
+        .build();
+  }
+
+  /** {@link #EDS_CLUSTER} with the autosharding LB policy. */
+  private static Cluster autoshardingCluster(GrpcService.GoogleGrpc.Builder googleGrpc) {
+    return EDS_CLUSTER.toBuilder().setLoadBalancingPolicy(autoshardingPolicy(googleGrpc)).build();
+  }
+
+  /**
+   * Makes the returned mock the first resolving OOB channel that the helper creates. Any later
+   * one is a different mock.
+   */
+  private ManagedChannel stubResolvingOobChannel() {
+    ManagedChannel channel = mock(ManagedChannel.class);
+    ManagedChannelBuilder<?> channelBuilder = mock(ManagedChannelBuilder.class);
+    doReturn(channel, mock(ManagedChannel.class)).when(channelBuilder).build();
+    doReturn(channelBuilder)
+        .when(helper).createResolvingOobChannelBuilder(any(), any(ChannelCredentials.class));
+    return channel;
+  }
+
+  private ChannelFactory childChannelFactory() {
+    ChannelFactory channelFactory = Iterables.getOnlyElement(childBalancers).attributes
+        .get(AutoShardingAttributes.ATTR_CHANNEL_FACTORY);
+    assertThat(channelFactory).isNotNull();
+    return channelFactory;
+  }
+
+  /** The only GrpcService of {@link #CLUSTER} in the last xDS config, by its key. */
+  private Map.Entry<String, GrpcServiceConfig> clusterGrpcService() {
+    return Iterables.getOnlyElement(lastXdsConfig.getClusters().get(CLUSTER).getValue()
+        .getClusterResource().grpcServices().entrySet());
   }
 
   private void startXdsDepManager() {
