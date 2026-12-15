@@ -378,8 +378,6 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     final AtomicBoolean responseDrainComplete = new AtomicBoolean(false);
     final AtomicBoolean requestEosSent = new AtomicBoolean(false);
     final AtomicBoolean responseTrailersSent = new AtomicBoolean(false);
-    final AtomicInteger outstandingRequestBodyMessages = new AtomicInteger(0);
-    final AtomicInteger outstandingResponseBodyMessages = new AtomicInteger(0);
 
     protected DataPlaneClientCall(
         DataPlaneDelayedCall<ReqT, RespT> delayedCall,
@@ -747,20 +745,14 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     || (currentProcessingMode.getRequestBodyMode()
                             == ProcessingMode.BodySendMode.GRPC
                         && !requestDrainComplete.get()
-                        && !requestEosSent.get()
                         && !pendingUpstreamHalfClose.get()
                         && !requestSideClosed.get());
             boolean responseDrainRequired =
                 responseDraining.get()
                     || (currentProcessingMode.getResponseBodyMode()
                             == ProcessingMode.BodySendMode.GRPC
-                        && !responseDrainComplete.get()
-                        && !responseTrailersSent.get());
-            boolean hasOutstandingMessages =
-                outstandingRequestBodyMessages.get() > 0
-                    || outstandingResponseBodyMessages.get() > 0;
-            boolean canCloseCleanly =
-                !requestDrainRequired && !responseDrainRequired && !hasOutstandingMessages;
+                        && !responseDrainComplete.get());
+            boolean canCloseCleanly = !requestDrainRequired && !responseDrainRequired;
             if (config.getObservabilityMode() || canCloseCleanly) {
               if (markExtProcStreamCompleted(extProcStreamState)) {
                 synchronized (streamLock) {
@@ -769,11 +761,8 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                 handleFailOpen(wrappedListener);
               }
             } else {
-              String description = hasOutstandingMessages
-                  ? "External processor stream completed with outstanding messages"
-                  : "External processor stream completed without drain";
               internalOnError(Status.UNAVAILABLE
-                  .withDescription(description)
+                  .withDescription("External processor stream completed without drain")
                   .asRuntimeException());
             }
           }
@@ -1180,7 +1169,6 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     private void sendRequestBodyToExtProc(ByteString body) {
       downstreamToSidestreamWindow -= body.size();
       bodyMessageSentToExtProc.set(true);
-      outstandingRequestBodyMessages.incrementAndGet();
       ProcessingRequest.Builder builder = ProcessingRequest.newBuilder()
           .setRequestBody(HttpBody.newBuilder()
               .setBody(body)
@@ -1331,7 +1319,6 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           boolean isEndOfStreamWithoutMessage =
               isEndOfStream && streamed.getEndOfStreamWithoutMessage();
           if (!isEndOfStreamWithoutMessage) {
-            outstandingRequestBodyMessages.updateAndGet(c -> c > 0 ? c - 1 : 0);
             ByteString body = streamed.getBody();
             boolean sendImmediately = false;
             synchronized (streamLock) {
@@ -1382,7 +1369,6 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           if (streamed.getDrainComplete()) {
             return handleResponseDrainComplete();
           }
-          outstandingResponseBodyMessages.updateAndGet(c -> c > 0 ? c - 1 : 0);
           ByteString body = streamed.getBody();
           final int bodySize = body.size();
           synchronized (streamLock) {
@@ -2099,6 +2085,10 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         }
         savedHeaders = null;
       }
+      // TODO: Respect remaining downstream request() credit when draining and unblocking after
+      // response drain; if ext_proc is not 1:1 on responses before draining, flushing all queued
+      // messages unconditionally can over-deliver on splits/injections and stall on drops when
+      // upstream is not asked for a replacement message.
       dataPlaneClientCall.drainPendingMutatedResponseBodiesDirect(this);
       synchronized (dataPlaneClientCall.streamLock) {
         proceedWithSavedMessages();
@@ -2205,9 +2195,6 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       bodyBuilder.setEndOfStream(endOfStream);
 
       dataPlaneClientCall.bodyMessageSentToExtProc.set(true);
-      if (!dataPlaneClientCall.getConfig().getObservabilityMode() && bodyByteString != null) {
-        dataPlaneClientCall.outstandingResponseBodyMessages.incrementAndGet();
-      }
       ProcessingRequest.Builder builder = ProcessingRequest.newBuilder()
           .setResponseBody(bodyBuilder.build());
       dataPlaneClientCall.mergeAccumulatedWindowUpdates(builder);
