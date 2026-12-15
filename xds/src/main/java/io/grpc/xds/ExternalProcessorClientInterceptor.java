@@ -1312,6 +1312,13 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     @SuppressWarnings("unchecked")
     private boolean handleRequestBodyResponse(BodyResponse bodyResponse) {
+      if (requestDrainComplete.get()) {
+        internalOnError(Status.UNAVAILABLE
+            .withDescription(
+                "Protocol error: received request_body response after request drain completed.")
+            .asRuntimeException());
+        return false;
+      }
       if (bodyResponse.hasResponse() && bodyResponse.getResponse().hasBodyMutation()) {
         BodyMutation mutation = bodyResponse.getResponse().getBodyMutation();
         if (mutation.hasStreamedResponse()) {
@@ -1360,6 +1367,13 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     private boolean handleResponseBodyResponse(
         BodyResponse bodyResponse, DataPlaneListener<RespT> listener) {
+      if (responseDrainComplete.get()) {
+        internalOnError(Status.UNAVAILABLE
+            .withDescription(
+                "Protocol error: received response_body response after response drain completed.")
+            .asRuntimeException());
+        return false;
+      }
       if (bodyResponse.hasResponse() && bodyResponse.getResponse().hasBodyMutation()) {
         BodyMutation mutation = bodyResponse.getResponse().getBodyMutation();
         if (mutation.hasStreamedResponse()) {
