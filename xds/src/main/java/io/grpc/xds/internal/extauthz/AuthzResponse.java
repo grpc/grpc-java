@@ -20,10 +20,11 @@ import com.google.auto.value.AutoValue;
 import io.grpc.Status;
 import io.grpc.xds.internal.headermutations.HeaderMutations;
 import java.util.Optional;
+import javax.annotation.Nullable;
 
 /**
- * Represents the outcome of an authorization check, detailing whether the request is allowed or
- * denied and including any associated headers or status information.
+ * Represents the outcome of an authorization check, detailing whether the request is allowed,
+ * denied, or failed response validation, along with any associated headers or status information.
  */
 @AutoValue
 abstract class AuthzResponse {
@@ -34,6 +35,12 @@ abstract class AuthzResponse {
     ALLOW,
     /** The request is rejected. */
     DENY,
+    /**
+     * The authorization response contained invalid or disallowed header mutations and must be
+     * handled as a Check RPC failure (applying {@code failure_mode_allow} /
+     * {@code status_on_error}).
+     */
+    ERROR,
   }
 
   /**
@@ -67,23 +74,51 @@ abstract class AuthzResponse {
         .setStatus(status);
   }
 
+  /**
+   * Creates an ERROR response for invalid or disallowed header mutations in a {@code CheckResponse}
+   * (request or response). Returns {@link AuthzResponse} directly (not a builder) so ERROR
+   * responses always carry empty mutations. Callers handle {@code ERROR} as a Check RPC failure
+   * via {@code failure_mode_allow} / {@code status_on_error}.
+   */
+  static AuthzResponse error(@Nullable String description, Throwable cause) {
+    return new AutoValue_AuthzResponse.Builder().setDecision(Decision.ERROR)
+        .setRequestHeaderMutations(HeaderMutations.EMPTY_MUTATIONS)
+        .setResponseHeaderMutations(HeaderMutations.EMPTY_MUTATIONS)
+        .setErrorDescription(Optional.ofNullable(description))
+        .setErrorCause(cause)
+        .build();
+  }
+
   /** Returns the authorization decision. */
   public abstract Decision decision();
 
   /**
-   * For DENY decisions, this provides the status to be returned to the calling client. It is empty
-   * for ALLOW decisions.
+   * For DENY decisions, provides the non-OK status to return to the client. Empty for ALLOW and
+   * ERROR decisions.
    */
   public abstract Optional<Status> status();
 
   /**
+   * For ERROR decisions, provides the optional failure description surfaced when failing closed.
+   * Empty for ALLOW and DENY decisions.
+   */
+  public abstract Optional<String> errorDescription();
+
+  /**
+   * For ERROR decisions, provides the underlying validation or filter exception. Empty for ALLOW
+   * and DENY decisions.
+   */
+  public abstract Optional<Throwable> errorCause();
+
+  /**
    * Returns mutations to be applied to the request headers. This is used for ALLOW decisions.
+   * Empty for DENY and ERROR decisions.
    */
   public abstract HeaderMutations requestHeaderMutations();
 
   /**
    * Returns mutations to be applied to the response headers. This is used for both ALLOW and DENY
-   * decisions.
+   * decisions. Empty for ERROR decisions.
    */
   public abstract HeaderMutations responseHeaderMutations();
 
@@ -94,6 +129,10 @@ abstract class AuthzResponse {
     abstract Builder setDecision(Decision decision);
 
     abstract Builder setStatus(Status status);
+
+    abstract Builder setErrorDescription(Optional<String> errorDescription);
+
+    abstract Builder setErrorCause(Throwable errorCause);
 
     public abstract Builder setRequestHeaderMutations(
         HeaderMutations requestHeaderMutations);

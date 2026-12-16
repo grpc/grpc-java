@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableList;
 import io.envoyproxy.envoy.service.auth.v3.CheckResponse;
 import io.envoyproxy.envoy.service.auth.v3.DeniedHttpResponse;
 import io.envoyproxy.envoy.service.auth.v3.OkHttpResponse;
+import io.envoyproxy.envoy.type.v3.StatusCode;
 import io.grpc.Status;
 import io.grpc.internal.GrpcUtil;
 import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
@@ -33,7 +34,7 @@ import javax.annotation.concurrent.ThreadSafe;
 
 /**
  * Handles the response from the external authorization service, processing it to determine the
- * authorization decision and applying any necessary header mutations.
+ * authorization decision and validating and filtering any requested header mutations.
  */
 @ThreadSafe
 public class CheckResponseHandler {
@@ -43,6 +44,12 @@ public class CheckResponseHandler {
     this.headerMutationFilter = headerMutationFilter;
   }
 
+  /**
+   * Evaluates a {@link CheckResponse} into an {@link AuthzResponse} with decision {@code ALLOW},
+   * {@code DENY}, or {@code ERROR}. All returned mutations are pre-validated for {@code Metadata}
+   * safety. Callers must handle {@link AuthzResponse.Decision#ERROR} as a Check RPC failure
+   * (applying {@code failure_mode_allow} / {@code status_on_error} per gRFC A92).
+   */
   AuthzResponse handleResponse(final CheckResponse response) {
     try {
       if (response.getStatus().getCode() == Status.Code.OK.value()) {
@@ -51,12 +58,11 @@ public class CheckResponseHandler {
         return handleNotOkResponse(response);
       }
     } catch (HeaderMutationDisallowedException e) {
-      return AuthzResponse.deny(e.getStatus()).build();
+      // Use e.getStatus() rather than e.getMessage() because StatusException.getMessage()
+      // prepends "INTERNAL: " to the status description.
+      return AuthzResponse.error(e.getStatus().getDescription(), e);
     } catch (HeaderValueParseException e) {
-      // TODO: Route header parse failures as Check RPC errors instead of denials so they
-      // record failed_rpcs rather than only denied_rpcs.
-      return AuthzResponse.deny(
-          Status.INTERNAL.withDescription(e.getMessage()).withCause(e)).build();
+      return AuthzResponse.error(e.getMessage(), e);
     }
   }
 
@@ -100,7 +106,10 @@ public class CheckResponseHandler {
     HeaderMutations responseMutations = buildResponseTrailerMutations(deniedResponse);
 
     Status status = Status.PERMISSION_DENIED;
-    if (deniedResponse.hasStatus()) {
+    // Envoy's StatusCode.Empty (0) represents an unset HTTP status and must default to
+    // PERMISSION_DENIED rather than mapping through GrpcUtil.httpStatusToGrpcStatus(0) to UNKNOWN.
+    if (deniedResponse.hasStatus()
+        && deniedResponse.getStatus().getCodeValue() != StatusCode.Empty_VALUE) {
       status = GrpcUtil.httpStatusToGrpcStatus(deniedResponse.getStatus().getCodeValue());
     }
     // Per gRFC A92: deniedResponse.body is ignored for gRPC (doesn't apply to gRPC).

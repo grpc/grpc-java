@@ -17,12 +17,11 @@
 package io.grpc.xds.internal.extauthz;
 
 import static com.google.common.truth.Truth.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.io.BaseEncoding;
 import com.google.protobuf.ByteString;
+import com.google.re2j.Pattern;
 import com.google.rpc.Code;
 import io.envoyproxy.envoy.config.core.v3.HeaderValue;
 import io.envoyproxy.envoy.config.core.v3.HeaderValueOption;
@@ -35,17 +34,14 @@ import io.grpc.xds.internal.extauthz.AuthzResponse.Decision;
 import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
 import io.grpc.xds.internal.headermutations.HeaderMutationDisallowedException;
 import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
+import io.grpc.xds.internal.headermutations.HeaderMutationRulesConfig;
 import io.grpc.xds.internal.headermutations.HeaderMutations;
 import io.grpc.xds.internal.headermutations.HeaderValueOption.HeaderAppendAction;
-import java.nio.charset.StandardCharsets;
+import java.util.Optional;
 import org.junit.Before;
-import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
-import org.mockito.Mock;
-import org.mockito.junit.MockitoJUnit;
-import org.mockito.junit.MockitoRule;
 
 /**
  * Unit tests for {@link CheckResponseHandler}.
@@ -53,19 +49,11 @@ import org.mockito.junit.MockitoRule;
 @RunWith(JUnit4.class)
 public class CheckResponseHandlerTest {
 
-  @Rule
-  public final MockitoRule mockitoRule = MockitoJUnit.rule();
-
-  @Mock
-  private HeaderMutationFilter headerMutationFilter;
-
   private CheckResponseHandler responseHandler;
 
   @Before
-  public void setUp() throws Exception {
-    responseHandler = new CheckResponseHandler(headerMutationFilter);
-    when(headerMutationFilter.filter(any(HeaderMutations.class)))
-        .thenAnswer(invocation -> invocation.getArgument(0));
+  public void setUp() {
+    responseHandler = new CheckResponseHandler(new HeaderMutationFilter(Optional.empty()));
   }
 
   @Test
@@ -201,33 +189,46 @@ public class CheckResponseHandlerTest {
   }
 
   @Test
-  public void handleResponse_okWithDisallowedMutation() throws HeaderMutationDisallowedException {
+  public void handleResponse_okWithDisallowedMutation_returnsError() {
+    HeaderMutationRulesConfig rules = HeaderMutationRulesConfig.builder()
+        .disallowAll(true)
+        .disallowIsError(true)
+        .build();
+    CheckResponseHandler strictHandler =
+        new CheckResponseHandler(new HeaderMutationFilter(Optional.of(rules)));
     CheckResponse checkResponse = CheckResponse.newBuilder()
         .setStatus(com.google.rpc.Status.newBuilder().setCode(Code.OK_VALUE).build())
-        .setOkResponse(OkHttpResponse.newBuilder().build()).build();
-    HeaderMutationDisallowedException exception =
-        new HeaderMutationDisallowedException("disallowed");
-    when(headerMutationFilter.filter(any(HeaderMutations.class))).thenThrow(exception);
+        .setOkResponse(OkHttpResponse.newBuilder()
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-blocked").setValue("v")))
+            .build())
+        .build();
 
-    AuthzResponse authzResponse = responseHandler.handleResponse(checkResponse);
+    AuthzResponse authzResponse = strictHandler.handleResponse(checkResponse);
 
-    assertThat(authzResponse.decision()).isEqualTo(Decision.DENY);
-    assertThat(authzResponse.status().get().getCode()).isEqualTo(Status.INTERNAL.getCode());
-    assertThat(authzResponse.status().get().getDescription()).isEqualTo("disallowed");
+    assertThat(authzResponse.decision()).isEqualTo(Decision.ERROR);
+    assertThat(authzResponse.status()).isEmpty();
+    assertThat(authzResponse.errorDescription().get()).contains("x-blocked");
+    assertThat(authzResponse.errorDescription().get()).doesNotContain("INTERNAL:");
+    assertThat(authzResponse.errorCause().get())
+        .isInstanceOf(HeaderMutationDisallowedException.class);
+    assertThat(authzResponse.requestHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+    assertThat(authzResponse.responseHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
   }
 
   @Test
   public void handleResponse_ok_binaryHeadersPreserved() {
-    byte[] decodedBytes = "test".getBytes(StandardCharsets.UTF_8);
+    byte[] rawBytes = new byte[] {0x01, (byte) 0x80, (byte) 0xFF, 0x42};
     HeaderValueOption binaryOption =
         HeaderValueOption.newBuilder().setHeader(HeaderValue.newBuilder().setKey("test-bin")
-            .setRawValue(ByteString.copyFromUtf8(BaseEncoding.base64().encode(decodedBytes))))
-            .build();
+            .setRawValue(ByteString.copyFromUtf8(BaseEncoding.base64().encode(rawBytes)))).build();
 
     io.grpc.xds.internal.headermutations.HeaderValueOption expectedBinaryOption =
         io.grpc.xds.internal.headermutations.HeaderValueOption.create(
             io.grpc.xds.internal.grpcservice.HeaderValue.create("test-bin",
-                ByteString.copyFrom(decodedBytes)),
+                ByteString.copyFrom(rawBytes)),
             HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD);
 
     CheckResponse checkResponse = CheckResponse.newBuilder()
@@ -244,7 +245,7 @@ public class CheckResponseHandlerTest {
   }
 
   @Test
-  public void handleResponse_ok_grpcOwnedHeader_deniesCall() {
+  public void handleResponse_ok_grpcOwnedHeader_returnsError() {
     HeaderValueOption disallowedOption = HeaderValueOption.newBuilder()
         .setHeader(HeaderValue.newBuilder().setKey("host").setValue("disallowed")).build();
 
@@ -254,15 +255,19 @@ public class CheckResponseHandlerTest {
         .build();
     AuthzResponse authzResponse = responseHandler.handleResponse(checkResponse);
 
-    assertThat(authzResponse.decision()).isEqualTo(Decision.DENY);
-    assertThat(authzResponse.status().get().getCode()).isEqualTo(Status.INTERNAL.getCode());
-    assertThat(authzResponse.status().get().getDescription()).contains("host");
-    assertThat(authzResponse.status().get().getCause())
-        .isInstanceOf(HeaderValueParseException.class);
+    assertThat(authzResponse.decision()).isEqualTo(Decision.ERROR);
+    assertThat(authzResponse.status()).isEmpty();
+    assertThat(authzResponse.errorDescription().get()).contains("host");
+    assertThat(authzResponse.errorDescription().get()).doesNotContain("INTERNAL:");
+    assertThat(authzResponse.errorCause().get()).isInstanceOf(HeaderValueParseException.class);
+    assertThat(authzResponse.requestHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+    assertThat(authzResponse.responseHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
   }
 
   @Test
-  public void handleResponse_ok_invalidAppendAction_deniesCall() {
+  public void handleResponse_ok_invalidAppendAction_returnsError() {
     HeaderValueOption invalidActionOption = HeaderValueOption.newBuilder()
         .setHeader(HeaderValue.newBuilder().setKey("test-unknown-action").setValue("test-value"))
         .setAppendActionValue(999).build();
@@ -273,12 +278,16 @@ public class CheckResponseHandlerTest {
         .build();
     AuthzResponse authzResponse = responseHandler.handleResponse(checkResponse);
 
-    assertThat(authzResponse.decision()).isEqualTo(Decision.DENY);
-    assertThat(authzResponse.status().get().getCode()).isEqualTo(Status.INTERNAL.getCode());
-    assertThat(authzResponse.status().get().getDescription()).contains("test-unknown-action");
-    assertThat(authzResponse.status().get().getDescription()).contains("999");
-    assertThat(authzResponse.status().get().getCause())
-        .isInstanceOf(HeaderValueParseException.class);
+    assertThat(authzResponse.decision()).isEqualTo(Decision.ERROR);
+    assertThat(authzResponse.status()).isEmpty();
+    assertThat(authzResponse.errorDescription().get()).contains("test-unknown-action");
+    assertThat(authzResponse.errorDescription().get()).contains("999");
+    assertThat(authzResponse.errorDescription().get()).doesNotContain("INTERNAL:");
+    assertThat(authzResponse.errorCause().get()).isInstanceOf(HeaderValueParseException.class);
+    assertThat(authzResponse.requestHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+    assertThat(authzResponse.responseHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
   }
 
   @Test
@@ -386,5 +395,240 @@ public class CheckResponseHandlerTest {
             HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD);
     assertThat(authzResponse.requestHeaderMutations())
         .isEqualTo(HeaderMutations.create(ImmutableList.of(expected), ImmutableList.of()));
+  }
+
+  @Test
+  public void handleResponse_ok_bareBinKeyInResponseHeadersToAdd_returnsError() {
+    CheckResponse checkResponse = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(Code.OK_VALUE))
+        .setOkResponse(OkHttpResponse.newBuilder()
+            .addResponseHeadersToAdd(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder()
+                    .setKey("-bin").setRawValue(ByteString.copyFromUtf8("YWJj")))))
+        .build();
+
+    AuthzResponse authzResponse = responseHandler.handleResponse(checkResponse);
+
+    assertThat(authzResponse.decision()).isEqualTo(Decision.ERROR);
+    assertThat(authzResponse.status()).isEmpty();
+    assertThat(authzResponse.errorDescription().get()).contains("-bin");
+    assertThat(authzResponse.errorDescription().get()).doesNotContain("INTERNAL:");
+    assertThat(authzResponse.errorCause().get()).isInstanceOf(HeaderValueParseException.class);
+    assertThat(authzResponse.requestHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+    assertThat(authzResponse.responseHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+  }
+
+  @Test
+  public void handleResponse_ok_bareBinKeyInHeadersToRemove_returnsError() {
+    CheckResponse checkResponse = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(Code.OK_VALUE))
+        .setOkResponse(OkHttpResponse.newBuilder().addHeadersToRemove("-bin"))
+        .build();
+
+    AuthzResponse authzResponse = responseHandler.handleResponse(checkResponse);
+
+    assertThat(authzResponse.decision()).isEqualTo(Decision.ERROR);
+    assertThat(authzResponse.status()).isEmpty();
+    assertThat(authzResponse.errorDescription().get()).contains("-bin");
+    assertThat(authzResponse.errorDescription().get()).doesNotContain("INTERNAL:");
+    assertThat(authzResponse.errorCause().get())
+        .isInstanceOf(HeaderMutationDisallowedException.class);
+    assertThat(authzResponse.requestHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+    assertThat(authzResponse.responseHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+  }
+
+  @Test
+  public void handleResponse_ok_disallowedResponseHeaderWithDisallowIsError_returnsError() {
+    HeaderMutationRulesConfig rules = HeaderMutationRulesConfig.builder()
+        .disallowExpression(Pattern.compile("^x-secret-.*"))
+        .disallowIsError(true)
+        .build();
+    CheckResponseHandler strictHandler =
+        new CheckResponseHandler(new HeaderMutationFilter(Optional.of(rules)));
+    CheckResponse checkResponse = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(Code.OK_VALUE))
+        .setOkResponse(OkHttpResponse.newBuilder()
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-good").setValue("v")))
+            .addResponseHeadersToAdd(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-secret-id").setValue("1"))))
+        .build();
+
+    AuthzResponse authzResponse = strictHandler.handleResponse(checkResponse);
+
+    assertThat(authzResponse.decision()).isEqualTo(Decision.ERROR);
+    assertThat(authzResponse.status()).isEmpty();
+    assertThat(authzResponse.errorDescription().get()).contains("x-secret-id");
+    assertThat(authzResponse.errorDescription().get()).doesNotContain("INTERNAL:");
+    assertThat(authzResponse.errorCause().get())
+        .isInstanceOf(HeaderMutationDisallowedException.class);
+    assertThat(authzResponse.requestHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+    assertThat(authzResponse.responseHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+  }
+
+  @Test
+  public void handleResponse_ok_ruleDisallowedWithDisallowIsErrorFalse_dropsAndAllows() {
+    HeaderMutationRulesConfig rules = HeaderMutationRulesConfig.builder()
+        .disallowExpression(Pattern.compile("^x-secret-.*"))
+        .disallowIsError(false)
+        .build();
+    CheckResponseHandler droppingHandler =
+        new CheckResponseHandler(new HeaderMutationFilter(Optional.of(rules)));
+    CheckResponse checkResponse = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(Code.OK_VALUE))
+        .setOkResponse(OkHttpResponse.newBuilder()
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-good").setValue("v")))
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-secret-id").setValue("1")))
+            .addHeadersToRemove("x-good-rm")
+            .addHeadersToRemove("x-secret-rm")
+            .addResponseHeadersToAdd(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-good-resp").setValue("2")))
+            .addResponseHeadersToAdd(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-secret-resp").setValue("3"))))
+        .build();
+
+    AuthzResponse authzResponse = droppingHandler.handleResponse(checkResponse);
+
+    assertThat(authzResponse.decision()).isEqualTo(Decision.ALLOW);
+    assertThat(authzResponse.requestHeaderMutations().headers()).hasSize(1);
+    assertThat(authzResponse.requestHeaderMutations().headers().get(0).header().key())
+        .isEqualTo("x-good");
+    assertThat(authzResponse.requestHeaderMutations().headersToRemove())
+        .containsExactly("x-good-rm");
+    assertThat(authzResponse.responseHeaderMutations().headers()).hasSize(1);
+    assertThat(authzResponse.responseHeaderMutations().headers().get(0).header().key())
+        .isEqualTo("x-good-resp");
+  }
+
+  @Test
+  public void handleResponse_denied_statusZero_defaultsToPermissionDenied() {
+    CheckResponse checkResponse = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder()
+            .setCode(Code.PERMISSION_DENIED_VALUE).setMessage("blocked"))
+        .setDeniedResponse(DeniedHttpResponse.newBuilder()
+            .setStatus(HttpStatus.newBuilder().setCodeValue(0)))
+        .build();
+
+    AuthzResponse authzResponse = responseHandler.handleResponse(checkResponse);
+
+    assertThat(authzResponse.decision()).isEqualTo(Decision.DENY);
+    assertThat(authzResponse.status().get().getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(authzResponse.status().get().getDescription())
+        .isEqualTo("RPC denied by external authorization server: blocked");
+  }
+
+  @Test
+  public void handleResponse_mismatchedOneofVariants_ignoredPerSpec() {
+    CheckResponse okWithInvalidDenied = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(Code.OK_VALUE))
+        .setDeniedResponse(DeniedHttpResponse.newBuilder()
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("bad key!").setValue("v"))))
+        .build();
+    AuthzResponse allowResp = responseHandler.handleResponse(okWithInvalidDenied);
+    assertThat(allowResp.decision()).isEqualTo(Decision.ALLOW);
+    assertThat(allowResp.requestHeaderMutations()).isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+    assertThat(allowResp.responseHeaderMutations()).isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+
+    CheckResponse notOkWithInvalidOk = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(Code.PERMISSION_DENIED_VALUE))
+        .setOkResponse(OkHttpResponse.newBuilder()
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("bad key!").setValue("v"))))
+        .build();
+    AuthzResponse denyResp = responseHandler.handleResponse(notOkWithInvalidOk);
+    assertThat(denyResp.decision()).isEqualTo(Decision.DENY);
+    assertThat(denyResp.status().get().getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(denyResp.requestHeaderMutations()).isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+    assertThat(denyResp.responseHeaderMutations()).isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+  }
+
+  @Test
+  public void handleResponse_denied_invalidHeaderValueDropsSiblingValidTrailer_returnsError() {
+    CheckResponse checkResponse = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(Code.PERMISSION_DENIED_VALUE))
+        .setDeniedResponse(DeniedHttpResponse.newBuilder()
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-good-trailer").setValue("ok")))
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder()
+                    .setKey("x-deny-reason").setValue("line1\nline2"))))
+        .build();
+
+    AuthzResponse authzResponse = responseHandler.handleResponse(checkResponse);
+
+    assertThat(authzResponse.decision()).isEqualTo(Decision.ERROR);
+    assertThat(authzResponse.status()).isEmpty();
+    assertThat(authzResponse.errorDescription().get()).contains("x-deny-reason");
+    assertThat(authzResponse.errorDescription().get()).doesNotContain("INTERNAL:");
+    assertThat(authzResponse.errorCause().get()).isInstanceOf(HeaderValueParseException.class);
+    assertThat(authzResponse.requestHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+    assertThat(authzResponse.responseHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+  }
+
+  @Test
+  public void handleResponse_denied_disallowedMutationWithDisallowIsErrorTrue_returnsError() {
+    HeaderMutationRulesConfig rules = HeaderMutationRulesConfig.builder()
+        .disallowExpression(Pattern.compile("^x-deny-.*"))
+        .disallowIsError(true)
+        .build();
+    CheckResponseHandler strictHandler =
+        new CheckResponseHandler(new HeaderMutationFilter(Optional.of(rules)));
+    CheckResponse checkResponse = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(Code.PERMISSION_DENIED_VALUE))
+        .setDeniedResponse(DeniedHttpResponse.newBuilder()
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-good-trailer").setValue("ok")))
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-deny-reason").setValue("policy"))))
+        .build();
+
+    AuthzResponse authzResponse = strictHandler.handleResponse(checkResponse);
+
+    assertThat(authzResponse.decision()).isEqualTo(Decision.ERROR);
+    assertThat(authzResponse.status()).isEmpty();
+    assertThat(authzResponse.errorDescription().get()).contains("x-deny-reason");
+    assertThat(authzResponse.errorDescription().get()).doesNotContain("INTERNAL:");
+    assertThat(authzResponse.errorCause().get())
+        .isInstanceOf(HeaderMutationDisallowedException.class);
+    assertThat(authzResponse.requestHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+    assertThat(authzResponse.responseHeaderMutations())
+        .isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+  }
+
+  @Test
+  public void handleResponse_denied_disallowedMutationWithDisallowIsErrorFalse_dropsAndDenies() {
+    HeaderMutationRulesConfig rules = HeaderMutationRulesConfig.builder()
+        .disallowExpression(Pattern.compile("^x-secret-.*"))
+        .disallowIsError(false)
+        .build();
+    CheckResponseHandler droppingHandler =
+        new CheckResponseHandler(new HeaderMutationFilter(Optional.of(rules)));
+    CheckResponse checkResponse = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(Code.PERMISSION_DENIED_VALUE))
+        .setDeniedResponse(DeniedHttpResponse.newBuilder()
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-public").setValue("ok")))
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-secret-deny").setValue("drop"))))
+        .build();
+
+    AuthzResponse authzResponse = droppingHandler.handleResponse(checkResponse);
+
+    assertThat(authzResponse.decision()).isEqualTo(Decision.DENY);
+    assertThat(authzResponse.responseHeaderMutations().headers()).hasSize(1);
+    assertThat(authzResponse.responseHeaderMutations().headers().get(0).header().key())
+        .isEqualTo("x-public");
   }
 }
