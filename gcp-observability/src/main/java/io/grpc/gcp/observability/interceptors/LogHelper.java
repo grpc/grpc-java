@@ -43,6 +43,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -325,10 +326,11 @@ public class LogHelper {
   // TODO(DNVindhya): Evaluate if we need following clause for metadata logging in GcpObservability
   // Leaving the implementation for now as is to have same behavior across Java and Go
   private static final Set<String> NEVER_INCLUDED_METADATA = new HashSet<>(
-      Collections.singletonList(
+      Arrays.asList(
           // grpc-status-details-bin is already logged in `status_details` field of the
           // observabilitylog proto
-          STATUS_DETAILS_KEY.name()));
+          STATUS_DETAILS_KEY.name(),
+          "authorization"));
   private static final Set<String> ALWAYS_INCLUDED_METADATA = new HashSet<>(
       Collections.singletonList(
           "grpc-trace-bin"));
