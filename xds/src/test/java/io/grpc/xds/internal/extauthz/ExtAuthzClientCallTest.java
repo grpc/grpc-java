@@ -17,16 +17,30 @@
 package io.grpc.xds.internal.extauthz;
 
 import static com.google.common.truth.Truth.assertThat;
+import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_ALLOWED;
+import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_DENIED;
+import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_FAILED;
+import static io.grpc.xds.internal.extauthz.ExtAuthzTestHelper.countingChannel;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.MoreExecutors;
 import io.envoyproxy.envoy.service.auth.v3.AuthorizationGrpc;
 import io.envoyproxy.envoy.service.auth.v3.CheckRequest;
 import io.envoyproxy.envoy.service.auth.v3.CheckResponse;
+import io.envoyproxy.envoy.service.auth.v3.DeniedHttpResponse;
+import io.envoyproxy.envoy.service.auth.v3.OkHttpResponse;
+import io.envoyproxy.envoy.type.v3.HttpStatus;
+import io.envoyproxy.envoy.type.v3.StatusCode;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ChannelCredentials;
@@ -35,10 +49,12 @@ import io.grpc.ClientInterceptor;
 import io.grpc.ClientInterceptors;
 import io.grpc.Context;
 import io.grpc.Deadline;
+import io.grpc.LongCounterMetricInstrument;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
-import io.grpc.Server;
+import io.grpc.MetricRecorder;
+import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.ServerServiceDefinition;
@@ -46,7 +62,10 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
+import io.grpc.internal.FakeClock;
+import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
+import io.grpc.testing.GrpcCleanupRule;
 import io.grpc.testing.protobuf.SimpleRequest;
 import io.grpc.testing.protobuf.SimpleResponse;
 import io.grpc.testing.protobuf.SimpleServiceGrpc;
@@ -55,14 +74,21 @@ import io.grpc.xds.internal.Matchers;
 import io.grpc.xds.internal.extauthz.ExtAuthzTestHelper.CapturingListener;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.grpcservice.HeaderValue;
+import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
 import io.grpc.xds.internal.headermutations.HeaderMutations;
 import io.grpc.xds.internal.headermutations.HeaderValueOption;
 import java.time.Duration;
+import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -78,8 +104,13 @@ import org.mockito.junit.MockitoRule;
 @RunWith(JUnit4.class)
 public class ExtAuthzClientCallTest {
 
+  private static final Metadata.Key<String> X_ENVOY_AUTH_FAILURE_MODE_ALLOWED =
+      Metadata.Key.of("x-envoy-auth-failure-mode-allowed", Metadata.ASCII_STRING_MARSHALLER);
+
   @Rule
   public final MockitoRule mocks = MockitoJUnit.rule();
+  @Rule
+  public final GrpcCleanupRule grpcCleanup = new GrpcCleanupRule();
 
   @Mock
   private CheckRequestBuilder mockCheckRequestBuilder;
@@ -87,11 +118,11 @@ public class ExtAuthzClientCallTest {
   private CheckResponseHandler mockResponseHandler;
   @Mock
   private AuthorizationGrpc.AuthorizationImplBase authzService;
+  @Mock
+  private MetricRecorder metricRecorder;
 
-  private final io.grpc.MetricRecorder metricRecorder = new io.grpc.MetricRecorder() {};
   private final ScheduledExecutorService scheduler =
       Executors.newSingleThreadScheduledExecutor();
-  private Server server;
   private ManagedChannel channel;
   private volatile Metadata lastBackendHeaders;
   private ExtAuthzConfig config;
@@ -102,15 +133,18 @@ public class ExtAuthzClientCallTest {
     // Single in-process server hosting both authz and backend services
     String serverName =
         InProcessServerBuilder.generateName();
-    server = InProcessServerBuilder
+    grpcCleanup.register(InProcessServerBuilder
         .forName(serverName)
         .directExecutor()
         .intercept(new ServerInterceptor() {
           @Override
-          public <ReqT, RespT> io.grpc.ServerCall.Listener<ReqT> interceptCall(
-              io.grpc.ServerCall<ReqT, RespT> call, Metadata headers,
+          public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+              ServerCall<ReqT, RespT> call, Metadata headers,
               ServerCallHandler<ReqT, RespT> next) {
-            lastBackendHeaders = headers;
+            if (SimpleServiceGrpc.getUnaryRpcMethod().getServiceName()
+                .equals(call.getMethodDescriptor().getServiceName())) {
+              lastBackendHeaders = headers;
+            }
             return next.startCall(call, headers);
           }
         })
@@ -120,16 +154,17 @@ public class ExtAuthzClientCallTest {
             .addMethod(SimpleServiceGrpc.getUnaryRpcMethod(),
                 (ServerCallHandler<SimpleRequest, SimpleResponse>) (call, headers) -> {
                   call.sendHeaders(new Metadata());
+                  call.sendMessage(SimpleResponse.getDefaultInstance());
                   call.close(Status.OK, new Metadata());
-                  return new io.grpc.ServerCall.Listener<SimpleRequest>() {};
+                  return new ServerCall.Listener<SimpleRequest>() {};
                 })
             .build())
         .build()
-        .start();
-    channel = InProcessChannelBuilder
+        .start());
+    channel = grpcCleanup.register(InProcessChannelBuilder
         .forName(serverName)
         .directExecutor()
-        .build();
+        .build());
 
     config = buildConfig();
     callOptions = CallOptions.DEFAULT.withExecutor(scheduler);
@@ -141,12 +176,6 @@ public class ExtAuthzClientCallTest {
 
   @After
   public void tearDown() {
-    if (server != null) {
-      server.shutdownNow();
-    }
-    if (channel != null) {
-      channel.shutdownNow();
-    }
     scheduler.shutdownNow();
   }
 
@@ -217,7 +246,7 @@ public class ExtAuthzClientCallTest {
         any(CheckResponse.class))).thenReturn(authzResponse);
 
     ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = createCall(
-        com.google.common.util.concurrent.MoreExecutors.directExecutor(), channel, config);
+        MoreExecutors.directExecutor(), channel, config);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
     call.start(listener, new Metadata());
 
@@ -292,6 +321,7 @@ public class ExtAuthzClientCallTest {
     verify(authzService)
         .check(any(CheckRequest.class),
             ArgumentMatchers.any());
+    call.cancel("cleanup", null);
   }
 
   @Test
@@ -325,7 +355,7 @@ public class ExtAuthzClientCallTest {
 
     assertThat(checkDone.await(5, TimeUnit.SECONDS)).isTrue();
 
-    // After observer.onNext the context should be cancelled
+    // After observer.onCompleted the context should be cancelled
     Context.CancellableContext authzContext =
         call.getAuthzContextForTest();
     assertThat(authzContext.isCancelled()).isTrue();
@@ -381,7 +411,7 @@ public class ExtAuthzClientCallTest {
     when(mockResponseHandler.handleResponse(any(CheckResponse.class))).thenReturn(authzResponse);
 
     ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = createCall(
-        com.google.common.util.concurrent.MoreExecutors.directExecutor(),
+        MoreExecutors.directExecutor(),
         channel, config);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
     Metadata headers = new Metadata();
@@ -416,7 +446,7 @@ public class ExtAuthzClientCallTest {
     when(mockResponseHandler.handleResponse(any(CheckResponse.class))).thenReturn(authzResponse);
 
     ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = createCall(
-        com.google.common.util.concurrent.MoreExecutors.directExecutor(),
+        MoreExecutors.directExecutor(),
         channel, config);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
     Metadata headers = new Metadata();
@@ -447,7 +477,7 @@ public class ExtAuthzClientCallTest {
     when(mockResponseHandler.handleResponse(any(CheckResponse.class))).thenReturn(authzResponse);
 
     ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = createCall(
-        com.google.common.util.concurrent.MoreExecutors.directExecutor(), channel, config);
+        MoreExecutors.directExecutor(), channel, config);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
     call.start(listener, new Metadata());
 
@@ -477,7 +507,7 @@ public class ExtAuthzClientCallTest {
     when(mockResponseHandler.handleResponse(any(CheckResponse.class))).thenReturn(authzResponse);
 
     ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = createCall(
-        com.google.common.util.concurrent.MoreExecutors.directExecutor(), channel, config);
+        MoreExecutors.directExecutor(), channel, config);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
     call.start(listener, new Metadata());
 
@@ -490,15 +520,8 @@ public class ExtAuthzClientCallTest {
 
   @Test
   public void authzCheckError_failClosed_failsCall() throws Exception {
-    ExtAuthzConfig failClosedConfig = ExtAuthzConfig.builder()
-        .grpcService(config.grpcService())
-        .failureModeAllow(false)
-        .failureModeAllowHeaderAdd(false)
-        .includePeerCertificate(false)
-        .denyAtDisable(false)
-        .filterEnabled(Matchers.FractionMatcher.create(100, 100))
-        .statusOnError(Status.PERMISSION_DENIED)
-        .build();
+    ExtAuthzConfig failClosedConfig =
+        buildConfig(/* failureModeAllow= */ false, /* failureModeAllowHeaderAdd= */ false);
 
     CountDownLatch checkDone = new CountDownLatch(1);
     doAnswer(invocation -> {
@@ -509,7 +532,7 @@ public class ExtAuthzClientCallTest {
     }).when(authzService).check(any(CheckRequest.class), ArgumentMatchers.any());
 
     ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = createCall(
-        com.google.common.util.concurrent.MoreExecutors.directExecutor(), channel,
+        MoreExecutors.directExecutor(), channel,
         failClosedConfig);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
     call.start(listener, new Metadata());
@@ -525,15 +548,8 @@ public class ExtAuthzClientCallTest {
 
   @Test
   public void authzCheckError_failOpen_forwardsCall() throws Exception {
-    ExtAuthzConfig failOpenConfig = ExtAuthzConfig.builder()
-        .grpcService(config.grpcService())
-        .failureModeAllow(true)
-        .failureModeAllowHeaderAdd(false)
-        .includePeerCertificate(false)
-        .denyAtDisable(false)
-        .filterEnabled(Matchers.FractionMatcher.create(100, 100))
-        .statusOnError(Status.PERMISSION_DENIED)
-        .build();
+    ExtAuthzConfig failOpenConfig =
+        buildConfig(/* failureModeAllow= */ true, /* failureModeAllowHeaderAdd= */ false);
 
     lastBackendHeaders = null;
 
@@ -546,7 +562,7 @@ public class ExtAuthzClientCallTest {
     }).when(authzService).check(any(CheckRequest.class), ArgumentMatchers.any());
 
     ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = createCall(
-        com.google.common.util.concurrent.MoreExecutors.directExecutor(),
+        MoreExecutors.directExecutor(),
         channel, failOpenConfig);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
     Metadata headers = new Metadata();
@@ -558,15 +574,8 @@ public class ExtAuthzClientCallTest {
 
   @Test
   public void authzCheckError_failOpenWithHeaderAdd_wrapsCall() throws Exception {
-    ExtAuthzConfig failOpenWithHeaderConfig = ExtAuthzConfig.builder()
-        .grpcService(config.grpcService())
-        .failureModeAllow(true)
-        .failureModeAllowHeaderAdd(true)
-        .includePeerCertificate(false)
-        .denyAtDisable(false)
-        .filterEnabled(Matchers.FractionMatcher.create(100, 100))
-        .statusOnError(Status.PERMISSION_DENIED)
-        .build();
+    ExtAuthzConfig failOpenWithHeaderConfig =
+        buildConfig(/* failureModeAllow= */ true, /* failureModeAllowHeaderAdd= */ true);
 
     lastBackendHeaders = null;
 
@@ -579,7 +588,7 @@ public class ExtAuthzClientCallTest {
     }).when(authzService).check(any(CheckRequest.class), ArgumentMatchers.any());
 
     ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = createCall(
-        com.google.common.util.concurrent.MoreExecutors.directExecutor(),
+        MoreExecutors.directExecutor(),
         channel, failOpenWithHeaderConfig);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
     Metadata headers = new Metadata();
@@ -587,11 +596,12 @@ public class ExtAuthzClientCallTest {
 
     assertThat(checkDone.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(lastBackendHeaders).isNotNull();
+    assertThat(lastBackendHeaders.get(X_ENVOY_AUTH_FAILURE_MODE_ALLOWED)).isEqualTo("true");
   }
 
   @Test
   public void drain_executesOnCallExecutor() throws Exception {
-    java.util.concurrent.Executor mockExecutor = mock(java.util.concurrent.Executor.class);
+    Executor mockExecutor = mock(Executor.class);
     doAnswer(invocation -> {
       Runnable r = invocation.getArgument(0);
       r.run();
@@ -609,11 +619,7 @@ public class ExtAuthzClientCallTest {
       return null;
     }).when(authzService).check(any(CheckRequest.class), ArgumentMatchers.any());
 
-    HeaderMutations emptyMutations = HeaderMutations.EMPTY_MUTATIONS;
-    AuthzResponse authzResponse = AuthzResponse.allow(emptyMutations)
-        .setResponseHeaderMutations(emptyMutations)
-        .build();
-    when(mockResponseHandler.handleResponse(any(CheckResponse.class))).thenReturn(authzResponse);
+    when(mockResponseHandler.handleResponse(any(CheckResponse.class))).thenReturn(allowResponse());
 
     ExtAuthzClientCall<SimpleRequest, SimpleResponse> call =
         createCall(mockExecutor, channel, config);
@@ -621,7 +627,7 @@ public class ExtAuthzClientCallTest {
     call.start(listener, new Metadata());
 
     assertThat(checkDone.await(5, TimeUnit.SECONDS)).isTrue();
-    verify(mockExecutor, org.mockito.Mockito.atLeastOnce()).execute(any(Runnable.class));
+    verify(mockExecutor, atLeastOnce()).execute(any(Runnable.class));
   }
 
   @Test
@@ -635,8 +641,9 @@ public class ExtAuthzClientCallTest {
       return null;
     }).when(authzService).check(any(CheckRequest.class), ArgumentMatchers.any());
 
-    createCall(com.google.common.util.concurrent.MoreExecutors.directExecutor(), channel,
-        configWithTimeout).start(new CapturingListener<>(), new Metadata());
+    ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = createCall(
+        MoreExecutors.directExecutor(), channel, configWithTimeout);
+    call.start(new CapturingListener<>(), new Metadata());
 
     assertThat(checkReceived.await(5, TimeUnit.SECONDS)).isTrue();
     Deadline deadline = observedDeadline.get();
@@ -644,31 +651,550 @@ public class ExtAuthzClientCallTest {
     // only have been derived for this individual call.
     assertThat(deadline).isNotNull();
     assertThat(deadline.timeRemaining(TimeUnit.MILLISECONDS)).isAtMost(10_000L);
+    call.cancel("cleanup", null);
+  }
+
+  @Test
+  public void allow_asyncBackendSurvivesAuthzContextClose_andPropagatesDataPlaneContext()
+      throws Exception {
+    Context.Key<String> testKey = Context.key("backend-key");
+    AtomicReference<String> downstreamObservedKey = new AtomicReference<>();
+    AtomicReference<ServerCall<SimpleRequest, SimpleResponse>> backendServerCall =
+        new AtomicReference<>();
+    CountDownLatch backendHalfClosed = new CountDownLatch(1);
+    CountDownLatch backendCancelled = new CountDownLatch(1);
+
+    Channel asyncBackendChannel =
+        createAsyncBackendChannel(backendServerCall, backendHalfClosed, backendCancelled);
+    Channel interceptedBackend = ClientInterceptors.intercept(asyncBackendChannel,
+        new ClientInterceptor() {
+          @Override
+          public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+              MethodDescriptor<ReqT, RespT> method, CallOptions opts, Channel next) {
+            downstreamObservedKey.set(testKey.get());
+            return next.newCall(method, opts);
+          }
+        });
+
+    doAnswer(invocation -> {
+      StreamObserver<CheckResponse> observer = invocation.getArgument(1);
+      observer.onNext(CheckResponse.getDefaultInstance());
+      observer.onCompleted();
+      return null;
+    }).when(authzService).check(any(CheckRequest.class), ArgumentMatchers.any());
+    when(mockResponseHandler.handleResponse(any(CheckResponse.class))).thenReturn(allowResponse());
+
+    Context.CancellableContext dataPlaneCtx =
+        Context.ROOT.withValue(testKey, "data-plane-val").withCancellation();
+    try {
+      ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = dataPlaneCtx.call(() ->
+          createCall(scheduler, interceptedBackend, config));
+
+      CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+      call.start(listener, new Metadata());
+      call.sendMessage(SimpleRequest.newBuilder().setRequestMessage("hello").build());
+      call.halfClose();
+      call.request(1);
+
+      assertThat(backendHalfClosed.await(5, TimeUnit.SECONDS)).isTrue();
+      // authzContext is closed when the Check RPC finishes, yet the live backend RPC survives.
+      assertThat(call.getAuthzContextForTest().isCancelled()).isTrue();
+      assertThat(downstreamObservedKey.get()).isEqualTo("data-plane-val");
+      assertThat(backendCancelled.getCount()).isEqualTo(1);
+
+      SimpleResponse expectedResponse =
+          SimpleResponse.newBuilder().setResponseMessage("async-ok").build();
+      ServerCall<SimpleRequest, SimpleResponse> serverCall = backendServerCall.get();
+      serverCall.sendHeaders(new Metadata());
+      serverCall.sendMessage(expectedResponse);
+      serverCall.close(Status.OK, new Metadata());
+
+      assertThat(listener.awaitClose(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.OK);
+      assertThat(listener.getMessages()).containsExactly(expectedResponse);
+      verifyMetric(CLIENT_ALLOWED);
+      verifyNoMoreInteractions(metricRecorder);
+    } finally {
+      dataPlaneCtx.cancel(null);
+    }
+  }
+
+  @Test
+  public void allow_dataPlaneContextCancelAfterAuthzClose_cancelsLiveAsyncBackend()
+      throws Exception {
+    AtomicReference<ServerCall<SimpleRequest, SimpleResponse>> backendServerCall =
+        new AtomicReference<>();
+    CountDownLatch backendHalfClosed = new CountDownLatch(1);
+    CountDownLatch backendCancelled = new CountDownLatch(1);
+    Channel asyncBackendChannel =
+        createAsyncBackendChannel(backendServerCall, backendHalfClosed, backendCancelled);
+
+    doAnswer(invocation -> {
+      StreamObserver<CheckResponse> observer = invocation.getArgument(1);
+      observer.onNext(CheckResponse.getDefaultInstance());
+      observer.onCompleted();
+      return null;
+    }).when(authzService).check(any(CheckRequest.class), ArgumentMatchers.any());
+    when(mockResponseHandler.handleResponse(any(CheckResponse.class))).thenReturn(allowResponse());
+
+    Context.CancellableContext dataPlaneCtx = Context.ROOT.withCancellation();
+    try {
+      ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = dataPlaneCtx.call(() ->
+          createCall(scheduler, asyncBackendChannel, config));
+
+      CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+      call.start(listener, new Metadata());
+      call.sendMessage(SimpleRequest.getDefaultInstance());
+      call.halfClose();
+      call.request(1);
+
+      assertThat(backendHalfClosed.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(call.getAuthzContextForTest().isCancelled()).isTrue();
+      assertThat(backendCancelled.getCount()).isEqualTo(1);
+
+      // Cancelling dataPlaneContext cancels the live backend RPC (proving dataPlaneContext, not
+      // Context.ROOT or fork(), was attached around next.newCall()).
+      dataPlaneCtx.cancel(null);
+
+      assertThat(backendCancelled.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(listener.awaitClose(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
+    } finally {
+      dataPlaneCtx.cancel(null);
+    }
+  }
+
+  @Test
+  public void unaryCommit_onNextAllowThenOnError_failClosed_failsWithoutCallingBackend()
+      throws Exception {
+    doAnswer(invocation -> {
+      StreamObserver<CheckResponse> observer = invocation.getArgument(1);
+      observer.onNext(allowCheckResponseProto());
+      observer.onError(Status.INTERNAL.asRuntimeException());
+      return null;
+    }).when(authzService).check(any(CheckRequest.class), ArgumentMatchers.any());
+
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    ExtAuthzConfig failClosedConfig =
+        buildConfig(/* failureModeAllow= */ false, /* failureModeAllowHeaderAdd= */ false);
+    ExtAuthzClientCall<SimpleRequest, SimpleResponse> call =
+        createCallWithRealResponseHandler(nextChannel, failClosedConfig);
+
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    call.start(listener, new Metadata());
+
+    assertThat(listener.awaitClose(5, TimeUnit.SECONDS)).isTrue();
+    Status closeStatus = listener.getCloseStatus();
+    assertThat(closeStatus.getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(closeStatus.getCause()).isInstanceOf(StatusRuntimeException.class);
+    assertThat(((StatusRuntimeException) closeStatus.getCause()).getStatus().getCode())
+        .isEqualTo(Status.Code.INTERNAL);
+    assertThat(call.getAuthzContextForTest().isCancelled()).isTrue();
+    assertThat(newCallCount.get()).isEqualTo(0);
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_DENIED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void unaryCommit_onNextDenyThenOnError_failOpenWithHeaderAdd_callsBackendOnce()
+      throws Exception {
+    CheckResponse denyResponse = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder()
+            .setCode(com.google.rpc.Code.UNAUTHENTICATED_VALUE))
+        .setDeniedResponse(DeniedHttpResponse.newBuilder()
+            .setStatus(HttpStatus.newBuilder().setCode(StatusCode.Unauthorized)))
+        .build();
+    doAnswer(invocation -> {
+      StreamObserver<CheckResponse> observer = invocation.getArgument(1);
+      observer.onNext(denyResponse);
+      observer.onError(Status.INTERNAL.asRuntimeException());
+      return null;
+    }).when(authzService).check(any(CheckRequest.class), ArgumentMatchers.any());
+
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    ExtAuthzConfig failOpenConfig =
+        buildConfig(/* failureModeAllow= */ true, /* failureModeAllowHeaderAdd= */ true);
+    ExtAuthzClientCall<SimpleRequest, SimpleResponse> call =
+        createCallWithRealResponseHandler(nextChannel, failOpenConfig);
+
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    call.start(listener, new Metadata());
+    call.request(1);
+
+    assertThat(listener.awaitClose(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.OK);
+    assertThat(newCallCount.get()).isEqualTo(1);
+    assertThat(lastBackendHeaders.get(X_ENVOY_AUTH_FAILURE_MODE_ALLOWED)).isEqualTo("true");
+    assertThat(call.getAuthzContextForTest().isCancelled()).isTrue();
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_ALLOWED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void parentContextCancelledDuringBuildRequest_doesNotHangAndAbortsCleanly()
+      throws Exception {
+    Context.CancellableContext dataPlaneCtx = Context.ROOT.withCancellation();
+    when(mockCheckRequestBuilder.buildRequest(
+        any(MethodDescriptor.class), any(Metadata.class),
+        any(com.google.protobuf.Timestamp.class)))
+        .thenAnswer(invocation -> {
+          dataPlaneCtx.cancel(null);
+          return CheckRequest.getDefaultInstance();
+        });
+
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    ExtAuthzConfig failOpenConfig =
+        buildConfig(/* failureModeAllow= */ true, /* failureModeAllowHeaderAdd= */ true);
+    ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = dataPlaneCtx.call(() ->
+        createCall(MoreExecutors.directExecutor(), nextChannel, failOpenConfig));
+
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    call.start(listener, new Metadata());
+
+    assertThat(listener.awaitClose(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
+    assertThat(call.getAuthzContextForTest().isCancelled()).isTrue();
+    verifyNoInteractions(authzService);
+    assertThat(newCallCount.get()).isEqualTo(0);
+    verifyNoInteractions(metricRecorder);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void constructor_deadlineTimerFiresDuringSuperInit_cancelsAuthzContextWithoutNpe()
+      throws Exception {
+    ScheduledExecutorService inlineScheduler = mock(ScheduledExecutorService.class);
+    when(inlineScheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
+        .thenAnswer(invocation -> {
+          Runnable deadlineTask = invocation.getArgument(0);
+          deadlineTask.run();
+          return mock(ScheduledFuture.class);
+        });
+
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    ExtAuthzConfig failOpenConfig =
+        buildConfig(/* failureModeAllow= */ true, /* failureModeAllowHeaderAdd= */ true);
+    CallOptions deadlineOptions =
+        CallOptions.DEFAULT.withDeadline(Deadline.after(-1, TimeUnit.SECONDS));
+
+    ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = createCall(
+        MoreExecutors.directExecutor(), inlineScheduler, deadlineOptions, nextChannel,
+        failOpenConfig);
+
+    // DeadlineExceededRunnable ran inside super(...) before this.authzContext was assigned;
+    // DelayedAuthzCall's post-assignment `if (cancelled)` check must have cancelled authzContext.
+    assertThat(call.getAuthzContextForTest().isCancelled()).isTrue();
+
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    call.start(listener, new Metadata());
+
+    assertThat(listener.awaitClose(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+    verifyNoInteractions(authzService);
+    assertThat(newCallCount.get()).isEqualTo(0);
+    verifyNoInteractions(metricRecorder);
+  }
+
+  @Test
+  public void cancelBeforeStart_preservesCustomMessageAndCause_noBackendOrMetrics()
+      throws Exception {
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    ExtAuthzConfig failOpenConfig =
+        buildConfig(/* failureModeAllow= */ true, /* failureModeAllowHeaderAdd= */ true);
+    ExtAuthzClientCall<SimpleRequest, SimpleResponse> call =
+        createCall(MoreExecutors.directExecutor(), nextChannel, failOpenConfig);
+
+    Throwable customCause = new IllegalStateException("caller abort");
+    call.cancel("custom cancel message", customCause);
+
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    call.start(listener, new Metadata());
+
+    assertThat(listener.awaitClose(5, TimeUnit.SECONDS)).isTrue();
+    Status closeStatus = listener.getCloseStatus();
+    assertThat(closeStatus.getCode()).isEqualTo(Status.Code.CANCELLED);
+    assertThat(closeStatus.getDescription()).isEqualTo("custom cancel message");
+    assertThat(closeStatus.getCause()).isSameInstanceAs(customCause);
+    assertThat(call.getAuthzContextForTest().isCancelled()).isTrue();
+    assertThat(call.getAuthzContextForTest().cancellationCause()).isSameInstanceAs(customCause);
+    verifyNoInteractions(authzService);
+    assertThat(newCallCount.get()).isEqualTo(0);
+    verifyNoInteractions(metricRecorder);
+  }
+
+  @Test
+  public void inFlightCallOptionsDeadlineExpiry_failOpen_cancelsCheckRpcWithoutMetrics()
+      throws Exception {
+    CountDownLatch checkStarted = new CountDownLatch(1);
+    CountDownLatch checkCancelledOnServer = new CountDownLatch(1);
+    stubPendingCheckRpc(checkStarted, checkCancelledOnServer);
+
+    FakeClock fakeClock = new FakeClock();
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    ExtAuthzConfig failOpenConfig =
+        buildConfig(/* failureModeAllow= */ true, /* failureModeAllowHeaderAdd= */ true);
+    CallOptions deadlineOptions = CallOptions.DEFAULT.withDeadline(
+        Deadline.after(100, TimeUnit.SECONDS, fakeClock.getDeadlineTicker()));
+
+    ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = createCall(
+        MoreExecutors.directExecutor(), fakeClock.getScheduledExecutorService(),
+        deadlineOptions, nextChannel, failOpenConfig);
+
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    call.start(listener, new Metadata());
+
+    assertThat(checkStarted.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(checkCancelledOnServer.getCount()).isEqualTo(1);
+
+    // Trigger DelayedClientCall's DeadlineExceededRunnable while the Check RPC is in flight.
+    fakeClock.forwardTime(100, TimeUnit.SECONDS);
+
+    assertThat(checkCancelledOnServer.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(listener.awaitClose(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+    assertThat(call.getAuthzContextForTest().isCancelled()).isTrue();
+    assertThat(newCallCount.get()).isEqualTo(0);
+    verifyNoInteractions(metricRecorder);
+  }
+
+  @Test
+  public void inFlightContextDeadlineExpiry_failOpen_cancelsCheckRpcWithoutMetrics()
+      throws Exception {
+    CountDownLatch checkStarted = new CountDownLatch(1);
+    CountDownLatch checkCancelledOnServer = new CountDownLatch(1);
+    stubPendingCheckRpc(checkStarted, checkCancelledOnServer);
+
+    FakeClock fakeClock = new FakeClock();
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    ExtAuthzConfig failOpenConfig =
+        buildConfig(/* failureModeAllow= */ true, /* failureModeAllowHeaderAdd= */ true);
+    Context.CancellableContext dataPlaneCtx = Context.ROOT.withDeadline(
+        Deadline.after(100, TimeUnit.SECONDS, fakeClock.getDeadlineTicker()),
+        fakeClock.getScheduledExecutorService());
+    try {
+      // Keep DelayedClientCall on real-time `this.scheduler` while `dataPlaneCtx` uses `fakeClock`
+      // so forwarding `fakeClock` triggers only `dataPlaneCtx`'s TimeoutException cancellation.
+      ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = dataPlaneCtx.call(() ->
+          createCall(
+              MoreExecutors.directExecutor(), scheduler, callOptions, nextChannel, failOpenConfig));
+
+      CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+      call.start(listener, new Metadata());
+
+      assertThat(checkStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(checkCancelledOnServer.getCount()).isEqualTo(1);
+
+      // Trigger the parent Context's deadline expiry while the Check RPC is in flight.
+      fakeClock.forwardTime(100, TimeUnit.SECONDS);
+
+      assertThat(checkCancelledOnServer.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(listener.awaitClose(5, TimeUnit.SECONDS)).isTrue();
+      Status closeStatus = listener.getCloseStatus();
+      assertThat(closeStatus.getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+      assertThat(closeStatus.getCause()).isInstanceOf(TimeoutException.class);
+      assertThat(call.getAuthzContextForTest().isCancelled()).isTrue();
+      assertThat(newCallCount.get()).isEqualTo(0);
+      verifyNoInteractions(metricRecorder);
+    } finally {
+      dataPlaneCtx.cancel(null);
+    }
+  }
+
+  @Test
+  public void inFlightParentContextCancellation_failOpen_cancelsCheckRpcWithoutMetrics()
+      throws Exception {
+    CountDownLatch checkStarted = new CountDownLatch(1);
+    CountDownLatch checkCancelledOnServer = new CountDownLatch(1);
+    stubPendingCheckRpc(checkStarted, checkCancelledOnServer);
+
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    ExtAuthzConfig failOpenConfig =
+        buildConfig(/* failureModeAllow= */ true, /* failureModeAllowHeaderAdd= */ true);
+    Context.CancellableContext dataPlaneCtx = Context.ROOT.withCancellation();
+    try {
+      ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = dataPlaneCtx.call(() ->
+          createCall(MoreExecutors.directExecutor(), nextChannel, failOpenConfig));
+
+      CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+      call.start(listener, new Metadata());
+
+      assertThat(checkStarted.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(checkCancelledOnServer.getCount()).isEqualTo(1);
+
+      dataPlaneCtx.cancel(null);
+
+      assertThat(checkCancelledOnServer.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(listener.awaitClose(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
+      assertThat(call.getAuthzContextForTest().isCancelled()).isTrue();
+      assertThat(newCallCount.get()).isEqualTo(0);
+      verifyNoInteractions(metricRecorder);
+    } finally {
+      dataPlaneCtx.cancel(null);
+    }
+  }
+
+  @Test
+  public void inFlightCancel_failOpen_preservesCustomMessageAndCause_withoutMetrics()
+      throws Exception {
+    CountDownLatch checkStarted = new CountDownLatch(1);
+    CountDownLatch checkCancelledOnServer = new CountDownLatch(1);
+    stubPendingCheckRpc(checkStarted, checkCancelledOnServer);
+
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    ExtAuthzConfig failOpenConfig =
+        buildConfig(/* failureModeAllow= */ true, /* failureModeAllowHeaderAdd= */ true);
+    ExtAuthzClientCall<SimpleRequest, SimpleResponse> call =
+        createCall(MoreExecutors.directExecutor(), nextChannel, failOpenConfig);
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    call.start(listener, new Metadata());
+
+    assertThat(checkStarted.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(checkCancelledOnServer.getCount()).isEqualTo(1);
+
+    Throwable customCause = new IllegalStateException("in-flight abort");
+    call.cancel("custom cancel message", customCause);
+
+    assertThat(checkCancelledOnServer.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(listener.awaitClose(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
+    assertThat(listener.getCloseStatus().getDescription()).isEqualTo("custom cancel message");
+    assertThat(listener.getCloseStatus().getCause()).isSameInstanceAs(customCause);
+    assertThat(newCallCount.get()).isEqualTo(0);
+    verifyNoInteractions(metricRecorder);
+  }
+
+  private void stubPendingCheckRpc(
+      CountDownLatch checkStarted, CountDownLatch checkCancelledOnServer) {
+    doAnswer(invocation -> {
+      ServerCallStreamObserver<?> obs =
+          (ServerCallStreamObserver<?>) invocation.getArgument(1);
+      obs.setOnCancelHandler(checkCancelledOnServer::countDown);
+      checkStarted.countDown();
+      return null;
+    }).when(authzService).check(any(CheckRequest.class), ArgumentMatchers.any());
+  }
+
+  private Channel createAsyncBackendChannel(
+      AtomicReference<ServerCall<SimpleRequest, SimpleResponse>> capturedServerCall,
+      CountDownLatch backendHalfClosed,
+      CountDownLatch backendCancelled) throws Exception {
+    String backendName = InProcessServerBuilder.generateName();
+    grpcCleanup.register(InProcessServerBuilder
+        .forName(backendName)
+        .directExecutor()
+        .addService(ServerServiceDefinition.builder(
+            SimpleServiceGrpc.getUnaryRpcMethod().getServiceName())
+            .addMethod(SimpleServiceGrpc.getUnaryRpcMethod(),
+                (ServerCallHandler<SimpleRequest, SimpleResponse>) (call, headers) -> {
+                  capturedServerCall.set(call);
+                  call.request(2);
+                  return new ServerCall.Listener<SimpleRequest>() {
+                    @Override
+                    public void onHalfClose() {
+                      backendHalfClosed.countDown();
+                    }
+
+                    @Override
+                    public void onCancel() {
+                      backendCancelled.countDown();
+                    }
+                  };
+                })
+            .build())
+        .build()
+        .start());
+    return grpcCleanup.register(InProcessChannelBuilder
+        .forName(backendName)
+        .directExecutor()
+        .build());
+  }
+
+  private void verifyMetric(LongCounterMetricInstrument instrument) {
+    verify(metricRecorder).addLongCounter(
+        eq(instrument), eq(1L), eq(ImmutableList.of("test-target")), eq(ImmutableList.of()));
+  }
+
+  private static AuthzResponse allowResponse() {
+    return AuthzResponse.allow(HeaderMutations.EMPTY_MUTATIONS)
+        .setResponseHeaderMutations(HeaderMutations.EMPTY_MUTATIONS)
+        .build();
+  }
+
+  private static CheckResponse allowCheckResponseProto() {
+    return CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(com.google.rpc.Code.OK_VALUE))
+        .setOkResponse(OkHttpResponse.getDefaultInstance())
+        .build();
+  }
+
+  private ExtAuthzClientCall<SimpleRequest, SimpleResponse> createCallWithRealResponseHandler(
+      Channel next, ExtAuthzConfig config) {
+    return createCall(
+        MoreExecutors.directExecutor(), scheduler, callOptions, next,
+        new CheckResponseHandler(new HeaderMutationFilter(Optional.empty())), config);
   }
 
   private ExtAuthzClientCall<SimpleRequest, SimpleResponse>
       createCall() {
-    return createCall(channel, config);
-  }
-
-  private ExtAuthzClientCall<SimpleRequest, SimpleResponse>
-      createCall(Channel next, ExtAuthzConfig config) {
-    return createCall(callOptions.getExecutor(), next, config);
+    return createCall(callOptions.getExecutor(), channel, config);
   }
 
   private ExtAuthzClientCall<SimpleRequest, SimpleResponse>
       createCall(
-          java.util.concurrent.Executor executor, Channel next, ExtAuthzConfig config) {
+          Executor executor, Channel next, ExtAuthzConfig config) {
+    return createCall(executor, scheduler, callOptions, next, config);
+  }
+
+  private ExtAuthzClientCall<SimpleRequest, SimpleResponse>
+      createCall(
+          Executor executor,
+          ScheduledExecutorService callScheduler,
+          CallOptions options,
+          Channel next,
+          ExtAuthzConfig config) {
+    return createCall(executor, callScheduler, options, next, mockResponseHandler, config);
+  }
+
+  private ExtAuthzClientCall<SimpleRequest, SimpleResponse>
+      createCall(
+          Executor executor,
+          ScheduledExecutorService callScheduler,
+          CallOptions options,
+          Channel next,
+          CheckResponseHandler handler,
+          ExtAuthzConfig config) {
     return new ExtAuthzClientCall<>(
-        executor, scheduler, callOptions,
+        executor, callScheduler, options,
         next,
         SimpleServiceGrpc.getUnaryRpcMethod(),
         AuthorizationGrpc.newStub(channel),
-        mockCheckRequestBuilder, mockResponseHandler,
+        mockCheckRequestBuilder, handler,
         config, metricRecorder, "test-target");
   }
 
   private static ExtAuthzConfig buildConfig() {
+    return buildConfig(/* failureModeAllow= */ false, /* failureModeAllowHeaderAdd= */ false);
+  }
+
+  private static ExtAuthzConfig buildConfig(
+      boolean failureModeAllow, boolean failureModeAllowHeaderAdd) {
+    return buildConfig(failureModeAllow, failureModeAllowHeaderAdd, /* timeout= */ null);
+  }
+
+  private static ExtAuthzConfig buildConfig(
+      boolean failureModeAllow, boolean failureModeAllowHeaderAdd, @Nullable Duration timeout) {
     GrpcServiceConfig.GoogleGrpcConfig googleGrpc =
         GrpcServiceConfig.GoogleGrpcConfig.builder()
             .target("test-cluster")
@@ -678,15 +1204,17 @@ public class ExtAuthzClientCallTest {
                     mock(ConfiguredChannelCredentials
                         .ChannelCredsConfig.class)))
             .build();
-    GrpcServiceConfig grpcServiceConfig =
+    GrpcServiceConfig.Builder grpcServiceBuilder =
         GrpcServiceConfig.builder()
             .googleGrpc(googleGrpc)
-            .initialMetadata(ImmutableList.of())
-            .build();
+            .initialMetadata(ImmutableList.of());
+    if (timeout != null) {
+      grpcServiceBuilder.timeout(timeout);
+    }
     return ExtAuthzConfig.builder()
-        .grpcService(grpcServiceConfig)
-        .failureModeAllow(false)
-        .failureModeAllowHeaderAdd(false)
+        .grpcService(grpcServiceBuilder.build())
+        .failureModeAllow(failureModeAllow)
+        .failureModeAllowHeaderAdd(failureModeAllowHeaderAdd)
         .includePeerCertificate(false)
         .denyAtDisable(false)
         .filterEnabled(
@@ -696,30 +1224,7 @@ public class ExtAuthzClientCallTest {
   }
 
   private static ExtAuthzConfig buildConfigWithTimeout(Duration timeout) {
-    GrpcServiceConfig.GoogleGrpcConfig googleGrpc =
-        GrpcServiceConfig.GoogleGrpcConfig.builder()
-            .target("test-cluster")
-            .configuredChannelCredentials(
-                ConfiguredChannelCredentials.create(
-                    mock(ChannelCredentials.class),
-                    mock(ConfiguredChannelCredentials
-                        .ChannelCredsConfig.class)))
-            .build();
-    GrpcServiceConfig grpcServiceConfig =
-        GrpcServiceConfig.builder()
-            .googleGrpc(googleGrpc)
-            .initialMetadata(ImmutableList.of())
-            .timeout(timeout)
-            .build();
-    return ExtAuthzConfig.builder()
-        .grpcService(grpcServiceConfig)
-        .failureModeAllow(false)
-        .failureModeAllowHeaderAdd(false)
-        .includePeerCertificate(false)
-        .denyAtDisable(false)
-        .filterEnabled(
-            Matchers.FractionMatcher.create(100, 100))
-        .statusOnError(Status.PERMISSION_DENIED)
-        .build();
+    return buildConfig(
+        /* failureModeAllow= */ false, /* failureModeAllowHeaderAdd= */ false, timeout);
   }
 }
