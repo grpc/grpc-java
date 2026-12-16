@@ -25,19 +25,13 @@ import com.github.xds.type.matcher.v3.StringMatcher;
 import com.github.xds.type.v3.CelExpression;
 import com.google.common.collect.ImmutableList;
 import com.google.protobuf.Any;
-import com.google.protobuf.util.Durations;
 import dev.cel.common.CelProtoAbstractSyntaxTree;
 import dev.cel.common.types.SimpleType;
 import dev.cel.compiler.CelCompiler;
 import dev.cel.compiler.CelCompilerFactory;
-import io.envoyproxy.envoy.config.core.v3.RuntimeFractionalPercent;
 import io.envoyproxy.envoy.config.core.v3.TypedExtensionConfig;
-import io.envoyproxy.envoy.config.rbac.v3.Permission;
-import io.envoyproxy.envoy.config.rbac.v3.Policy;
-import io.envoyproxy.envoy.config.rbac.v3.Principal;
 import io.envoyproxy.envoy.extensions.common.matching.v3.ExtensionWithMatcher;
 import io.envoyproxy.envoy.extensions.common.matching.v3.ExtensionWithMatcherPerRoute;
-import io.envoyproxy.envoy.extensions.filters.common.fault.v3.FaultDelay;
 import io.envoyproxy.envoy.extensions.filters.common.matcher.action.v3.SkipFilter;
 import io.envoyproxy.envoy.extensions.filters.http.composite.v3.Composite;
 import io.envoyproxy.envoy.extensions.filters.http.composite.v3.ExecuteFilterAction;
@@ -45,12 +39,10 @@ import io.envoyproxy.envoy.extensions.filters.http.composite.v3.FilterChainConfi
 import io.envoyproxy.envoy.extensions.filters.http.fault.v3.FaultAbort;
 import io.envoyproxy.envoy.extensions.filters.http.fault.v3.HTTPFault;
 import io.envoyproxy.envoy.extensions.filters.http.rbac.v3.RBAC;
-import io.envoyproxy.envoy.extensions.filters.http.rbac.v3.RBACPerRoute;
 import io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput;
 import io.envoyproxy.envoy.type.v3.FractionalPercent;
 import io.grpc.Channel;
 import io.grpc.Metadata;
-import io.grpc.MetricRecorder;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.MetadataUtils;
@@ -60,24 +52,19 @@ import io.grpc.testing.protobuf.SimpleRequest;
 import io.grpc.testing.protobuf.SimpleResponse;
 import io.grpc.testing.protobuf.SimpleServiceGrpc;
 import io.grpc.xds.Filter.FilterConfigParseContext;
-import io.grpc.xds.Filter.FilterContext;
-import io.grpc.xds.Filter.NamedFilterConfig;
 import io.grpc.xds.client.Bootstrapper;
 import io.grpc.xds.client.EnvoyProtoData;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Function;
 import javax.annotation.Nullable;
 import org.junit.rules.ExternalResource;
 
 /**
  * Shared builders and fixtures for composite filter (gRFC A103) tests: plain xDS protos for
- * matchers, actions and nested filter configs; parsing helpers; and an instance registry that
- * mirrors how the resolver and server own filter instances.
+ * matchers, actions and nested filter configs, a counting backend, and parsing helpers.
  */
 final class CompositeFilterTestHelpers {
   static final String COMPOSITE_FLAG = "GRPC_EXPERIMENTAL_XDS_COMPOSITE_FILTER";
@@ -249,14 +236,6 @@ final class CompositeFilterTestHelpers {
         .build());
   }
 
-  /** The same, with sample_percent.default_value = {@code percent}%. */
-  static Matcher.OnMatch executeSampled(String childName, int percent, Any childConfig) {
-    return executeAction(ExecuteFilterAction.newBuilder()
-        .setTypedConfig(child(childName, childConfig))
-        .setSamplePercent(RuntimeFractionalPercent.newBuilder().setDefaultValue(percent(percent)))
-        .build());
-  }
-
   /** An ExecuteFilterAction running {@code children} in order via filter_chain. */
   static Matcher.OnMatch executeChain(TypedExtensionConfig... children) {
     FilterChainConfiguration.Builder chain = FilterChainConfiguration.newBuilder();
@@ -322,53 +301,15 @@ final class CompositeFilterTestHelpers {
         .build());
   }
 
-  /** FaultFilter config delaying every RPC by {@code millis}. */
-  static Any faultDelay(long millis) {
-    return Any.pack(HTTPFault.newBuilder()
-        .setDelay(FaultDelay.newBuilder()
-            .setFixedDelay(Durations.fromMillis(millis))
-            .setPercentage(percent(100)))
+  /** RBAC ALLOW policy set with no policies: nothing matches, so every RPC is denied. */
+  static Any denyAllRbac() {
+    return Any.pack(RBAC.newBuilder()
+        .setRules(io.envoyproxy.envoy.config.rbac.v3.RBAC.newBuilder()
+            .setAction(io.envoyproxy.envoy.config.rbac.v3.RBAC.Action.ALLOW))
         .build());
   }
 
-  /** RBAC ALLOW policy set with no policies: nothing matches, so every RPC is denied. */
-  static Any denyAllRbac() {
-    return Any.pack(denyAllRbacProto());
-  }
-
-  /** RBAC that allows every RPC. */
-  static Any allowAllRbac() {
-    return Any.pack(allowAllRbacProto());
-  }
-
-  /** RBACPerRoute that allows every RPC. */
-  static Any allowAllRbacPerRoute() {
-    return Any.pack(RBACPerRoute.newBuilder().setRbac(allowAllRbacProto()).build());
-  }
-
-  private static RBAC allowAllRbacProto() {
-    return RBAC.newBuilder()
-        .setRules(io.envoyproxy.envoy.config.rbac.v3.RBAC.newBuilder()
-            .setAction(io.envoyproxy.envoy.config.rbac.v3.RBAC.Action.ALLOW)
-            .putPolicies("all", Policy.newBuilder()
-                .addPermissions(Permission.newBuilder().setAny(true))
-                .addPrincipals(Principal.newBuilder().setAny(true))
-                .build()))
-        .build();
-  }
-
-  private static RBAC denyAllRbacProto() {
-    return RBAC.newBuilder()
-        .setRules(io.envoyproxy.envoy.config.rbac.v3.RBAC.newBuilder()
-            .setAction(io.envoyproxy.envoy.config.rbac.v3.RBAC.Action.ALLOW))
-        .build();
-  }
-
   /** A StatefulFilter child config (only the type URL is set). */
-  static TypedExtensionConfig statefulChild(String name) {
-    return statefulChild(name, StatefulFilter.DEFAULT_TYPE_URL);
-  }
-
   static TypedExtensionConfig statefulChild(String name, String typeUrl) {
     return child(name, Any.newBuilder().setTypeUrl(typeUrl).build());
   }
@@ -377,7 +318,7 @@ final class CompositeFilterTestHelpers {
   static Matcher.OnMatch executeStatefulChain(String... names) {
     TypedExtensionConfig[] children = new TypedExtensionConfig[names.length];
     for (int i = 0; i < names.length; i++) {
-      children[i] = statefulChild(names[i]);
+      children[i] = statefulChild(names[i], StatefulFilter.DEFAULT_TYPE_URL);
     }
     return executeChain(children);
   }
@@ -499,54 +440,5 @@ final class CompositeFilterTestHelpers {
         provider.parseFilterConfigOverride(config, parseContext());
     assertWithMessage("parse error").that(result.errorDetail).isNull();
     return result.config;
-  }
-
-  /**
-   * Owns filter instances the way {@code XdsNameResolver} and {@code XdsServerWrapper} do: one per
-   * {@link NamedFilterConfig#filterStateKey()}, created up front by {@link #createNested} and
-   * handed, read-only, to filters that run other filters through
-   * {@link FilterContext#filterLookup()}. A nested config the composite failed to declare thus has
-   * no instance, as in production.
-   */
-  static final class FilterInstances {
-    final MetricRecorder metricRecorder = new MetricRecorder() {};
-    private final Function<String, Filter.Provider> registry;
-    private final Map<String, Filter> instances = new HashMap<>();
-
-    FilterInstances(Function<String, Filter.Provider> registry) {
-      this.registry = registry;
-    }
-
-    /** Returns the instance for {@code config}, creating it if needed. */
-    synchronized Filter get(NamedFilterConfig config) {
-      return instances.computeIfAbsent(config.filterStateKey(), key ->
-          registry.apply(config.filterConfig.typeUrl())
-              .newInstance(FilterContext.create(config.name, metricRecorder, this::lookup)));
-    }
-
-    @Nullable
-    private synchronized Filter lookup(NamedFilterConfig config) {
-      return instances.get(config.filterStateKey());
-    }
-
-    /** Creates a top-level composite filter instance backed by this registry. */
-    CompositeFilter newComposite(String name) {
-      return (CompositeFilter) registry.apply(CompositeFilter.TYPE_URL_EXTENSION_WITH_MATCHER)
-          .newInstance(FilterContext.create(name, metricRecorder, this::lookup));
-    }
-
-    /**
-     * Creates an instance for every config {@code config} nests, as the resolver and server do for
-     * {@link Filter#collectAllFilterConfigs} before building interceptors.
-     */
-    void createNested(Filter.FilterConfig config) {
-      for (NamedFilterConfig nested : config.nestedFilterConfigs()) {
-        get(nested);
-      }
-    }
-
-    synchronized ImmutableList<String> keys() {
-      return ImmutableList.copyOf(instances.keySet());
-    }
   }
 }

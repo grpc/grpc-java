@@ -24,11 +24,11 @@ import static io.grpc.xds.CompositeFilterTestHelpers.execute;
 import static io.grpc.xds.CompositeFilterTestHelpers.executeChain;
 import static io.grpc.xds.CompositeFilterTestHelpers.executeStatefulChain;
 import static io.grpc.xds.CompositeFilterTestHelpers.headerMatcher;
+import static io.grpc.xds.CompositeFilterTestHelpers.headers;
 import static io.grpc.xds.CompositeFilterTestHelpers.matcherList;
 import static io.grpc.xds.CompositeFilterTestHelpers.parseComposite;
 import static io.grpc.xds.CompositeFilterTestHelpers.parseCompositeOverride;
 import static io.grpc.xds.CompositeFilterTestHelpers.perRouteAnyRunning;
-import static io.grpc.xds.CompositeFilterTestHelpers.skip;
 import static io.grpc.xds.CompositeFilterTestHelpers.statefulChild;
 import static io.grpc.xds.CompositeFilterTestHelpers.statefulFilterNames;
 import static io.grpc.xds.FaultFilter.HEADER_ABORT_GRPC_STATUS_KEY;
@@ -58,11 +58,10 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.protobuf.Any;
 import com.google.protobuf.Message;
-import com.google.protobuf.UInt64Value;
 import com.google.protobuf.util.Durations;
 import com.google.re2j.Pattern;
 import io.envoyproxy.envoy.extensions.filters.http.gcp_authn.v3.GcpAuthnFilterConfig;
-import io.envoyproxy.envoy.extensions.filters.http.gcp_authn.v3.TokenCacheConfig;
+import io.grpc.CallCredentials;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ChannelConfigurator;
@@ -115,6 +114,7 @@ import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.FilterConfigParseContext;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.Filter.NamedFilterConfig;
+import io.grpc.xds.GcpAuthenticationFilter.AudienceMetadataParser.AudienceWrapper;
 import io.grpc.xds.RouteLookupServiceClusterSpecifierPlugin.RlsPluginConfig;
 import io.grpc.xds.VirtualHost.Route;
 import io.grpc.xds.VirtualHost.Route.RouteAction;
@@ -151,6 +151,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Before;
@@ -1752,8 +1753,9 @@ public class XdsNameResolverTest {
     StatefulFilter.Provider statefulProvider = filterStateTestSetupResolverWithComposite();
     FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
 
-    // Two top-level composites each nest a composite called "dup" that selects a different
-    // grandchild. Both "dup"s share one stateless composite instance, so both grandchildren exist.
+    // Two top-level composites each nest a composite called "dup" with a different grandchild.
+    // Neither "dup" shadows the other's subtree when collecting nested filters, so both
+    // grandchildren are created.
     Any p1Proto = compositeAnyRunning(execute("dup",
         compositeAnyRunning(executeStatefulChain("childA"))));
     Any p2Proto = compositeAnyRunning(execute("dup",
@@ -1870,6 +1872,17 @@ public class XdsNameResolverTest {
     assertThat(nestedA.isShutdown()).isFalse();
     assertThat(nestedV.isShutdown()).isFalse();
     assertThat(nestedR.isShutdown()).isTrue();
+
+    // RDS 4: vhost override removed; "v" closes while shared "a" and top-level stay alive.
+    xdsClient.deliverRdsUpdate(RDS_RESOURCE_NAME, VirtualHost.create(
+        "stateful-vhost", ImmutableList.of(expectedLdsResourceName),
+        ImmutableList.of(filterStateTestRoute(NO_FILTER_OVERRIDES)),
+        NO_FILTER_OVERRIDES));
+    assertClusterResolutionResult(call1, cluster1);
+    assertThat(statefulProvider.getAllInstances()).hasSize(4);
+    assertThat(topLevel.isShutdown()).isFalse();
+    assertThat(nestedA.isShutdown()).isFalse();
+    assertThat(nestedV.isShutdown()).isTrue();
   }
 
   /**
@@ -2014,13 +2027,16 @@ public class XdsNameResolverTest {
   }
 
   /**
-   * Real {@link GcpAuthenticationFilter} instances share one instance across top-level and nested
-   * composite branches with the same name and receive the child's {@code filterName}.
+   * Nested {@link GcpAuthenticationFilter} branches with the same child name share one instance,
+   * receive the child's {@code filterName} and the resolver's {@link MetricRecorder}, look up
+   * cluster audience metadata under that child name, and return the same cached
+   * {@link CallCredentials} across branches.
    */
   @Test
-  public void filterState_realGcpAuthenticationFilter_sharedAcrossTopLevelAndBranches() {
+  public void filterState_realGcpAuthenticationFilter_sharedAcrossBranches() {
     GcpAuthenticationFilter.Provider delegate = new GcpAuthenticationFilter.Provider();
     List<GcpAuthenticationFilter> created = new ArrayList<>();
+    AtomicReference<MetricRecorder> recordedMetricRecorder = new AtomicReference<>();
     Filter.Provider recordingGcpAuthn = new Filter.Provider() {
       @Override
       public String[] typeUrls() {
@@ -2034,6 +2050,7 @@ public class XdsNameResolverTest {
 
       @Override
       public Filter newInstance(FilterContext context) {
+        recordedMetricRecorder.set(context.metricsRecorder());
         GcpAuthenticationFilter instance = delegate.newInstance(context);
         created.add(instance);
         return instance;
@@ -2054,32 +2071,46 @@ public class XdsNameResolverTest {
     filterStateTestSetupResolverWithComposite(recordingGcpAuthn);
     FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
 
-    Any gcpAuthnAny = Any.pack(GcpAuthnFilterConfig.newBuilder()
-        .setCacheConfig(TokenCacheConfig.newBuilder().setCacheSize(UInt64Value.of(6)))
-        .build());
-    FilterConfig topGcpConfig = delegate.parseFilterConfig(
-        gcpAuthnAny, CompositeFilterTestHelpers.parseContext()).config;
+    Any gcpAuthnAny = Any.pack(GcpAuthnFilterConfig.getDefaultInstance());
     Any compositeProto = compositeAny(matcherList(
-        skip(),
-        headerMatcher("x-branch", "1", execute("gcp_auth", gcpAuthnAny)),
-        headerMatcher("x-branch", "2", execute("gcp_auth", gcpAuthnAny))));
-    NamedFilterConfig composite = new NamedFilterConfig(
-        "c", parseComposite(compositeProvider, compositeProto));
-    NamedFilterConfig router =
-        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
-
+        headerMatcher("x-branch", "1", execute("gcp_authn_instance", gcpAuthnAny)),
+        headerMatcher("x-branch", "2", execute("gcp_authn_instance", gcpAuthnAny))));
     xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
-        new NamedFilterConfig("gcp_auth", topGcpConfig), composite, router));
-    createAndDeliverClusterUpdates(xdsClient, cluster1);
-    assertClusterResolutionResult(call1, cluster1);
-    assertThat(created).hasSize(1);
-    assertThat(created.get(0).filterInstanceName).isEqualTo("gcp_auth");
+        new NamedFilterConfig("c", parseComposite(compositeProvider, compositeProto)),
+        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG)));
+    CdsUpdate cdsUpdate = CdsUpdate
+        .forEds(cluster1, cluster1, null, null, null, null, false, null)
+        .lbPolicyConfigJsonForTesting(ImmutableMap.of("round_robin", ImmutableMap.of()))
+        .parsedMetadata(ImmutableMap.of(
+            "gcp_authn_instance", new AudienceWrapper("https://aud.example")))
+        .build();
+    xdsClient.deliverCdsUpdate(cluster1, cdsUpdate);
+    xdsClient.deliverEdsUpdate(cluster1, new EdsUpdate(cluster1,
+        XdsTestUtils.createMinimalLbEndpointsMap("127.0.0.3"), Collections.emptyList()));
 
-    // Removing the top-level copy leaves both nested branches sharing the exact same instance.
-    xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(),
-        ImmutableList.of(composite, router));
-    assertClusterResolutionResult(call1, cluster1);
+    verify(mockListener, atLeast(1)).onResult2(resolutionResultCaptor.capture());
+    InternalConfigSelector configSelector =
+        resolutionResultCaptor.getValue().getAttributes().get(InternalConfigSelector.KEY);
+    CallCredentials[] branchCreds = new CallCredentials[2];
+    for (int i = 0; i < 2; i++) {
+      testCall = null;
+      Metadata branchHeaders = headers("x-branch", String.valueOf(i + 1));
+      Result result = configSelector.selectConfig(
+          newPickSubchannelArgs(call1.methodDescriptor, branchHeaders, CallOptions.DEFAULT));
+      assertThat(result.getStatus().isOk()).isTrue();
+      result.getInterceptor()
+          .interceptCall(call1.methodDescriptor, CallOptions.DEFAULT, channel)
+          .start(new NoopClientCallListener<>(), branchHeaders);
+      assertThat(testCall).isNotNull();
+      branchCreds[i] = testCall.callOptions.getCredentials();
+    }
+
     assertThat(created).hasSize(1);
+    assertThat(created.get(0).filterInstanceName).isEqualTo("gcp_authn_instance");
+    assertThat(recordedMetricRecorder.get())
+        .isSameInstanceAs(nameResolverArgs.getMetricRecorder());
+    assertThat(branchCreds[0]).isNotNull();
+    assertThat(branchCreds[1]).isSameInstanceAs(branchCreds[0]);
   }
 
   /**

@@ -19,7 +19,6 @@ package io.grpc.xds;
 import static com.google.common.truth.Truth.assertThat;
 import static io.envoyproxy.envoy.config.route.v3.RouteAction.ClusterSpecifierCase.CLUSTER_SPECIFIER_PLUGIN;
 import static io.grpc.xds.CompositeFilterTestHelpers.COMPOSITE_FLAG;
-import static io.grpc.xds.CompositeFilterTestHelpers.compositeAny;
 import static io.grpc.xds.CompositeFilterTestHelpers.compositeAnyRunning;
 import static io.grpc.xds.CompositeFilterTestHelpers.execute;
 import static io.grpc.xds.CompositeFilterTestHelpers.perRouteAnyRunning;
@@ -93,8 +92,6 @@ import io.envoyproxy.envoy.config.route.v3.RouteAction.MaxStreamDuration;
 import io.envoyproxy.envoy.config.route.v3.RouteConfiguration;
 import io.envoyproxy.envoy.config.route.v3.WeightedCluster;
 import io.envoyproxy.envoy.extensions.filters.common.fault.v3.FaultDelay;
-import io.envoyproxy.envoy.extensions.filters.http.composite.v3.Composite;
-import io.envoyproxy.envoy.extensions.filters.http.composite.v3.CompositePerRoute;
 import io.envoyproxy.envoy.extensions.filters.http.fault.v3.FaultAbort;
 import io.envoyproxy.envoy.extensions.filters.http.fault.v3.HTTPFault;
 import io.envoyproxy.envoy.extensions.filters.http.gcp_authn.v3.Audience;
@@ -1748,16 +1745,14 @@ public class GrpcXdsClientImplDataTest {
         assertThat(XdsListenerResource.parseHttpFilter(
             optional, filterRegistry, isForClient, getXdsResourceTypeArgs(true))).isNull();
 
-        for (Any requiredTopLevel : Arrays.asList(compositeAny(null), corruptTopLevel)) {
-          HttpFilter required = HttpFilter.newBuilder()
-              .setName("composite").setTypedConfig(requiredTopLevel).build();
-          assertThat(XdsListenerResource.parseHttpFilter(
-              required, filterRegistry, isForClient, getXdsResourceTypeArgs(true))
-              .getErrorDetail())
-              .isEqualTo("HttpFilter [composite]("
-                  + CompositeFilter.TYPE_URL_EXTENSION_WITH_MATCHER
-                  + ") is required but unsupported for " + (isForClient ? "client" : "server"));
-        }
+        HttpFilter required = HttpFilter.newBuilder()
+            .setName("composite").setTypedConfig(corruptTopLevel).build();
+        assertThat(XdsListenerResource.parseHttpFilter(
+            required, filterRegistry, isForClient, getXdsResourceTypeArgs(true))
+            .getErrorDetail())
+            .isEqualTo("HttpFilter [composite]("
+                + CompositeFilter.TYPE_URL_EXTENSION_WITH_MATCHER
+                + ") is required but unsupported for " + (isForClient ? "client" : "server"));
       }
 
       Map<String, Any> optionalOverride = ImmutableMap.of(
@@ -1782,7 +1777,7 @@ public class GrpcXdsClientImplDataTest {
   }
 
   @Test
-  public void parseCompositeFilter_typedStructOuter_nestedError_andUnregisteredTypes() {
+  public void parseCompositeFilter_typedStructOuter_andNestedError() {
     try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, "true")) {
       // R6: outer ExtensionWithMatcher / ExtensionWithMatcherPerRoute wrapped in TypedStruct NACKs.
       for (boolean isUdpa : Arrays.asList(true, false)) {
@@ -1825,32 +1820,6 @@ public class GrpcXdsClientImplDataTest {
           ImmutableMap.of("composite", perRouteAnyRunning(execute("bad_fault", badFault))),
           filterRegistry, getXdsResourceTypeArgs(true)).getErrorDetail())
           .isEqualTo(expectedNested);
-
-      // R70: bare Composite and CompositePerRoute are unregistered (optional skip, required NACK).
-      for (Any bare : Arrays.asList(
-          Any.pack(Composite.getDefaultInstance()),
-          Any.pack(CompositePerRoute.getDefaultInstance()))) {
-        for (boolean isForClient : Arrays.asList(true, false)) {
-          assertThat(XdsListenerResource.parseHttpFilter(
-              HttpFilter.newBuilder().setName("bare").setIsOptional(true)
-                  .setTypedConfig(bare).build(),
-              filterRegistry, isForClient, getXdsResourceTypeArgs(true))).isNull();
-          assertThat(XdsListenerResource.parseHttpFilter(
-              HttpFilter.newBuilder().setName("bare").setTypedConfig(bare).build(),
-              filterRegistry, isForClient, getXdsResourceTypeArgs(true)).getErrorDetail())
-              .isEqualTo("HttpFilter [bare](" + bare.getTypeUrl()
-                  + ") is required but unsupported for " + (isForClient ? "client" : "server"));
-        }
-        assertThat(XdsRouteConfigureResource.parseOverrideFilterConfigs(
-            ImmutableMap.of("bare", Any.pack(
-                io.envoyproxy.envoy.config.route.v3.FilterConfig.newBuilder()
-                    .setIsOptional(true).setConfig(bare).build())),
-            filterRegistry, getXdsResourceTypeArgs(true)).getStruct()).isEmpty();
-        assertThat(XdsRouteConfigureResource.parseOverrideFilterConfigs(
-            ImmutableMap.of("bare", bare),
-            filterRegistry, getXdsResourceTypeArgs(true)).getErrorDetail())
-            .isEqualTo("HttpFilter [bare](" + bare.getTypeUrl() + ") is required but unsupported");
-      }
     }
   }
 

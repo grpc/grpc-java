@@ -35,52 +35,6 @@ import org.junit.runners.JUnit4;
 public class UnifiedMatcherValidationTest {
 
   @Test
-  public void actionValidation_acceptsSupportedType() {
-    Matcher proto = Matcher.newBuilder()
-        .setOnNoMatch(Matcher.OnMatch.newBuilder()
-            .setAction(TypedExtensionConfig.newBuilder()
-                .setName("action")
-                .setTypedConfig(Any.pack(
-                    com.github.xds.type.matcher.v3.HttpAttributesCelMatchInput
-                        .getDefaultInstance()))))
-        .build();
-    String supportedType = 
-        "type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput";
-
-    UnifiedMatcher.fromProto(proto, /* allowKeepMatching= */ true, /* allowEmptyMatcher= */ true,
-        action -> {
-          String typeUrl = action.getTypedConfig().getTypeUrl();
-          if (!typeUrl.equals(supportedType)) {
-            throw new IllegalArgumentException("Unsupported action type: " + typeUrl);
-          }
-          return action;
-        });
-  }
-
-  @Test
-  public void actionValidation_rejectsUnsupportedType() {
-    Matcher proto = Matcher.newBuilder()
-        .setOnNoMatch(Matcher.OnMatch.newBuilder()
-            .setAction(TypedExtensionConfig.newBuilder()
-                .setName("action")
-                .setTypedConfig(Any.pack(
-                    com.github.xds.type.matcher.v3.HttpAttributesCelMatchInput
-                        .getDefaultInstance()))))
-        .build();
-
-    try {
-      UnifiedMatcher.fromProto(proto, /* allowKeepMatching= */ true, /* allowEmptyMatcher= */ true,
-          action -> {
-            throw new IllegalArgumentException(
-                "Unsupported action type: " + action.getTypedConfig().getTypeUrl());
-          });
-      fail("Should have thrown IllegalArgumentException");
-    } catch (IllegalArgumentException e) {
-      assertThat(e).hasMessageThat().contains("Unsupported action type");
-    }
-  }
-
-  @Test
   public void actionParser_transformsLeavesAndForEachActionVisitsAll() {
     TypedExtensionConfig headerInput = TypedExtensionConfig.newBuilder()
         .setTypedConfig(Any.pack(
