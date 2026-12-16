@@ -647,6 +647,63 @@ public class UnifiedMatcherTest {
     assertThat(result.actions.get(2).getName()).isEqualTo("a3");
   }
 
+  @Test
+  public void absentInput_matchesNothingAndNotPredicateMatches() {
+    TypedExtensionConfig headerInput = TypedExtensionConfig.newBuilder()
+        .setTypedConfig(Any.pack(
+            HttpRequestHeaderMatchInput.newBuilder().setHeaderName("x-missing").build()))
+        .build();
+    Matcher.OnMatch matched = Matcher.OnMatch.newBuilder()
+        .setAction(TypedExtensionConfig.newBuilder().setName("matched"))
+        .build();
+    Matcher.MatcherList.Predicate exactEmpty = Matcher.MatcherList.Predicate.newBuilder()
+        .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
+            .setInput(headerInput)
+            .setValueMatch(StringMatcher.newBuilder().setExact("")))
+        .build();
+    Matcher.MatcherList.Predicate regexAll = Matcher.MatcherList.Predicate.newBuilder()
+        .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
+            .setInput(headerInput)
+            .setValueMatch(StringMatcher.newBuilder()
+                .setSafeRegex(RegexMatcher.newBuilder().setRegex(".*"))))
+        .build();
+    MatchContext emptyContext = MatchContext.newBuilder().setMetadata(new Metadata()).build();
+
+    Matcher listMatcher = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                .setPredicate(exactEmpty).setOnMatch(matched))
+            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                .setPredicate(regexAll).setOnMatch(matched)))
+        .build();
+    assertThat(UnifiedMatcher.fromProto(listMatcher).match(emptyContext).matched).isFalse();
+
+    Matcher exactMapEmptyKey = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput)
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder().putMap("", matched)))
+        .build();
+    assertThat(UnifiedMatcher.fromProto(exactMapEmptyKey).match(emptyContext).matched).isFalse();
+
+    Matcher prefixMapEmptyKey = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput)
+            .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder().putMap("", matched)))
+        .build();
+    assertThat(UnifiedMatcher.fromProto(prefixMapEmptyKey).match(emptyContext).matched).isFalse();
+
+    Matcher notAbsent = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                .setPredicate(Matcher.MatcherList.Predicate.newBuilder().setNotMatcher(exactEmpty))
+                .setOnMatch(matched)))
+        .build();
+    MatchResult<TypedExtensionConfig> notResult =
+        UnifiedMatcher.fromProto(notAbsent).match(emptyContext);
+    assertThat(notResult.matched).isTrue();
+    assertThat(notResult.actions.get(0).getName()).isEqualTo("matched");
+  }
+
   private static Matcher.MatcherList.Predicate createHeaderMatchPredicate(
       String name, String value) {
     return Matcher.MatcherList.Predicate.newBuilder()

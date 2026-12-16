@@ -112,9 +112,13 @@ interface Filter extends Closeable {
    * Collects every filter config that needs an instance: the HCM's top-level configs, their nested
    * configs, and the nested configs of any matching per-vhost, per-route, or per-cluster-weight
    * override.
+   *
+   * @param includeWeightedClusters whether per-cluster-weight overrides can apply. False on the
+   *     server, which does not route to clusters and so never applies them.
    */
   static List<NamedFilterConfig> collectAllFilterConfigs(
-      @Nullable List<NamedFilterConfig> hcmConfigs, @Nullable List<VirtualHost> vhosts) {
+      @Nullable List<NamedFilterConfig> hcmConfigs, @Nullable List<VirtualHost> vhosts,
+      boolean includeWeightedClusters) {
     List<NamedFilterConfig> result = new ArrayList<>();
     if (hcmConfigs == null) {
       return result;
@@ -138,7 +142,8 @@ interface Filter extends Closeable {
         collectOverrides.accept(vhost.filterConfigOverrides());
         for (VirtualHost.Route route : vhost.routes()) {
           collectOverrides.accept(route.filterConfigOverrides());
-          if (route.routeAction() != null && route.routeAction().weightedClusters() != null) {
+          if (includeWeightedClusters
+              && route.routeAction() != null && route.routeAction().weightedClusters() != null) {
             for (VirtualHost.Route.RouteAction.ClusterWeight weight
                 : route.routeAction().weightedClusters()) {
               collectOverrides.accept(weight.filterConfigOverrides());

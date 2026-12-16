@@ -700,8 +700,8 @@ final class XdsServerWrapper extends Server {
             generatePerRouteInterceptors(hcm.httpFilterConfigs(), savedVhosts, chainFilters));
       } else {
         routingConfig = ServerRoutingConfig.FAILING_ROUTING_CONFIG;
-        updateActiveFiltersForChain(
-            chainFilters, Filter.collectAllFilterConfigs(hcm.httpFilterConfigs(), null));
+        updateActiveFiltersForChain(chainFilters, Filter.collectAllFilterConfigs(
+            hcm.httpFilterConfigs(), null, /* includeWeightedClusters= */ false));
       }
       AtomicReference<ServerRoutingConfig> routingConfigRef = new AtomicReference<>(routingConfig);
       savedRdsRoutingConfigRef.put(filterChain, routingConfigRef);
@@ -715,8 +715,8 @@ final class XdsServerWrapper extends Server {
       syncContext.throwIfNotInThisSynchronizationContext();
 
       checkNotNull(chainFilters, "chainFilters");
-      updateActiveFiltersForChain(
-          chainFilters, Filter.collectAllFilterConfigs(filterConfigs, virtualHosts));
+      updateActiveFiltersForChain(chainFilters, Filter.collectAllFilterConfigs(
+          filterConfigs, virtualHosts, /* includeWeightedClusters= */ false));
       ImmutableMap.Builder<Route, ServerInterceptor> perRouteInterceptors =
           new ImmutableMap.Builder<>();
 
@@ -877,7 +877,15 @@ final class XdsServerWrapper extends Server {
             // reconcile against HCM configs in generateRoutingConfig().
             updatedRoutingConfig = ServerRoutingConfig.FAILING_ROUTING_CONFIG;
           } else {
-            HashMap<String, Filter> chainFilters = activeFilters.get(filterChain.name());
+            // The chain is one the current selector serves, which may come from an LDS that a
+            // newer one with pending RDS has since replaced. The selector's default chain keeps
+            // its filters in activeFiltersDefaultChain; its name is not a key of activeFilters,
+            // unless it happens to be the name of an unrelated named chain.
+            FilterChainSelector selector = filterChainSelectorManager.getSelectorToUpdateSelector();
+            boolean isDefaultChain = selector != null
+                && selector.getDefaultRoutingConfig() == savedRdsRoutingConfigRef.get(filterChain);
+            Map<String, Filter> chainFilters =
+                isDefaultChain ? activeFiltersDefaultChain : activeFilters.get(filterChain.name());
             ImmutableMap<Route, ServerInterceptor> interceptors = generatePerRouteInterceptors(
                 hcm.httpFilterConfigs(), savedVirtualHosts, chainFilters);
             updatedRoutingConfig = ServerRoutingConfig.create(savedVirtualHosts, interceptors);

@@ -17,6 +17,7 @@
 package io.grpc.xds.internal.matcher;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 
 import com.github.xds.core.v3.TypedExtensionConfig;
@@ -24,6 +25,7 @@ import com.github.xds.type.matcher.v3.Matcher;
 import com.google.protobuf.Any;
 import io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -157,9 +159,124 @@ public class UnifiedMatcherValidationTest {
         .setOnNoMatch(Matcher.OnMatch.newBuilder()
             .setAction(TypedExtensionConfig.newBuilder().setName("action")))
         .build();
-    org.junit.Assert.assertThrows(NullPointerException.class, () ->
+    assertThrows(NullPointerException.class, () ->
         UnifiedMatcher.fromProto(
             proto, /* allowKeepMatching= */ true, /* allowEmptyMatcher= */ true, action -> null));
+  }
+
+  @Test
+  public void allowEmptyMatcherFalse_rejectsEmptyMatcherInEveryPosition() {
+    TypedExtensionConfig headerInput = TypedExtensionConfig.newBuilder()
+        .setTypedConfig(Any.pack(
+            HttpRequestHeaderMatchInput.newBuilder().setHeaderName("x-key").build()))
+        .build();
+    Matcher.OnMatch okAction = Matcher.OnMatch.newBuilder()
+        .setAction(TypedExtensionConfig.newBuilder().setName("ok"))
+        .build();
+    Matcher empty = Matcher.getDefaultInstance();
+    Matcher onNoMatchOnly = Matcher.newBuilder().setOnNoMatch(okAction).build();
+    Matcher.OnMatch nestedEmpty = Matcher.OnMatch.newBuilder().setMatcher(onNoMatchOnly).build();
+    Matcher inList = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                .setPredicate(Matcher.MatcherList.Predicate.newBuilder()
+                    .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
+                        .setInput(headerInput)
+                        .setValueMatch(com.github.xds.type.matcher.v3.StringMatcher.newBuilder()
+                            .setExact("v"))))
+                .setOnMatch(nestedEmpty)))
+        .build();
+    Matcher inExactTree = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput)
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder().putMap("k", nestedEmpty)))
+        .build();
+    Matcher inPrefixTree = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput)
+            .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder().putMap("p", nestedEmpty)))
+        .build();
+    Matcher inOnNoMatch = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput)
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder().putMap("k", okAction)))
+        .setOnNoMatch(nestedEmpty)
+        .build();
+
+    for (Matcher invalid : Arrays.asList(
+        empty, onNoMatchOnly, inList, inExactTree, inPrefixTree, inOnNoMatch)) {
+      IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () ->
+          UnifiedMatcher.fromProto(
+              invalid, /* allowKeepMatching= */ true, /* allowEmptyMatcher= */ false, a -> a));
+      assertThat(e).hasMessageThat().contains("xds_matcher: no matcher_list or matcher_tree");
+    }
+  }
+
+  @Test
+  public void allowKeepMatchingFalse_rejectsKeepMatchingInEveryPosition() {
+    TypedExtensionConfig headerInput = TypedExtensionConfig.newBuilder()
+        .setTypedConfig(Any.pack(
+            HttpRequestHeaderMatchInput.newBuilder().setHeaderName("x-key").build()))
+        .build();
+    Matcher.OnMatch okAction = Matcher.OnMatch.newBuilder()
+        .setAction(TypedExtensionConfig.newBuilder().setName("ok"))
+        .build();
+    Matcher.OnMatch badAction = Matcher.OnMatch.newBuilder()
+        .setKeepMatching(true)
+        .setAction(TypedExtensionConfig.newBuilder().setName("bad"))
+        .build();
+    Matcher.MatcherList.Predicate predicate = Matcher.MatcherList.Predicate.newBuilder()
+        .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
+            .setInput(headerInput)
+            .setValueMatch(com.github.xds.type.matcher.v3.StringMatcher.newBuilder().setExact("v")))
+        .build();
+    Matcher validList = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                .setPredicate(predicate)
+                .setOnMatch(okAction)))
+        .build();
+    Matcher inList = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                .setPredicate(predicate)
+                .setOnMatch(badAction)))
+        .build();
+    Matcher inExactTree = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput)
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder().putMap("k", badAction)))
+        .build();
+    Matcher inPrefixTree = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput)
+            .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder().putMap("p", badAction)))
+        .build();
+    Matcher inOnNoMatch = validList.toBuilder().setOnNoMatch(badAction).build();
+    Matcher onNestedMatcher = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput)
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("k", Matcher.OnMatch.newBuilder()
+                    .setKeepMatching(true)
+                    .setMatcher(validList)
+                    .build())))
+        .build();
+    Matcher deeplyNested = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                .setPredicate(predicate)
+                .setOnMatch(Matcher.OnMatch.newBuilder().setMatcher(inPrefixTree))))
+        .build();
+    Matcher inNoOp = Matcher.newBuilder().setOnNoMatch(badAction).build();
+
+    for (Matcher invalid : Arrays.asList(
+        inList, inExactTree, inPrefixTree, inOnNoMatch, onNestedMatcher, deeplyNested, inNoOp)) {
+      IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () ->
+          UnifiedMatcher.fromProto(
+              invalid, /* allowKeepMatching= */ false, /* allowEmptyMatcher= */ true, a -> a));
+      assertThat(e).hasMessageThat().contains("keep_matching is not permitted");
+    }
   }
 
   @Test

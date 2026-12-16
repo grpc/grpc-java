@@ -634,8 +634,6 @@ final class CompositeFilter implements Filter {
     private final Map<FilterDelegate, StatusOr<ClientInterceptor>> interceptorsMap;
     // Null until start().
     private volatile ClientCall<ReqT, RespT> delegate;
-    // Records a pre-start cancel() so a subsequent start() fails cleanly without opening a call.
-    private volatile Status cancelledBeforeStart;
 
     CompositeClientCall(MethodDescriptor<ReqT, RespT> method, CallOptions callOptions,
         Channel next, UnifiedMatcher<FilterDelegate> matcher,
@@ -684,23 +682,17 @@ final class CompositeFilter implements Filter {
 
     @Override
     public void cancel(@Nullable String message, @Nullable Throwable cause) {
+      // Unlike the other methods, cancel() may come before start(). There is then nothing to
+      // cancel, and no method may follow it.
       ClientCall<ReqT, RespT> call = delegate;
-      if (call == null) {
-        if (cancelledBeforeStart == null) {
-          cancelledBeforeStart = Status.CANCELLED.withDescription(message).withCause(cause);
-        }
-        return;
+      if (call != null) {
+        call.cancel(message, cause);
       }
-      call.cancel(message, cause);
     }
 
     @Override
     public void start(Listener<RespT> responseListener, Metadata headers) {
       Preconditions.checkState(delegate == null, "Already started");
-      if (cancelledBeforeStart != null) {
-        failCall(responseListener, cancelledBeforeStart);
-        return;
-      }
 
       String host = callOptions.getAuthority() != null
           ? callOptions.getAuthority() : next.authority();
