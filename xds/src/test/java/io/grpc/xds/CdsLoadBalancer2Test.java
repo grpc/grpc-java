@@ -1030,6 +1030,30 @@ public class CdsLoadBalancer2Test {
   }
 
   @Test
+  public void endpointError_keepsTheGrpcServicesOfTheChildConfig() {
+    XdsClusterResource.enableAutosharding = true;
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        CLUSTER, autoshardingCluster(shardingService())));
+    startXdsDepManager();
+    ChannelFactory channelFactory = childChannelFactory();
+    String channelFactoryKey = clusterGrpcService().getKey();
+
+    // The cluster drops its GrpcService, but its new endpoints don't exist, so the child keeps its
+    // config.
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        CLUSTER, EDS_CLUSTER.toBuilder()
+            .setEdsClusterConfig(EDS_CLUSTER.getEdsClusterConfig().toBuilder()
+                .setServiceName("missing-backend-service"))
+            .build()));
+    fakeClock.forwardTime(10, TimeUnit.MINUTES);
+    assertThat(Iterables.getOnlyElement(childBalancers).upstreamError).isNotNull();
+
+    // A child created from that config, like one for another priority, can still lease.
+    ManagedChannel channel = stubResolvingOobChannel();
+    assertThat(channelFactory.createChannel(channelFactoryKey).channel()).isSameInstanceAs(channel);
+  }
+
+  @Test
   public void aggregateCluster_childGetsNoChannelFactory() {
     XdsClusterResource.enableAutosharding = true;
     controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(

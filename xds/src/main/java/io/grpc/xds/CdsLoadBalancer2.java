@@ -152,9 +152,6 @@ final class CdsLoadBalancer2 extends LoadBalancer {
 
     if (clusterConfig.getChildren() instanceof EndpointConfig) {
       addBackendServicePickDetailsLabel = true;
-      ImmutableMap<String, GrpcServiceConfig> grpcServices =
-          clusterConfig.getClusterResource().grpcServices();
-      channelFactory.update(grpcServices);
       StatusOr<XdsClusterConfig.EndpointConfig> endpointConfig =
           getEndpointConfig(xdsConfig, clusterName);
       StatusOr<ClusterResolutionResult> statusOrResult = clusterState.edsUpdateToResult(
@@ -181,6 +178,11 @@ final class CdsLoadBalancer2 extends LoadBalancer {
           new PriorityLbConfig(
               Collections.unmodifiableMap(result.priorityChildConfigs),
               Collections.unmodifiableList(result.priorities)));
+      // Only now does the child get the config that refers to these GrpcServices. Until then, it
+      // may still lease the keys of its earlier config.
+      ImmutableMap<String, GrpcServiceConfig> grpcServices =
+          clusterConfig.getClusterResource().grpcServices();
+      channelFactory.update(grpcServices);
       Attributes.Builder childAttributes = resolvedAddresses.getAttributes().toBuilder()
           .set(NameResolver.ATTR_BACKEND_SERVICE, clusterName);
       if (!grpcServices.isEmpty()) {
