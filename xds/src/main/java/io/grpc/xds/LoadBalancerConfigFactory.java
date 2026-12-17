@@ -29,6 +29,7 @@ import io.envoyproxy.envoy.config.cluster.v3.Cluster.LeastRequestLbConfig;
 import io.envoyproxy.envoy.config.cluster.v3.Cluster.RingHashLbConfig;
 import io.envoyproxy.envoy.config.cluster.v3.LoadBalancingPolicy;
 import io.envoyproxy.envoy.config.cluster.v3.LoadBalancingPolicy.Policy;
+import io.envoyproxy.envoy.extensions.load_balancing_policies.autosharding.v3.Autosharding;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.client_side_weighted_round_robin.v3.ClientSideWeightedRoundRobin;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.least_request.v3.LeastRequest;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.pick_first.v3.PickFirst;
@@ -39,11 +40,16 @@ import io.grpc.InternalLogId;
 import io.grpc.LoadBalancerRegistry;
 import io.grpc.internal.JsonParser;
 import io.grpc.xds.LoadBalancerConfigFactory.LoadBalancingPolicyConverter.MaxRecursionReachedException;
+import io.grpc.xds.client.Bootstrapper.BootstrapInfo;
+import io.grpc.xds.client.Bootstrapper.ServerInfo;
 import io.grpc.xds.client.XdsLogger;
 import io.grpc.xds.client.XdsLogger.XdsLogLevel;
 import io.grpc.xds.client.XdsResourceType.ResourceInvalidException;
+import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
+import io.grpc.xds.internal.grpcservice.GrpcServiceParseException;
 import java.io.IOException;
 import java.util.Map;
+import javax.annotation.Nullable;
 
 /**
  * Creates service config JSON  load balancer config objects for a given xDS Cluster message.
@@ -93,26 +99,98 @@ class LoadBalancerConfigFactory {
   static final String ERROR_UTILIZATION_PENALTY = "errorUtilizationPenalty";
   static final String METRIC_NAMES_FOR_COMPUTING_UTILIZATION = "metricNamesForComputingUtilization";
 
+  static final String AUTOSHARDING_FIELD_NAME = "autosharding_experimental";
+  static final String CHANNEL_FACTORY_KEY_FIELD_NAME = "channelFactoryKey";
+  static final String AUTOSHARDING_TARGET_FIELD_NAME = "autoshardingTarget";
+  static final String KEY_HEADER_NAME_FIELD_NAME = "keyHeaderName";
+  static final String ENABLE_FALLBACK_FIELD_NAME = "enableFallback";
+  static final String INITIAL_ASSIGNMENT_TIMEOUT_FIELD_NAME = "initialAssignmentTimeout";
+
   /**
    * Factory method for creating a new {link LoadBalancerConfigConverter} for a given xDS {@link
    * Cluster}.
    *
+   * @param options the inputs converters need beyond the policy config
    * @throws ResourceInvalidException If the {@link Cluster} has an invalid LB configuration.
    */
-  static ImmutableMap<String, ?> newConfig(Cluster cluster, boolean enableLeastRequest)
+  static ConverterResult newConfig(
+      Cluster cluster, boolean enableLeastRequest, ConverterOptions options)
       throws ResourceInvalidException {
     // The new load_balancing_policy will always be used if it is set, but for backward
     // compatibility we will fall back to using the old lb_policy field if the new field is not set.
     if (cluster.hasLoadBalancingPolicy()) {
       try {
         return LoadBalancingPolicyConverter.convertToServiceConfig(cluster.getLoadBalancingPolicy(),
-            0);
+            0, options);
       } catch (MaxRecursionReachedException e) {
         throw new ResourceInvalidException("Maximum LB config recursion depth reached", e);
       }
     } else {
-      return LegacyLoadBalancingPolicyConverter.convertToServiceConfig(cluster, enableLeastRequest);
+      return new ConverterResult(
+          LegacyLoadBalancingPolicyConverter.convertToServiceConfig(cluster, enableLeastRequest));
     }
+  }
+
+  /** What converting a cluster's LB policy needs beyond the policy config itself. */
+  static final class ConverterOptions {
+    private final boolean enableAutosharding;
+    @Nullable private final BootstrapInfo bootstrapInfo;
+    @Nullable private final ServerInfo serverInfo;
+
+    /**
+     * Creates the options.
+     *
+     * @param enableAutosharding whether the Autosharding policy is converted, or skipped like a
+     *     policy gRPC does not support
+     * @param bootstrapInfo the bootstrap, needed to parse a GrpcService
+     * @param serverInfo the xDS server that sent the cluster, needed to parse a GrpcService
+     */
+    ConverterOptions(
+        boolean enableAutosharding,
+        @Nullable BootstrapInfo bootstrapInfo,
+        @Nullable ServerInfo serverInfo) {
+      this.enableAutosharding = enableAutosharding;
+      this.bootstrapInfo = bootstrapInfo;
+      this.serverInfo = serverInfo;
+    }
+  }
+
+  /** A converted LB policy config, and the GrpcServices that it refers to. */
+  static final class ConverterResult {
+    private final ImmutableMap<String, ?> config;
+    private final ImmutableMap<String, GrpcServiceConfig> grpcServices;
+
+    /** Creates a result for a config that refers to no GrpcServices. */
+    ConverterResult(ImmutableMap<String, ?> config) {
+      this(config, ImmutableMap.of());
+    }
+
+    ConverterResult(
+        ImmutableMap<String, ?> config, ImmutableMap<String, GrpcServiceConfig> grpcServices) {
+      this.config = config;
+      this.grpcServices = grpcServices;
+    }
+
+    /** Returns the service config JSON object for the LB policy. */
+    ImmutableMap<String, ?> config() {
+      return config;
+    }
+
+    /** Returns the GrpcServices that the config refers to, by channel factory key. */
+    ImmutableMap<String, GrpcServiceConfig> grpcServices() {
+      return grpcServices;
+    }
+  }
+
+  /**
+   * Returns the key under which the cluster update carries {@code grpcService}, and which the
+   * autosharding policy passes to the channel factory for it.
+   */
+  static String channelFactoryKey(GrpcServiceConfig grpcService) {
+    // TODO(shivaspeaks): Decide how parsed GrpcService configs are compared and keyed. Until then
+    // every GrpcService gets the same key, so a change to the GrpcService of an existing cluster
+    // is not picked up.
+    return "grpc_service";
   }
 
   /**
@@ -212,39 +290,45 @@ class LoadBalancerConfigFactory {
     private static final int MAX_RECURSION = 16;
 
     /**
-     * Converts a {@link LoadBalancingPolicy} object to a service config JSON object.
+     * Converts a {@link LoadBalancingPolicy} object to a service config JSON object. The result
+     * also has the GrpcServices that the config refers to.
      */
-    private static ImmutableMap<String, ?> convertToServiceConfig(
-        LoadBalancingPolicy loadBalancingPolicy, int recursionDepth)
+    private static ConverterResult convertToServiceConfig(
+        LoadBalancingPolicy loadBalancingPolicy, int recursionDepth, ConverterOptions options)
         throws ResourceInvalidException, MaxRecursionReachedException {
       if (recursionDepth > MAX_RECURSION) {
         throw new MaxRecursionReachedException();
       }
-      ImmutableMap<String, ?> serviceConfig = null;
 
       for (Policy policy : loadBalancingPolicy.getPoliciesList()) {
         Any typedConfig = policy.getTypedExtensionConfig().getTypedConfig();
+        ConverterResult result = null;
         try {
           if (typedConfig.is(RingHash.class)) {
-            serviceConfig = convertRingHashConfig(typedConfig.unpack(RingHash.class));
+            result = new ConverterResult(
+                convertRingHashConfig(typedConfig.unpack(RingHash.class)));
           } else if (typedConfig.is(WrrLocality.class)) {
-            serviceConfig = convertWrrLocalityConfig(typedConfig.unpack(WrrLocality.class),
-                recursionDepth);
+            result = convertWrrLocalityConfig(typedConfig.unpack(WrrLocality.class),
+                recursionDepth, options);
           } else if (typedConfig.is(RoundRobin.class)) {
-            serviceConfig = convertRoundRobinConfig();
+            result = new ConverterResult(convertRoundRobinConfig());
           } else if (typedConfig.is(LeastRequest.class)) {
-            serviceConfig = convertLeastRequestConfig(typedConfig.unpack(LeastRequest.class));
+            result = new ConverterResult(
+                convertLeastRequestConfig(typedConfig.unpack(LeastRequest.class)));
           } else if (typedConfig.is(ClientSideWeightedRoundRobin.class)) {
-            serviceConfig = convertWeightedRoundRobinConfig(
-                typedConfig.unpack(ClientSideWeightedRoundRobin.class));
+            result = new ConverterResult(convertWeightedRoundRobinConfig(
+                typedConfig.unpack(ClientSideWeightedRoundRobin.class)));
           } else if (typedConfig.is(PickFirst.class)) {
-            serviceConfig = convertPickFirstConfig(typedConfig.unpack(PickFirst.class));
+            result = new ConverterResult(
+                convertPickFirstConfig(typedConfig.unpack(PickFirst.class)));
+          } else if (options.enableAutosharding && typedConfig.is(Autosharding.class)) {
+            result = convertAutoshardingConfig(typedConfig.unpack(Autosharding.class), options);
           } else if (typedConfig.is(com.github.xds.type.v3.TypedStruct.class)) {
-            serviceConfig = convertCustomConfig(
-                typedConfig.unpack(com.github.xds.type.v3.TypedStruct.class));
+            result = new ConverterResult(convertCustomConfig(
+                typedConfig.unpack(com.github.xds.type.v3.TypedStruct.class)));
           } else if (typedConfig.is(com.github.udpa.udpa.type.v1.TypedStruct.class)) {
-            serviceConfig = convertCustomConfig(
-                typedConfig.unpack(com.github.udpa.udpa.type.v1.TypedStruct.class));
+            result = new ConverterResult(convertCustomConfig(
+                typedConfig.unpack(com.github.udpa.udpa.type.v1.TypedStruct.class)));
           }
 
           // TODO: support least_request once it is added to the envoy protos.
@@ -254,13 +338,13 @@ class LoadBalancerConfigFactory {
         }
         // The service config is expected to have a single root entry, where the name of that entry
         // is the name of the policy. A Load balancer with this name must exist in the registry.
-        if (serviceConfig == null || LoadBalancerRegistry.getDefaultRegistry()
-            .getProvider(Iterables.getOnlyElement(serviceConfig.keySet())) == null) {
+        if (result == null || LoadBalancerRegistry.getDefaultRegistry()
+            .getProvider(Iterables.getOnlyElement(result.config().keySet())) == null) {
           logger.log(XdsLogLevel.WARNING, "Policy {0} not found in the LB registry, skipping",
               typedConfig.getTypeUrl());
           continue;
         } else {
-          return serviceConfig;
+          return result;
         }
       }
 
@@ -305,13 +389,17 @@ class LoadBalancerConfigFactory {
     }
 
     /**
-     * Converts a wrr_locality {@link Any} configuration to service config format.
+     * Converts a wrr_locality {@link Any} configuration to service config format. The result keeps
+     * the GrpcServices of the endpoint picking policy.
      */
-    private static ImmutableMap<String, ?> convertWrrLocalityConfig(WrrLocality wrrLocality,
-        int recursionDepth)
+    private static ConverterResult convertWrrLocalityConfig(WrrLocality wrrLocality,
+        int recursionDepth, ConverterOptions options)
         throws ResourceInvalidException, MaxRecursionReachedException {
-      return buildWrrLocalityConfig(
-          convertToServiceConfig(wrrLocality.getEndpointPickingPolicy(), recursionDepth + 1));
+      ConverterResult endpointPickingPolicy = convertToServiceConfig(
+          wrrLocality.getEndpointPickingPolicy(), recursionDepth + 1, options);
+      return new ConverterResult(
+          buildWrrLocalityConfig(endpointPickingPolicy.config()),
+          endpointPickingPolicy.grpcServices());
     }
 
     /**
@@ -326,6 +414,43 @@ class LoadBalancerConfigFactory {
      */
     private static ImmutableMap<String, ?> convertPickFirstConfig(PickFirst pickFirst) {
       return buildPickFirstConfig(pickFirst.getShuffleAddressList());
+    }
+
+    /**
+     * Converts an autosharding configuration to service config format. The result has the parsed
+     * GrpcService under the channel factory key in the config.
+     */
+    private static ConverterResult convertAutoshardingConfig(
+        Autosharding autosharding, ConverterOptions options) throws ResourceInvalidException {
+      if (!autosharding.hasGrpcService()) {
+        throw new ResourceInvalidException("Autosharding LB policy has no grpc_service");
+      }
+      GrpcServiceConfig grpcService;
+      try {
+        grpcService = GrpcServiceConfigParser.parse(
+            autosharding.getGrpcService(), options.bootstrapInfo, options.serverInfo);
+      } catch (GrpcServiceParseException e) {
+        throw new ResourceInvalidException("Invalid grpc_service in autosharding LB policy", e);
+      }
+      String channelFactoryKey = channelFactoryKey(grpcService);
+
+      ImmutableMap.Builder<String, Object> configBuilder = ImmutableMap.builder();
+      configBuilder.put(CHANNEL_FACTORY_KEY_FIELD_NAME, channelFactoryKey);
+      configBuilder.put(AUTOSHARDING_TARGET_FIELD_NAME, autosharding.getAutoshardingTarget());
+      configBuilder.put(KEY_HEADER_NAME_FIELD_NAME, autosharding.getKeyHeaderName());
+      configBuilder.put(ENABLE_FALLBACK_FIELD_NAME, autosharding.getEnableFallback());
+      if (autosharding.hasInitialAssignmentTimeout()) {
+        com.google.protobuf.Duration timeout = autosharding.getInitialAssignmentTimeout();
+        if (!Durations.isValid(timeout) || Durations.compare(timeout, Durations.ZERO) <= 0) {
+          throw new ResourceInvalidException(
+              "initial_assignment_timeout in autosharding LB policy must be a valid, positive "
+                  + "duration");
+        }
+        configBuilder.put(INITIAL_ASSIGNMENT_TIMEOUT_FIELD_NAME, Durations.toString(timeout));
+      }
+      return new ConverterResult(
+          ImmutableMap.of(AUTOSHARDING_FIELD_NAME, configBuilder.buildOrThrow()),
+          ImmutableMap.of(channelFactoryKey, grpcService));
     }
 
     /**

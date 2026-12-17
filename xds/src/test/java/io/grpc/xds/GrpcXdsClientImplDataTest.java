@@ -51,6 +51,7 @@ import io.envoyproxy.envoy.config.core.v3.AggregatedConfigSource;
 import io.envoyproxy.envoy.config.core.v3.CidrRange;
 import io.envoyproxy.envoy.config.core.v3.ConfigSource;
 import io.envoyproxy.envoy.config.core.v3.DataSource;
+import io.envoyproxy.envoy.config.core.v3.GrpcService;
 import io.envoyproxy.envoy.config.core.v3.HttpProtocolOptions;
 import io.envoyproxy.envoy.config.core.v3.Locality;
 import io.envoyproxy.envoy.config.core.v3.Metadata;
@@ -95,6 +96,8 @@ import io.envoyproxy.envoy.extensions.filters.http.router.v3.Router;
 import io.envoyproxy.envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager;
 import io.envoyproxy.envoy.extensions.filters.network.http_connection_manager.v3.HttpFilter;
 import io.envoyproxy.envoy.extensions.filters.network.http_connection_manager.v3.Rds;
+import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.insecure.v3.InsecureCredentials;
+import io.envoyproxy.envoy.extensions.load_balancing_policies.autosharding.v3.Autosharding;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.client_side_weighted_round_robin.v3.ClientSideWeightedRoundRobin;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.wrr_locality.v3.WrrLocality;
 import io.envoyproxy.envoy.extensions.transport_sockets.http_11_proxy.v3.Http11ProxyUpstreamTransport;
@@ -118,6 +121,7 @@ import io.grpc.EquivalentAddressGroup;
 import io.grpc.InsecureChannelCredentials;
 import io.grpc.LoadBalancerRegistry;
 import io.grpc.Status.Code;
+import io.grpc.internal.JsonUtil;
 import io.grpc.lookup.v1.GrpcKeyBuilder;
 import io.grpc.lookup.v1.GrpcKeyBuilder.Name;
 import io.grpc.lookup.v1.NameMatcher;
@@ -142,8 +146,10 @@ import io.grpc.xds.VirtualHost.Route.RouteMatch;
 import io.grpc.xds.VirtualHost.Route.RouteMatch.PathMatcher;
 import io.grpc.xds.XdsClusterResource.CdsUpdate;
 import io.grpc.xds.client.BackendMetricPropagation;
+import io.grpc.xds.client.Bootstrapper.BootstrapInfo;
 import io.grpc.xds.client.Bootstrapper.ServerInfo;
 import io.grpc.xds.client.BootstrapperImpl;
+import io.grpc.xds.client.EnvoyProtoData.Node;
 import io.grpc.xds.client.LoadStatsManager2;
 import io.grpc.xds.client.XdsClient;
 import io.grpc.xds.client.XdsResourceType;
@@ -173,6 +179,13 @@ public class GrpcXdsClientImplDataTest {
 
   private static final ServerInfo LRS_SERVER_INFO =
       ServerInfo.create("lrs.googleapis.com", InsecureChannelCredentials.create());
+  // A trusted server may configure GrpcService credentials itself.
+  private static final ServerInfo TRUSTED_SERVER_INFO = ServerInfo.create(
+      "control-plane.example.com", ImmutableMap.of(), false, true, false, false);
+  private static final BootstrapInfo BOOTSTRAP_INFO = BootstrapInfo.builder()
+      .servers(ImmutableList.of(TRUSTED_SERVER_INFO))
+      .node(Node.newBuilder().build())
+      .build();
   private static final String GRPC_EXPERIMENTAL_XDS_AUTHORITY_REWRITE =
       "GRPC_EXPERIMENTAL_XDS_AUTHORITY_REWRITE";
 
@@ -181,6 +194,7 @@ public class GrpcXdsClientImplDataTest {
   private boolean originalEnableLeastRequest;
   private boolean originalEnableUseSystemRootCerts;
   private boolean originalEnableEndpointFallback;
+  private boolean originalEnableAutosharding;
 
   @Before
   public void setUp() {
@@ -188,6 +202,7 @@ public class GrpcXdsClientImplDataTest {
     originalEnableLeastRequest = XdsClusterResource.enableLeastRequest;
     originalEnableUseSystemRootCerts = XdsClusterResource.enableSystemRootCerts;
     originalEnableEndpointFallback = BootstrapperImpl.enableEndpointFallback;
+    originalEnableAutosharding = XdsClusterResource.enableAutosharding;
   }
 
   @After
@@ -196,6 +211,7 @@ public class GrpcXdsClientImplDataTest {
     XdsClusterResource.enableLeastRequest = originalEnableLeastRequest;
     XdsClusterResource.enableSystemRootCerts = originalEnableUseSystemRootCerts;
     BootstrapperImpl.enableEndpointFallback = originalEnableEndpointFallback;
+    XdsClusterResource.enableAutosharding = originalEnableAutosharding;
   }
 
   @Test
@@ -2357,6 +2373,7 @@ public class GrpcXdsClientImplDataTest {
     assertThat(update.lbPolicyConfig()).isEqualTo(
         GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(Arrays.asList(
           ImmutableMap.of("ring_hash_experimental", ImmutableMap.of()))).getConfig());
+    assertThat(update.grpcServices()).isEmpty();
   }
 
   @Test
@@ -2438,6 +2455,99 @@ public class GrpcXdsClientImplDataTest {
                 "weightUpdatePeriod", "1s",
                 "errorUtilizationPenalty", 1.75
               ))))))).getConfig());
+  }
+
+  @Test
+  public void parseCluster_autoshardingLbPolicy_carriesItsGrpcService()
+      throws ResourceInvalidException {
+    XdsClusterResource.enableAutosharding = true;
+
+    CdsUpdate update = XdsClusterResource.processCluster(
+        autoshardingCluster(autosharding().build()), BOOTSTRAP_INFO, TRUSTED_SERVER_INFO,
+        LoadBalancerRegistry.getDefaultRegistry());
+
+    String channelFactoryKey = JsonUtil.getString(
+        JsonUtil.getObject(update.internalLbPolicyConfigJson(), "autosharding_experimental"),
+        "channelFactoryKey");
+    assertThat(update.grpcServices().keySet()).containsExactly(channelFactoryKey);
+    assertThat(update.grpcServices().get(channelFactoryKey).googleGrpc().target())
+        .isEqualTo("dns:///sharding.example.com");
+  }
+
+  @Test
+  public void parseCluster_autoshardingLbPolicy_sameClusterTwice_givesEqualUpdates()
+      throws ResourceInvalidException {
+    XdsClusterResource.enableAutosharding = true;
+
+    CdsUpdate first = XdsClusterResource.processCluster(
+        autoshardingCluster(autosharding().build()), BOOTSTRAP_INFO, TRUSTED_SERVER_INFO,
+        LoadBalancerRegistry.getDefaultRegistry());
+    CdsUpdate second = XdsClusterResource.processCluster(
+        autoshardingCluster(autosharding().build()), BOOTSTRAP_INFO, TRUSTED_SERVER_INFO,
+        LoadBalancerRegistry.getDefaultRegistry());
+
+    // Otherwise every re-sent cluster would look changed.
+    assertThat(first).isEqualTo(second);
+  }
+
+  @Test
+  public void parseCluster_autoshardingUnderWrrLocality_carriesItsGrpcService()
+      throws ResourceInvalidException {
+    XdsClusterResource.enableAutosharding = true;
+    Cluster autoshardingCluster = autoshardingCluster(autosharding().build());
+    Cluster cluster = autoshardingCluster.toBuilder()
+        .setLoadBalancingPolicy(LoadBalancingPolicy.newBuilder().addPolicies(
+            LoadBalancingPolicy.Policy.newBuilder().setTypedExtensionConfig(
+                TypedExtensionConfig.newBuilder().setTypedConfig(Any.pack(
+                    WrrLocality.newBuilder()
+                        .setEndpointPickingPolicy(autoshardingCluster.getLoadBalancingPolicy())
+                        .build())))))
+        .build();
+
+    CdsUpdate update = XdsClusterResource.processCluster(
+        cluster, BOOTSTRAP_INFO, TRUSTED_SERVER_INFO, LoadBalancerRegistry.getDefaultRegistry());
+
+    assertThat(update.internalLbPolicyConfigJson()).containsKey("wrr_locality_experimental");
+    assertThat(update.grpcServices()).hasSize(1);
+  }
+
+  @Test
+  public void parseCluster_autoshardingLbPolicy_invalidConfig_isRejected() {
+    XdsClusterResource.enableAutosharding = true;
+    Cluster cluster = autoshardingCluster(autosharding().clearKeyHeaderName().build());
+
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class,
+        () -> XdsClusterResource.processCluster(cluster, BOOTSTRAP_INFO, TRUSTED_SERVER_INFO,
+            LoadBalancerRegistry.getDefaultRegistry()));
+    assertThat(e).hasMessageThat().contains("keyHeaderName");
+  }
+
+  private static Autosharding.Builder autosharding() {
+    return Autosharding.newBuilder()
+        .setGrpcService(GrpcService.newBuilder()
+            .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+                .setTargetUri("dns:///sharding.example.com")
+                .addChannelCredentialsPlugin(Any.pack(InsecureCredentials.getDefaultInstance()))))
+        .setAutoshardingTarget("my-service")
+        .setKeyHeaderName("x-shard-key");
+  }
+
+  private static Cluster autoshardingCluster(Autosharding autosharding) {
+    return Cluster.newBuilder()
+        .setName("cluster-foo.googleapis.com")
+        .setType(DiscoveryType.EDS)
+        .setEdsClusterConfig(
+            EdsClusterConfig.newBuilder()
+                .setEdsConfig(
+                    ConfigSource.newBuilder()
+                        .setAds(AggregatedConfigSource.getDefaultInstance()))
+                .setServiceName("service-foo.googleapis.com"))
+        .setLoadBalancingPolicy(
+            LoadBalancingPolicy.newBuilder().addPolicies(
+                LoadBalancingPolicy.Policy.newBuilder()
+                    .setTypedExtensionConfig(
+                        TypedExtensionConfig.newBuilder().setTypedConfig(Any.pack(autosharding)))))
+        .build();
   }
 
   @Test
