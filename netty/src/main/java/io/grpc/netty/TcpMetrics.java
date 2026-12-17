@@ -31,6 +31,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import javax.annotation.Nullable;
 
 /**
  * Utility for collecting TCP metrics from Netty channels.
@@ -38,7 +39,9 @@ import java.util.logging.Logger;
 final class TcpMetrics {
   private static final Logger log = Logger.getLogger(TcpMetrics.class.getName());
 
-  static EpollInfo epollInfo = loadEpollInfo();
+  @Nullable
+  private static volatile EpollInfo epollInfo;
+  private static volatile boolean epollInfoLoaded;
 
   static final class EpollInfo {
     final Class<?> channelClass;
@@ -84,30 +87,57 @@ final class TcpMetrics {
     } catch (ReflectiveOperationException e) {
       log.log(Level.FINE, "Failed to initialize Epoll tcp_info reflection", e);
     } finally {
-      log.log(Level.FINE, "Epoll available during static init of TcpMetrics:"
+      log.log(Level.FINE, "Epoll available during lazy init of TcpMetrics:"
           + "{0}", epollAvailable);
     }
     return null;
   }
 
+  @Nullable
+  private static EpollInfo getEpollInfoFor(Channel channel) {
+    // Until epoll is known to be in use, avoid loading its classes for other transports.
+    if (!epollInfoLoaded && !isEpollChannel(channel)) {
+      return null;
+    }
+    EpollInfo info = getEpollInfo();
+    return info != null && info.channelClass.isInstance(channel) ? info : null;
+  }
+
+  @Nullable
+  private static EpollInfo getEpollInfo() {
+    if (!epollInfoLoaded) {
+      synchronized (TcpMetrics.class) {
+        if (!epollInfoLoaded) {
+          epollInfo = loadEpollInfo();
+          epollInfoLoaded = true;
+        }
+      }
+    }
+    return epollInfo;
+  }
+
+  @VisibleForTesting
+  static void setEpollInfo(@Nullable EpollInfo epollInfo) {
+    synchronized (TcpMetrics.class) {
+      TcpMetrics.epollInfo = epollInfo;
+      epollInfoLoaded = true;
+    }
+  }
+
+  private static boolean isEpollChannel(Channel channel) {
+    // Avoid loading io.netty.channel.epoll classes just to determine the transport type.
+    return channel.getClass().getName().contains(".epoll.");
+  }
+
   private static final long RECORD_INTERVAL_MILLIS = TimeUnit.MINUTES.toMillis(5);
   private final MetricRecorder metricRecorder;
-  private final Object tcpInfo;
+  @Nullable
+  private Object tcpInfo;
   private long lastTotalRetrans = 0;
   private ScheduledFuture<?> reportTimer;
 
   TcpMetrics(MetricRecorder metricRecorder) {
     this.metricRecorder = metricRecorder;
-
-    Object tcpInfo = null;
-    if (epollInfo != null) {
-      try {
-        tcpInfo = epollInfo.infoConstructor.newInstance();
-      } catch (ReflectiveOperationException e) {
-        log.log(Level.FINE, "Failed to instantiate EpollTcpInfo", e);
-      }
-    }
-    this.tcpInfo = tcpInfo;
   }
 
   void channelActive(Channel channel) {
@@ -120,7 +150,7 @@ final class TcpMetrics {
   }
 
   private void scheduleNextReport(final Channel channel, boolean isInitial) {
-    if (epollInfo == null || !epollInfo.channelClass.isInstance(channel) || !channel.isActive()) {
+    if (getEpollInfoFor(channel) == null || !channel.isActive()) {
       return;
     }
 
@@ -147,9 +177,7 @@ final class TcpMetrics {
     metricRecorder.addLongUpDownCounter(InternalTcpMetrics.CONNECTION_COUNT_INSTRUMENT, -1,
         Collections.emptyList(), labelValues);
     // Final collection on close
-    if (epollInfo != null && epollInfo.channelClass.isInstance(channel)) {
-      recordTcpInfo(channel, true);
-    }
+    recordTcpInfo(channel, true);
   }
 
   void recordTcpInfo(Channel channel) {
@@ -157,8 +185,19 @@ final class TcpMetrics {
   }
 
   private void recordTcpInfo(Channel channel, boolean isClose) {
-    if (epollInfo == null || !epollInfo.channelClass.isInstance(channel)) {
+    EpollInfo epollInfo = getEpollInfoFor(channel);
+    if (epollInfo == null) {
       return;
+    }
+    Object tcpInfo = this.tcpInfo;
+    if (tcpInfo == null) {
+      try {
+        tcpInfo = epollInfo.infoConstructor.newInstance();
+        this.tcpInfo = tcpInfo;
+      } catch (ReflectiveOperationException e) {
+        log.log(Level.FINE, "Failed to instantiate EpollTcpInfo", e);
+        return;
+      }
     }
     List<String> labelValues = getLabelValues(channel);
     long totalRetrans;
