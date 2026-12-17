@@ -17,6 +17,7 @@
 package io.grpc.xds;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 
 import com.github.xds.type.v3.TypedStruct;
@@ -508,6 +509,18 @@ public class LoadBalancerConfigFactoryTest {
   }
 
   @Test
+  public void autosharding_negativeTimeout_isInvalid() {
+    Autosharding autosharding = AUTOSHARDING.toBuilder()
+        .setInitialAssignmentTimeout(Duration.newBuilder().setSeconds(-1))
+        .build();
+
+    assertResourceInvalidExceptionThrown(
+        newCluster(autoshardingPolicy(autosharding)),
+        autoshardingOptions(true),
+        "initial_assignment_timeout");
+  }
+
+  @Test
   public void autosharding_outOfRangeTimeout_isInvalid() {
     Autosharding autosharding = AUTOSHARDING.toBuilder()
         .setInitialAssignmentTimeout(Duration.newBuilder().setSeconds(Long.MAX_VALUE))
@@ -535,8 +548,10 @@ public class LoadBalancerConfigFactoryTest {
             .setEnvoyGrpc(GrpcService.EnvoyGrpc.newBuilder().setClusterName("sharding")))
         .build();
 
-    assertResourceInvalidExceptionThrown(
-        newCluster(autoshardingPolicy(autosharding)), autoshardingOptions(true), "grpc_service");
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class,
+        () -> convert(newCluster(autoshardingPolicy(autosharding)), autoshardingOptions(true)));
+    assertThat(e).hasMessageThat().isEqualTo(
+        "Invalid grpc_service in autosharding LB policy: " + e.getCause().getMessage());
   }
 
   @Test

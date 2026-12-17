@@ -430,8 +430,7 @@ class LoadBalancerConfigFactory {
         grpcService = GrpcServiceConfigParser.parse(
             autosharding.getGrpcService(), options.bootstrapInfo, options.serverInfo);
       } catch (GrpcServiceParseException e) {
-        throw new ResourceInvalidException(
-            "Invalid grpc_service in autosharding LB policy: " + e.getMessage(), e);
+        throw new ResourceInvalidException("Invalid grpc_service in autosharding LB policy", e);
       }
       String channelFactoryKey = channelFactoryKey(grpcService);
 

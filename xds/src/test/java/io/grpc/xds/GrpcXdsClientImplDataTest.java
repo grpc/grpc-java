@@ -2490,6 +2490,27 @@ public class GrpcXdsClientImplDataTest {
   }
 
   @Test
+  public void parseCluster_autoshardingUnderWrrLocality_carriesItsGrpcService()
+      throws ResourceInvalidException {
+    XdsClusterResource.enableAutosharding = true;
+    Cluster autoshardingCluster = autoshardingCluster(autosharding().build());
+    Cluster cluster = autoshardingCluster.toBuilder()
+        .setLoadBalancingPolicy(LoadBalancingPolicy.newBuilder().addPolicies(
+            LoadBalancingPolicy.Policy.newBuilder().setTypedExtensionConfig(
+                TypedExtensionConfig.newBuilder().setTypedConfig(Any.pack(
+                    WrrLocality.newBuilder()
+                        .setEndpointPickingPolicy(autoshardingCluster.getLoadBalancingPolicy())
+                        .build())))))
+        .build();
+
+    CdsUpdate update = XdsClusterResource.processCluster(
+        cluster, BOOTSTRAP_INFO, TRUSTED_SERVER_INFO, LoadBalancerRegistry.getDefaultRegistry());
+
+    assertThat(update.internalLbPolicyConfigJson()).containsKey("wrr_locality_experimental");
+    assertThat(update.grpcServices()).hasSize(1);
+  }
+
+  @Test
   public void parseCluster_autoshardingLbPolicy_invalidConfig_isRejected() {
     XdsClusterResource.enableAutosharding = true;
     Cluster cluster = autoshardingCluster(autosharding().clearKeyHeaderName().build());
