@@ -22,6 +22,7 @@ import static io.grpc.ConnectivityState.TRANSIENT_FAILURE;
 import static io.grpc.xds.XdsLbPolicies.CDS_POLICY_NAME;
 import static io.grpc.xds.XdsLbPolicies.PRIORITY_POLICY_NAME;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.primitives.UnsignedInts;
@@ -282,17 +283,22 @@ final class CdsLoadBalancer2 extends LoadBalancer {
     return builder.build();
   }
 
-  private static Metadata toMetadata(List<HeaderValue> headers) {
+  @VisibleForTesting
+  static Metadata toMetadata(List<HeaderValue> headers) {
     Metadata metadata = new Metadata();
     for (HeaderValue header : headers) {
-      if (header.rawValue().isPresent()) {
-        metadata.put(
-            Metadata.Key.of(header.key(), Metadata.BINARY_BYTE_MARSHALLER),
-            header.rawValue().get().toByteArray());
+      if (header.key().endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
+        if (header.rawValue().isPresent()) {
+          metadata.put(
+              Metadata.Key.of(header.key(), Metadata.BINARY_BYTE_MARSHALLER),
+              header.rawValue().get().toByteArray());
+        }
       } else {
-        metadata.put(
-            Metadata.Key.of(header.key(), Metadata.ASCII_STRING_MARSHALLER),
-            header.value().get());
+        // An ASCII header's value may be in either field.
+        String value = header.value().isPresent()
+            ? header.value().get()
+            : header.rawValue().get().toStringUtf8();
+        metadata.put(Metadata.Key.of(header.key(), Metadata.ASCII_STRING_MARSHALLER), value);
       }
     }
     return metadata;

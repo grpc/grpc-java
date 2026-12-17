@@ -979,6 +979,21 @@ public class CdsLoadBalancer2Test {
   }
 
   @Test
+  public void toMetadata_keyDecidesBetweenAsciiAndBinary() {
+    // An ASCII header's value may be in rawValue, the field that gRFC A102 reads first.
+    Metadata metadata = CdsLoadBalancer2.toMetadata(Arrays.asList(
+        io.grpc.xds.internal.grpcservice.HeaderValue.create(
+            "x-tenant", ByteString.copyFromUtf8("tenant-1")),
+        io.grpc.xds.internal.grpcservice.HeaderValue.create(
+            "x-token-bin", ByteString.copyFromUtf8("token"))));
+
+    assertThat(metadata.get(Metadata.Key.of("x-tenant", Metadata.ASCII_STRING_MARSHALLER)))
+        .isEqualTo("tenant-1");
+    assertThat(metadata.get(Metadata.Key.of("x-token-bin", Metadata.BINARY_BYTE_MARSHALLER)))
+        .isEqualTo("token".getBytes(UTF_8));
+  }
+
+  @Test
   public void noGrpcServiceInLbPolicy_childGetsNoChannelFactory() {
     controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(CLUSTER, EDS_CLUSTER));
     startXdsDepManager();
