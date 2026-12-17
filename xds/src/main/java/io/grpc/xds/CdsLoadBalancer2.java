@@ -38,11 +38,14 @@ import io.grpc.LoadBalancer;
 import io.grpc.LoadBalancerProvider;
 import io.grpc.LoadBalancerRegistry;
 import io.grpc.ManagedChannel;
+import io.grpc.ManagedChannelBuilder;
+import io.grpc.Metadata;
 import io.grpc.NameResolver;
 import io.grpc.Status;
 import io.grpc.StatusOr;
 import io.grpc.autosharding.AutoShardingAttributes;
 import io.grpc.internal.GrpcUtil;
+import io.grpc.stub.MetadataUtils;
 import io.grpc.util.ForwardingLoadBalancerHelper;
 import io.grpc.util.GracefulSwitchLoadBalancer;
 import io.grpc.util.OutlierDetectionLoadBalancer.OutlierDetectionLoadBalancerConfig;
@@ -69,6 +72,7 @@ import io.grpc.xds.client.XdsLogger;
 import io.grpc.xds.client.XdsLogger.XdsLogLevel;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig.GoogleGrpcConfig;
+import io.grpc.xds.internal.grpcservice.HeaderValue;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.ArrayList;
@@ -254,8 +258,8 @@ final class CdsLoadBalancer2 extends LoadBalancer {
   }
 
   /**
-   * Creates a channel to a GrpcService that the LB policy config refers to. The GrpcService's
-   * timeout and initial metadata are not applied.
+   * Creates a channel to a GrpcService that the LB policy config refers to. Calls on the channel
+   * send the GrpcService's initial metadata.
    */
   private ManagedChannel createGrpcServiceChannel(GrpcServiceConfig grpcService) {
     GoogleGrpcConfig googleGrpc = grpcService.googleGrpc();
@@ -263,7 +267,31 @@ final class CdsLoadBalancer2 extends LoadBalancer {
     if (googleGrpc.callCredentials().isPresent()) {
       creds = CompositeChannelCredentials.create(creds, googleGrpc.callCredentials().get());
     }
-    return helper.createResolvingOobChannelBuilder(googleGrpc.target(), creds).build();
+    ManagedChannelBuilder<?> builder =
+        helper.createResolvingOobChannelBuilder(googleGrpc.target(), creds);
+    if (!grpcService.initialMetadata().isEmpty()) {
+      builder.intercept(
+          MetadataUtils.newAttachHeadersInterceptor(toMetadata(grpcService.initialMetadata())));
+    }
+    // TODO(shivaspeaks): Decide whether the GrpcService's timeout is the deadline of calls on this
+    // channel, which would end the long-lived assignment stream. gRPC languages differ on this.
+    return builder.build();
+  }
+
+  private static Metadata toMetadata(List<HeaderValue> headers) {
+    Metadata metadata = new Metadata();
+    for (HeaderValue header : headers) {
+      if (header.rawValue().isPresent()) {
+        metadata.put(
+            Metadata.Key.of(header.key(), Metadata.BINARY_BYTE_MARSHALLER),
+            header.rawValue().get().toByteArray());
+      } else {
+        metadata.put(
+            Metadata.Key.of(header.key(), Metadata.ASCII_STRING_MARSHALLER),
+            header.value().get());
+      }
+    }
+    return metadata;
   }
 
   private final class CdsLbHelper extends ForwardingLoadBalancerHelper {
