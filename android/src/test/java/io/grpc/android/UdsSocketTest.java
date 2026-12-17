@@ -23,8 +23,12 @@ import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.net.LocalSocketAddress.Namespace;
 import com.google.common.testing.EqualsTester;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.SocketException;
+import java.util.Arrays;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
@@ -88,5 +92,90 @@ public final class UdsSocketTest {
 
     assertThrows(SocketException.class, () -> accepted.connect(new InetSocketAddress(0)));
     assertThrows(SocketException.class, () -> accepted.connect(new InetSocketAddress(0), 1000));
+  }
+
+  @Test
+  public void outputStream_bulkWriteIsDelegatedInOneCall() throws IOException {
+    RecordingOutputStream underlying = new RecordingOutputStream();
+    byte[] buffer = new byte[1024];
+    for (int i = 0; i < buffer.length; i++) {
+      buffer[i] = (byte) i;
+    }
+    int offset = 7;
+    int length = 1000;
+
+    socketWritingTo(underlying).getOutputStream().write(buffer, offset, length);
+
+    assertThat(underlying.singleByteWrites).isEqualTo(0);
+    assertThat(underlying.bulkWrites).isEqualTo(1);
+    assertThat(underlying.lastOffset).isEqualTo(offset);
+    assertThat(underlying.lastLength).isEqualTo(length);
+    assertThat(underlying.toByteArray())
+        .isEqualTo(Arrays.copyOfRange(buffer, offset, offset + length));
+  }
+
+  @Test
+  public void outputStream_wholeArrayWriteIsDelegatedInOneCall() throws IOException {
+    RecordingOutputStream underlying = new RecordingOutputStream();
+    byte[] buffer = new byte[] {1, 2, 3, 4, 5};
+
+    socketWritingTo(underlying).getOutputStream().write(buffer);
+
+    assertThat(underlying.singleByteWrites).isEqualTo(0);
+    assertThat(underlying.bulkWrites).isEqualTo(1);
+    assertThat(underlying.toByteArray()).isEqualTo(buffer);
+  }
+
+  @Test
+  public void outputStream_singleByteWriteIsDelegated() throws IOException {
+    RecordingOutputStream underlying = new RecordingOutputStream();
+    socketWritingTo(underlying).getOutputStream().write(42);
+
+    assertThat(underlying.singleByteWrites).isEqualTo(1);
+    assertThat(underlying.bulkWrites).isEqualTo(0);
+    assertThat(underlying.toByteArray()).isEqualTo(new byte[] {42});
+  }
+
+  /** Records how the wrapped stream is written to, so tests can tell bulk from per-byte writes. */
+  private static final class RecordingOutputStream extends OutputStream {
+    private final ByteArrayOutputStream data = new ByteArrayOutputStream();
+    int singleByteWrites;
+    int bulkWrites;
+    int lastOffset = -1;
+    int lastLength = -1;
+
+    @Override
+    public void write(int b) {
+      singleByteWrites++;
+      data.write(b);
+    }
+
+    @Override
+    public void write(byte[] b, int off, int len) {
+      bulkWrites++;
+      lastOffset = off;
+      lastLength = len;
+      // Write to the backing buffer directly; super.write(b, off, len) would call write(int).
+      data.write(b, off, len);
+    }
+
+    byte[] toByteArray() {
+      return data.toByteArray();
+    }
+  }
+
+  /** Returns a socket whose underlying {@link LocalSocket} writes to {@code out}. */
+  private static UdsSocket socketWritingTo(OutputStream out) {
+    LocalSocket localSocket =
+        new LocalSocket() {
+          @Override
+          public OutputStream getOutputStream() {
+            return out;
+          }
+        };
+    return new UdsSocket.Accepted(
+        localSocket,
+        UdsSocketAddress.forAbstractName("test"),
+        new UdsPeerSocketAddress(10187, 10188, 4242));
   }
 }
