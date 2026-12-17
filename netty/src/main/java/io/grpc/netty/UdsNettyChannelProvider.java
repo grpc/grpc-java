@@ -34,7 +34,7 @@ public final class UdsNettyChannelProvider extends ManagedChannelProvider {
 
   @Override
   public boolean isAvailable() {
-    return (Utils.EPOLL_DOMAIN_CLIENT_CHANNEL_TYPE != null);
+    return (Utils.getEpollDomainClientChannelType() != null);
   }
 
   @Override
@@ -59,7 +59,7 @@ public final class UdsNettyChannelProvider extends ManagedChannelProvider {
     if (result.getChannelBuilder() != null) {
       ((NettyChannelBuilder) result.getChannelBuilder())
           .eventLoopGroupPool(SharedResourcePool.forResource(Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP))
-          .channelType(Utils.EPOLL_DOMAIN_CLIENT_CHANNEL_TYPE, DomainSocketAddress.class);
+          .channelType(Utils.getEpollDomainClientChannelType(), DomainSocketAddress.class);
     }
     return result;
   }
@@ -74,7 +74,7 @@ public final class UdsNettyChannelProvider extends ManagedChannelProvider {
     if (result.getChannelBuilder() != null) {
       ((NettyChannelBuilder) result.getChannelBuilder())
           .eventLoopGroupPool(SharedResourcePool.forResource(Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP))
-          .channelType(Utils.EPOLL_DOMAIN_CLIENT_CHANNEL_TYPE, DomainSocketAddress.class);
+          .channelType(Utils.getEpollDomainClientChannelType(), DomainSocketAddress.class);
     }
     return result;
   }

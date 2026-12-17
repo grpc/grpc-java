@@ -29,6 +29,7 @@ import io.grpc.InternalChannelz.SocketOptions;
 import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.internal.GrpcUtil;
+import io.grpc.internal.SharedResourceHolder;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFactory;
@@ -211,18 +212,37 @@ public class UtilsTest {
     assertThat(defaultWorkerGroup.getClass().getName())
         .isEqualTo("io.netty.channel.epoll.EpollEventLoopGroup");
 
-    defaultBossGroup.shutdownGracefully();
-    defaultWorkerGroup.shutdownGracefully();
+    Utils.DEFAULT_BOSS_EVENT_LOOP_GROUP.close(defaultBossGroup);
+    Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP.close(defaultWorkerGroup);
   }
 
   @Test
-  public void defaultClientChannelType_whenEpollIsAvailable() {
+  public void defaultEventLoopGroup_whenEpollIsNotAvailable() {
+    assume().that(Utils.isEpollAvailable()).isFalse();
+
+    EventLoopGroup defaultBossGroup = SharedResourceHolder.get(Utils.DEFAULT_BOSS_EVENT_LOOP_GROUP);
+    EventLoopGroup defaultWorkerGroup =
+        SharedResourceHolder.get(Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP);
+    EventLoopGroup nioBossGroup = SharedResourceHolder.get(Utils.NIO_BOSS_EVENT_LOOP_GROUP);
+    EventLoopGroup nioWorkerGroup = SharedResourceHolder.get(Utils.NIO_WORKER_EVENT_LOOP_GROUP);
+
+    assertThat(defaultBossGroup).isSameInstanceAs(nioBossGroup);
+    assertThat(defaultWorkerGroup).isSameInstanceAs(nioWorkerGroup);
+
+    SharedResourceHolder.release(Utils.DEFAULT_BOSS_EVENT_LOOP_GROUP, defaultBossGroup);
+    SharedResourceHolder.release(Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP, defaultWorkerGroup);
+    SharedResourceHolder.release(Utils.NIO_BOSS_EVENT_LOOP_GROUP, nioBossGroup);
+    SharedResourceHolder.release(Utils.NIO_WORKER_EVENT_LOOP_GROUP, nioWorkerGroup);
+  }
+
+  @Test
+  public void defaultClientChannelFactory_whenEpollIsAvailable() {
     assume().that(Utils.isEpollAvailable()).isTrue();
 
-    Class<? extends Channel> clientChannelType = Utils.DEFAULT_CLIENT_CHANNEL_TYPE;
+    ChannelFactory<? extends Channel> channelFactory = Utils.DEFAULT_CLIENT_CHANNEL_FACTORY;
 
-    assertThat(clientChannelType.getName())
-        .isEqualTo("io.netty.channel.epoll.EpollSocketChannel");
+    assertThat(channelFactory.toString())
+        .isEqualTo("ReflectiveChannelFactory(EpollSocketChannel.class)");
   }
 
   @Test

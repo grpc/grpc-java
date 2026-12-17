@@ -64,28 +64,25 @@ final class TcpMetrics {
     }
   }
 
+  // Doesn't check Epoll.isAvailable() or initialize the Epoll classes, as that may load the native
+  // library even when no Epoll channel is used. An EpollSocketChannel can only exist once that
+  // library is loaded.
   static EpollInfo loadEpollInfo() {
-    boolean epollAvailable = false;
+    ClassLoader loader = TcpMetrics.class.getClassLoader();
     try {
-      Class<?> epollClass = Class.forName("io.netty.channel.epoll.Epoll");
-      Method isAvailableMethod = epollClass.getDeclaredMethod("isAvailable");
-      epollAvailable = (Boolean) isAvailableMethod.invoke(null);
-      if (epollAvailable) {
-        Class<?> channelClass = Class.forName("io.netty.channel.epoll.EpollSocketChannel");
-        Class<?> infoClass = Class.forName("io.netty.channel.epoll.EpollTcpInfo");
-        return new EpollInfo(
-            channelClass,
-            infoClass.getDeclaredConstructor(),
-            channelClass.getMethod("tcpInfo", infoClass),
-            infoClass.getMethod("totalRetrans"),
-            infoClass.getMethod("retrans"),
-            infoClass.getMethod("rtt"));
-      }
+      Class<?> channelClass = Class.forName(
+          "io.netty.channel.epoll.EpollSocketChannel", /*initialize=*/ false, loader);
+      Class<?> infoClass =
+          Class.forName("io.netty.channel.epoll.EpollTcpInfo", /*initialize=*/ false, loader);
+      return new EpollInfo(
+          channelClass,
+          infoClass.getDeclaredConstructor(),
+          channelClass.getMethod("tcpInfo", infoClass),
+          infoClass.getMethod("totalRetrans"),
+          infoClass.getMethod("retrans"),
+          infoClass.getMethod("rtt"));
     } catch (ReflectiveOperationException e) {
       log.log(Level.FINE, "Failed to initialize Epoll tcp_info reflection", e);
-    } finally {
-      log.log(Level.FINE, "Epoll available during static init of TcpMetrics:"
-          + "{0}", epollAvailable);
     }
     return null;
   }
