@@ -244,6 +244,7 @@ public class ClusterResolverLoadBalancerTest {
       xdsDepManager.requestReresolution();
       return null;
     }).when(helper).refreshNameResolution();
+    when(helper.getSynchronizationContext()).thenReturn(syncContext);
     loadBalancer = new CdsLoadBalancer2(helper, lbRegistry);
 
     originalIsEnabledXdsHttpConnect = XdsClusterResource.isEnabledXdsHttpConnect;
@@ -252,7 +253,7 @@ public class ClusterResolverLoadBalancerTest {
   @After
   public void tearDown() throws Exception {
     XdsClusterResource.isEnabledXdsHttpConnect = originalIsEnabledXdsHttpConnect;
-    loadBalancer.shutdown();
+    syncContext.execute(loadBalancer::shutdown);
     if (xdsDepManager != null) {
       xdsDepManager.shutdown();
     }

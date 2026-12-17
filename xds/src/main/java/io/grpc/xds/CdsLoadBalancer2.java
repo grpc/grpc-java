@@ -100,8 +100,7 @@ final class CdsLoadBalancer2 extends LoadBalancer {
   private final LoadBalancerRegistry lbRegistry;
   private final ClusterState clusterState = new ClusterState();
   private final CdsLbHelper cdsLbHelper = new CdsLbHelper();
-  private final GrpcServiceChannelFactory channelFactory =
-      new GrpcServiceChannelFactory(this::createGrpcServiceChannel);
+  private final GrpcServiceChannelFactory channelFactory;
   private GracefulSwitchLoadBalancer delegate;
   private boolean addBackendServicePickDetailsLabel;
   // Following fields are effectively final.
@@ -112,6 +111,8 @@ final class CdsLoadBalancer2 extends LoadBalancer {
     this.helper = checkNotNull(helper, "helper");
     this.lbRegistry = checkNotNull(lbRegistry, "lbRegistry");
     this.delegate = new GracefulSwitchLoadBalancer(cdsLbHelper);
+    this.channelFactory = new GrpcServiceChannelFactory(
+        helper.getSynchronizationContext(), this::createGrpcServiceChannel);
     logger = XdsLogger.withLogId(InternalLogId.allocate("cds-lb", helper.getAuthority()));
     logger.log(XdsLogLevel.INFO, "Created");
   }

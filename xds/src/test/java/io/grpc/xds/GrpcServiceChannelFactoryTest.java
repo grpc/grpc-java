@@ -22,16 +22,20 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.grpc.InsecureChannelCredentials;
 import io.grpc.ManagedChannel;
+import io.grpc.SynchronizationContext;
 import io.grpc.autosharding.ChannelFactory.ChannelLease;
 import io.grpc.xds.client.ConfiguredChannelCredentials;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig.GoogleGrpcConfig;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -48,8 +52,13 @@ public class GrpcServiceChannelFactoryTest {
   private final List<String> createdTargets = new ArrayList<>();
   private final List<ManagedChannel> createdChannels = new ArrayList<>();
   private RuntimeException channelCreationError;
+  private final SynchronizationContext syncContext = new SynchronizationContext((t, e) -> {
+    Throwables.throwIfUnchecked(e);
+    throw new AssertionError(e);
+  });
   private final GrpcServiceChannelFactory factory =
       new GrpcServiceChannelFactory(
+          syncContext,
           grpcService -> {
             if (channelCreationError != null) {
               throw channelCreationError;
@@ -62,10 +71,10 @@ public class GrpcServiceChannelFactoryTest {
 
   @Test
   public void leasesOnOneKey_shareOneChannel() {
-    factory.update(ImmutableMap.of("key1", GRPC_SERVICE_1));
+    update(ImmutableMap.of("key1", GRPC_SERVICE_1));
 
-    ChannelLease lease1 = factory.createChannel("key1");
-    ChannelLease lease2 = factory.createChannel("key1");
+    ChannelLease lease1 = createChannel("key1");
+    ChannelLease lease2 = createChannel("key1");
 
     assertThat(createdTargets).containsExactly(TARGET_1);
     assertThat(lease1.channel()).isSameInstanceAs(createdChannels.get(0));
@@ -74,10 +83,10 @@ public class GrpcServiceChannelFactoryTest {
 
   @Test
   public void leasesOnDifferentKeys_getDifferentChannels() {
-    factory.update(ImmutableMap.of("key1", GRPC_SERVICE_1, "key2", GRPC_SERVICE_2));
+    update(ImmutableMap.of("key1", GRPC_SERVICE_1, "key2", GRPC_SERVICE_2));
 
-    ChannelLease lease1 = factory.createChannel("key1");
-    ChannelLease lease2 = factory.createChannel("key2");
+    ChannelLease lease1 = createChannel("key1");
+    ChannelLease lease2 = createChannel("key2");
 
     assertThat(createdTargets).containsExactly(TARGET_1, TARGET_2).inOrder();
     assertThat(lease1.channel()).isSameInstanceAs(createdChannels.get(0));
@@ -86,24 +95,24 @@ public class GrpcServiceChannelFactoryTest {
 
   @Test
   public void closingTheLastLease_shutsDownTheChannel() {
-    factory.update(ImmutableMap.of("key1", GRPC_SERVICE_1));
-    ChannelLease lease1 = factory.createChannel("key1");
-    ChannelLease lease2 = factory.createChannel("key1");
+    update(ImmutableMap.of("key1", GRPC_SERVICE_1));
+    ChannelLease lease1 = createChannel("key1");
+    ChannelLease lease2 = createChannel("key1");
 
-    lease1.close();
-    lease1.close();
+    close(lease1);
+    close(lease1);
     verify(createdChannels.get(0), never()).shutdown();
 
-    lease2.close();
+    close(lease2);
     verify(createdChannels.get(0)).shutdown();
   }
 
   @Test
   public void leaseAfterTheChannelIsShutDown_createsANewChannel() {
-    factory.update(ImmutableMap.of("key1", GRPC_SERVICE_1));
-    factory.createChannel("key1").close();
+    update(ImmutableMap.of("key1", GRPC_SERVICE_1));
+    close(createChannel("key1"));
 
-    ChannelLease lease = factory.createChannel("key1");
+    ChannelLease lease = createChannel("key1");
 
     assertThat(createdTargets).containsExactly(TARGET_1, TARGET_1);
     assertThat(lease.channel()).isSameInstanceAs(createdChannels.get(1));
@@ -112,10 +121,10 @@ public class GrpcServiceChannelFactoryTest {
 
   @Test
   public void unknownKey_throwsWithoutTheKeyInTheMessage() {
-    factory.update(ImmutableMap.of("key1", GRPC_SERVICE_1));
+    update(ImmutableMap.of("key1", GRPC_SERVICE_1));
 
     IllegalArgumentException e =
-        assertThrows(IllegalArgumentException.class, () -> factory.createChannel("secret-key"));
+        assertThrows(IllegalArgumentException.class, () -> createChannel("secret-key"));
 
     assertThat(e).hasMessageThat().doesNotContain("secret-key");
     assertThat(createdTargets).isEmpty();
@@ -123,73 +132,104 @@ public class GrpcServiceChannelFactoryTest {
 
   @Test
   public void channelCreationFailure_isThrownAndTakesNoLease() {
-    factory.update(ImmutableMap.of("key1", GRPC_SERVICE_1));
+    update(ImmutableMap.of("key1", GRPC_SERVICE_1));
     channelCreationError = new IllegalArgumentException("bad target");
 
     IllegalArgumentException e =
-        assertThrows(IllegalArgumentException.class, () -> factory.createChannel("key1"));
+        assertThrows(IllegalArgumentException.class, () -> createChannel("key1"));
     assertThat(e).isSameInstanceAs(channelCreationError);
 
     channelCreationError = null;
-    factory.createChannel("key1").close();
+    close(createChannel("key1"));
     verify(createdChannels.get(0)).shutdown();
   }
 
   @Test
   public void removedKey_isUnknownButItsLeasesKeepTheChannel() {
-    factory.update(ImmutableMap.of("key1", GRPC_SERVICE_1));
-    ChannelLease lease = factory.createChannel("key1");
+    update(ImmutableMap.of("key1", GRPC_SERVICE_1));
+    ChannelLease lease = createChannel("key1");
 
-    factory.update(ImmutableMap.of());
+    update(ImmutableMap.of());
 
-    assertThrows(IllegalArgumentException.class, () -> factory.createChannel("key1"));
+    assertThrows(IllegalArgumentException.class, () -> createChannel("key1"));
     verify(createdChannels.get(0), never()).shutdown();
-    lease.close();
+    close(lease);
     verify(createdChannels.get(0)).shutdown();
   }
 
   @Test
   public void knownKey_keepsItsGrpcService() {
-    factory.update(ImmutableMap.of("key1", GRPC_SERVICE_1));
+    update(ImmutableMap.of("key1", GRPC_SERVICE_1));
 
-    factory.update(ImmutableMap.of("key1", GRPC_SERVICE_2));
-    factory.createChannel("key1");
+    update(ImmutableMap.of("key1", GRPC_SERVICE_2));
+    createChannel("key1");
 
     assertThat(createdTargets).containsExactly(TARGET_1);
   }
 
   @Test
   public void keyReaddedWhileInUse_getsANewChannel() {
-    factory.update(ImmutableMap.of("key1", GRPC_SERVICE_1));
-    ChannelLease oldLease = factory.createChannel("key1");
-    factory.update(ImmutableMap.of());
-    factory.update(ImmutableMap.of("key1", GRPC_SERVICE_2));
+    update(ImmutableMap.of("key1", GRPC_SERVICE_1));
+    ChannelLease oldLease = createChannel("key1");
+    update(ImmutableMap.of());
+    update(ImmutableMap.of("key1", GRPC_SERVICE_2));
 
-    ChannelLease newLease = factory.createChannel("key1");
+    ChannelLease newLease = createChannel("key1");
 
     assertThat(createdTargets).containsExactly(TARGET_1, TARGET_2).inOrder();
     assertThat(newLease.channel()).isSameInstanceAs(createdChannels.get(1));
-    oldLease.close();
+    close(oldLease);
     verify(createdChannels.get(0)).shutdown();
     verify(createdChannels.get(1), never()).shutdown();
   }
 
   @Test
   public void shutdown_shutsDownLeasedChannels() {
-    factory.update(ImmutableMap.of("key1", GRPC_SERVICE_1, "key2", GRPC_SERVICE_2));
-    ChannelLease lease1 = factory.createChannel("key1");
-    ChannelLease lease2 = factory.createChannel("key2");
-    factory.update(ImmutableMap.of("key2", GRPC_SERVICE_2));
+    update(ImmutableMap.of("key1", GRPC_SERVICE_1, "key2", GRPC_SERVICE_2));
+    ChannelLease lease1 = createChannel("key1");
+    ChannelLease lease2 = createChannel("key2");
+    update(ImmutableMap.of("key2", GRPC_SERVICE_2));
 
-    factory.shutdown();
+    shutdownFactory();
 
     verify(createdChannels.get(0)).shutdown();
     verify(createdChannels.get(1)).shutdown();
-    assertThrows(IllegalArgumentException.class, () -> factory.createChannel("key2"));
-    lease1.close();
-    lease2.close();
+    assertThrows(IllegalArgumentException.class, () -> createChannel("key2"));
+    close(lease1);
+    close(lease2);
     verify(createdChannels.get(0)).shutdown();
     verify(createdChannels.get(1)).shutdown();
+  }
+
+  @Test
+  public void callsOutsideTheSynchronizationContext_throw() {
+    update(ImmutableMap.of("key1", GRPC_SERVICE_1));
+    ChannelLease lease = createChannel("key1");
+
+    assertThrows(IllegalStateException.class, () -> factory.update(ImmutableMap.of()));
+    assertThrows(IllegalStateException.class, () -> factory.createChannel("key1"));
+    assertThrows(IllegalStateException.class, lease::close);
+    assertThrows(IllegalStateException.class, factory::shutdown);
+  }
+
+  // The factory must be used from the synchronization context, so the tests go through it.
+
+  private void update(Map<String, GrpcServiceConfig> grpcServices) {
+    syncContext.execute(() -> factory.update(grpcServices));
+  }
+
+  private ChannelLease createChannel(String key) {
+    AtomicReference<ChannelLease> lease = new AtomicReference<>();
+    syncContext.execute(() -> lease.set(factory.createChannel(key)));
+    return lease.get();
+  }
+
+  private void close(ChannelLease lease) {
+    syncContext.execute(lease::close);
+  }
+
+  private void shutdownFactory() {
+    syncContext.execute(factory::shutdown);
   }
 
   private static GrpcServiceConfig grpcService(String target) {

@@ -20,6 +20,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import io.grpc.Channel;
 import io.grpc.ManagedChannel;
+import io.grpc.SynchronizationContext;
 import io.grpc.autosharding.ChannelFactory;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import java.util.ArrayList;
@@ -35,16 +36,21 @@ import javax.annotation.Nullable;
  * Creates the channel to the GrpcService under a channel factory key on the first lease, shares it
  * between the leases on that key, and shuts it down when the last lease is closed.
  *
- * <p>Not thread-safe: use only from the synchronization context.
+ * <p>Not thread-safe: it and its leases must only be used from the synchronization context, which
+ * it checks.
  */
 final class GrpcServiceChannelFactory implements ChannelFactory {
+  private final SynchronizationContext syncContext;
   private final Function<GrpcServiceConfig, ManagedChannel> channelCreator;
   /** The channels to the current GrpcServices, by channel factory key. */
   private final Map<String, SharedChannel> channels = new HashMap<>();
   /** The channels that are open, including those whose key has been removed. */
   private final Set<SharedChannel> openChannels = new HashSet<>();
 
-  GrpcServiceChannelFactory(Function<GrpcServiceConfig, ManagedChannel> channelCreator) {
+  GrpcServiceChannelFactory(
+      SynchronizationContext syncContext,
+      Function<GrpcServiceConfig, ManagedChannel> channelCreator) {
+    this.syncContext = checkNotNull(syncContext, "syncContext");
     this.channelCreator = checkNotNull(channelCreator, "channelCreator");
   }
 
@@ -53,6 +59,7 @@ final class GrpcServiceChannelFactory implements ChannelFactory {
    * GrpcService, and the channel under a removed key stays open until its leases are closed.
    */
   void update(Map<String, GrpcServiceConfig> grpcServices) {
+    syncContext.throwIfNotInThisSynchronizationContext();
     for (Map.Entry<String, GrpcServiceConfig> entry : grpcServices.entrySet()) {
       if (!channels.containsKey(entry.getKey())) {
         channels.put(entry.getKey(), new SharedChannel(entry.getValue()));
@@ -63,6 +70,7 @@ final class GrpcServiceChannelFactory implements ChannelFactory {
 
   @Override
   public ChannelLease createChannel(String channelFactoryKey) {
+    syncContext.throwIfNotInThisSynchronizationContext();
     SharedChannel channel = channels.get(channelFactoryKey);
     if (channel == null) {
       throw new IllegalArgumentException("No GrpcService for the channel factory key");
@@ -72,6 +80,7 @@ final class GrpcServiceChannelFactory implements ChannelFactory {
 
   /** Shuts down every open channel, including those with leases that are still open. */
   void shutdown() {
+    syncContext.throwIfNotInThisSynchronizationContext();
     for (SharedChannel channel : new ArrayList<>(openChannels)) {
       channel.shutdown();
     }
@@ -112,7 +121,7 @@ final class GrpcServiceChannelFactory implements ChannelFactory {
     }
   }
 
-  private static final class Lease implements ChannelLease {
+  private final class Lease implements ChannelLease {
     private final SharedChannel sharedChannel;
     private final ManagedChannel channel;
     private boolean closed;
@@ -129,6 +138,7 @@ final class GrpcServiceChannelFactory implements ChannelFactory {
 
     @Override
     public void close() {
+      syncContext.throwIfNotInThisSynchronizationContext();
       if (!closed) {
         closed = true;
         sharedChannel.release();

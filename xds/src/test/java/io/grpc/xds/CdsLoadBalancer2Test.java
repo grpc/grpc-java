@@ -37,6 +37,7 @@ import static org.mockito.Mockito.when;
 
 import com.github.xds.core.v3.CollectionEntry;
 import com.github.xds.type.v3.TypedStruct;
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import com.google.protobuf.Any;
@@ -164,6 +165,10 @@ public class CdsLoadBalancer2Test {
       .build();
 
   private final FakeClock fakeClock = new FakeClock();
+  private final SynchronizationContext syncContext = new SynchronizationContext((t, e) -> {
+    Throwables.throwIfUnchecked(e);
+    throw new AssertionError(e);
+  });
   private final LoadBalancerRegistry lbRegistry = new LoadBalancerRegistry();
   private final List<FakeLoadBalancer> childBalancers = new ArrayList<>();
   private final XdsTestControlPlaneService controlPlaneService = new XdsTestControlPlaneService();
@@ -198,6 +203,8 @@ public class CdsLoadBalancer2Test {
         new LeastRequestLoadBalancerProvider()));
     lbRegistry.register(new FakeLoadBalancerProvider("wrr_locality_experimental",
           new WrrLocalityLoadBalancerProvider()));
+    when(helper.getSynchronizationContext()).thenReturn(syncContext);
+    when(helper.getScheduledExecutorService()).thenReturn(fakeClock.getScheduledExecutorService());
     CdsLoadBalancerProvider cdsLoadBalancerProvider = new CdsLoadBalancerProvider(lbRegistry);
     lbRegistry.register(cdsLoadBalancerProvider);
     loadBalancer = (CdsLoadBalancer2) cdsLoadBalancerProvider.newLoadBalancer(helper);
@@ -208,12 +215,6 @@ public class CdsLoadBalancer2Test {
         .directExecutor()
         .build()
         .start());
-
-    SynchronizationContext syncContext = new SynchronizationContext((t, e) -> {
-      throw new AssertionError(e);
-    });
-    when(helper.getSynchronizationContext()).thenReturn(syncContext);
-    when(helper.getScheduledExecutorService()).thenReturn(fakeClock.getScheduledExecutorService());
 
     NameResolver.Args nameResolverArgs = NameResolver.Args.newBuilder()
         .setDefaultPort(8080)
@@ -262,7 +263,7 @@ public class CdsLoadBalancer2Test {
   private void shutdownLoadBalancer() {
     LoadBalancer lb = this.loadBalancer;
     this.loadBalancer = null; // Must avoid calling acceptResolvedAddresses after shutdown
-    lb.shutdown();
+    syncContext.execute(lb::shutdown);
   }
 
   @Test
@@ -917,7 +918,7 @@ public class CdsLoadBalancer2Test {
     ManagedChannel channel = stubResolvingOobChannel();
 
     ChannelFactory.ChannelLease lease =
-        childChannelFactory().createChannel(clusterGrpcService().getKey());
+        createChannel(childChannelFactory(), clusterGrpcService().getKey());
 
     assertThat(lease.channel()).isSameInstanceAs(channel);
     ArgumentCaptor<ChannelCredentials> credsCaptor =
@@ -940,7 +941,7 @@ public class CdsLoadBalancer2Test {
     startXdsDepManager();
     stubResolvingOobChannel();
 
-    childChannelFactory().createChannel(clusterGrpcService().getKey());
+    createChannel(childChannelFactory(), clusterGrpcService().getKey());
 
     ArgumentCaptor<ChannelCredentials> credsCaptor =
         ArgumentCaptor.forClass(ChannelCredentials.class);
@@ -968,7 +969,7 @@ public class CdsLoadBalancer2Test {
         .when(helper).createResolvingOobChannelBuilder(any(), any(ChannelCredentials.class));
 
     ChannelFactory.ChannelLease lease =
-        childChannelFactory().createChannel(clusterGrpcService().getKey());
+        createChannel(childChannelFactory(), clusterGrpcService().getKey());
     SimpleServiceGrpc.newBlockingStub(lease.channel()).unaryRpc(SimpleRequest.getDefaultInstance());
 
     assertThat(receivedHeaders.get().get(
@@ -1016,7 +1017,7 @@ public class CdsLoadBalancer2Test {
     FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
     assertThat(childBalancer.attributes.get(AutoShardingAttributes.ATTR_CHANNEL_FACTORY)).isNull();
     assertThrows(
-        IllegalArgumentException.class, () -> channelFactory.createChannel(channelFactoryKey));
+        IllegalArgumentException.class, () -> createChannel(channelFactory, channelFactoryKey));
   }
 
   @Test
@@ -1026,7 +1027,7 @@ public class CdsLoadBalancer2Test {
         CLUSTER, autoshardingCluster(shardingService())));
     startXdsDepManager();
     ManagedChannel channel = stubResolvingOobChannel();
-    childChannelFactory().createChannel(clusterGrpcService().getKey());
+    createChannel(childChannelFactory(), clusterGrpcService().getKey());
 
     controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
         CLUSTER, autoshardingCluster(shardingService()).toBuilder()
@@ -1038,7 +1039,7 @@ public class CdsLoadBalancer2Test {
     assertThat(lastXdsConfig.getClusters().get(CLUSTER).getValue().getClusterResource()
         .maxConcurrentRequests()).isEqualTo(100L);
     ChannelFactory.ChannelLease lease =
-        childChannelFactory().createChannel(clusterGrpcService().getKey());
+        createChannel(childChannelFactory(), clusterGrpcService().getKey());
 
     assertThat(lease.channel()).isSameInstanceAs(channel);
     verify(helper).createResolvingOobChannelBuilder(any(), any(ChannelCredentials.class));
@@ -1065,7 +1066,8 @@ public class CdsLoadBalancer2Test {
 
     // A child created from that config, like one for another priority, can still lease.
     ManagedChannel channel = stubResolvingOobChannel();
-    assertThat(channelFactory.createChannel(channelFactoryKey).channel()).isSameInstanceAs(channel);
+    assertThat(createChannel(channelFactory, channelFactoryKey).channel())
+        .isSameInstanceAs(channel);
   }
 
   @Test
@@ -1099,7 +1101,7 @@ public class CdsLoadBalancer2Test {
     assertThat(childLbConfig.priorities).containsExactly(cluster1);
     assertThat(childBalancer.attributes.get(AutoShardingAttributes.ATTR_CHANNEL_FACTORY)).isNull();
     assertThrows(
-        IllegalArgumentException.class, () -> channelFactory.createChannel(channelFactoryKey));
+        IllegalArgumentException.class, () -> createChannel(channelFactory, channelFactoryKey));
   }
 
   @Test
@@ -1109,7 +1111,7 @@ public class CdsLoadBalancer2Test {
         CLUSTER, autoshardingCluster(shardingService())));
     startXdsDepManager();
     ManagedChannel channel = stubResolvingOobChannel();
-    childChannelFactory().createChannel(clusterGrpcService().getKey());
+    createChannel(childChannelFactory(), clusterGrpcService().getKey());
 
     shutdownLoadBalancer();
 
@@ -1180,6 +1182,13 @@ public class CdsLoadBalancer2Test {
     doReturn(channelBuilder)
         .when(helper).createResolvingOobChannelBuilder(any(), any(ChannelCredentials.class));
     return channel;
+  }
+
+  /** Leases a channel from the synchronization context, as the autosharding LB policy does. */
+  private ChannelFactory.ChannelLease createChannel(ChannelFactory channelFactory, String key) {
+    AtomicReference<ChannelFactory.ChannelLease> lease = new AtomicReference<>();
+    syncContext.execute(() -> lease.set(channelFactory.createChannel(key)));
+    return lease.get();
   }
 
   private ChannelFactory childChannelFactory() {
