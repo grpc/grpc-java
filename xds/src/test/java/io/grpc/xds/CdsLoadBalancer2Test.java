@@ -382,14 +382,15 @@ public class CdsLoadBalancer2Test {
             new XdsConfig.XdsClusterConfig.EndpointConfig(endpointConfig.getEndpoint()))))
         .build();
 
-    loadBalancer.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
+    // Delivered from the synchronization context, as the resolver does.
+    syncContext.execute(() -> loadBalancer.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
         .setAddresses(Collections.emptyList())
         .setAttributes(Attributes.newBuilder()
             .set(XdsAttributes.XDS_CONFIG, strippedConfig)
             .set(XdsAttributes.XDS_CLUSTER_SUBSCRIPT_REGISTRY, xdsDepManager)
             .build())
         .setLoadBalancingPolicyConfig(new CdsConfig(CLUSTER))
-        .build());
+        .build()));
 
     // An empty address list fails the cluster via the picker (see CdsLoadBalancer2.fail()).
     verify(helper).updateBalancingState(
@@ -1068,6 +1069,26 @@ public class CdsLoadBalancer2Test {
     ManagedChannel channel = stubResolvingOobChannel();
     assertThat(createChannel(channelFactory, channelFactoryKey).channel())
         .isSameInstanceAs(channel);
+  }
+
+  @Test
+  public void clusterRemovedAndAddedBack_usesItsNewGrpcService() {
+    XdsClusterResource.enableAutosharding = true;
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        CLUSTER, autoshardingCluster(shardingService())));
+    startXdsDepManager();
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of());
+    assertThat(childBalancers).isEmpty();
+
+    GrpcService.Builder otherShardingService = shardingService();
+    otherShardingService.getGoogleGrpcBuilder().setTargetUri("dns:///other-sharding.example.com");
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        CLUSTER, autoshardingCluster(otherShardingService)));
+    stubResolvingOobChannel();
+    createChannel(childChannelFactory(), clusterGrpcService().getKey());
+
+    verify(helper).createResolvingOobChannelBuilder(
+        eq("dns:///other-sharding.example.com"), any(ChannelCredentials.class));
   }
 
   @Test

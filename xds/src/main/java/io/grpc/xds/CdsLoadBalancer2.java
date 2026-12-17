@@ -251,6 +251,7 @@ final class CdsLoadBalancer2 extends LoadBalancer {
   private Status fail(Status error) {
     delegate.shutdown();
     delegate = new GracefulSwitchLoadBalancer(cdsLbHelper);
+    channelFactory.shutdown();
     addBackendServicePickDetailsLabel = false;
     helper.updateBalancingState(
         TRANSIENT_FAILURE, new FixedResultPicker(PickResult.withError(error)));
