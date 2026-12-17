@@ -96,6 +96,7 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
   private ScheduledFuture<?> handshakeTimeout;
   private ChannelFuture pendingAcquire;
   private boolean semaphoreAcquired;
+  private boolean readPaused;
   private final ChannelLogger negotiationLogger;
 
   /**
@@ -133,7 +134,7 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
 
   @Override
   protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
-    if (!in.isReadable() || !acquirePermit(ctx)) {
+    if (!in.isReadable() || !ensurePermit(ctx)) {
       return;
     }
 
@@ -184,7 +185,7 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
               .asException());
         }
       }, ctx.executor());
-      if (!handshaker.expectsPeerInitiation() && acquirePermit(ctx)) {
+      if (!handshaker.expectsPeerInitiation() && ensurePermit(ctx)) {
         sendHandshake(ctx);
       }
     } else {
@@ -192,7 +193,7 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
     }
   }
 
-  private boolean acquirePermit(final ChannelHandlerContext ctx) {
+  private boolean ensurePermit(final ChannelHandlerContext ctx) {
     if (semaphoreAcquired) {
       return true;
     }
@@ -205,6 +206,7 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
       return true;
     }
     pendingAcquire = acquire;
+    pauseAutoRead(ctx);
     acquire.addListener(new ChannelFutureListener() {
       @Override public void operationComplete(ChannelFuture future) {
         pendingAcquire = null;
@@ -212,6 +214,7 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
           return;
         }
         if (!future.isSuccess()) {
+          restoreAutoRead(ctx);
           ctx.fireExceptionCaught(future.cause());
           return;
         }
@@ -228,6 +231,7 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
   private void resumeAfterPermitAcquired(ChannelHandlerContext ctx) {
     boolean expectsPeer = handshaker.expectsPeerInitiation();
     if (expectsPeer && !internalBuffer().isReadable()) {
+      restoreAutoRead(ctx);
       semaphoreRelease();
       return;
     }
@@ -242,8 +246,23 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
     } catch (Exception ex) {
       ctx.fireExceptionCaught(ex);
     }
+    restoreAutoRead(ctx);
     if (!ctx.isRemoved()) {
       ctx.flush();
+    }
+  }
+
+  private void pauseAutoRead(ChannelHandlerContext ctx) {
+    if (!readPaused && ctx.channel().config().isAutoRead()) {
+      readPaused = true;
+      ctx.channel().config().setAutoRead(false);
+    }
+  }
+
+  private void restoreAutoRead(ChannelHandlerContext ctx) {
+    if (readPaused) {
+      readPaused = false;
+      ctx.channel().config().setAutoRead(true);
     }
   }
 
@@ -285,6 +304,7 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
 
   @Override
   protected void handlerRemoved0(ChannelHandlerContext ctx) throws Exception {
+    restoreAutoRead(ctx);
     if (handshakeTimeout != null) {
       handshakeTimeout.cancel(false);
     }
