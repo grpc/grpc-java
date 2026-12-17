@@ -272,6 +272,8 @@ final class CdsLoadBalancer2 extends LoadBalancer {
     ManagedChannelBuilder<?> builder =
         helper.createResolvingOobChannelBuilder(googleGrpc.target(), creds);
     if (!grpcService.initialMetadata().isEmpty()) {
+      // TODO(shivaspeaks): GrpcServiceConfigParser keeps initial_metadata from untrusted xDS
+      // servers instead of ignoring it. Fix that before autosharding is enabled by default.
       builder.intercept(
           MetadataUtils.newAttachHeadersInterceptor(toMetadata(grpcService.initialMetadata())));
     }
