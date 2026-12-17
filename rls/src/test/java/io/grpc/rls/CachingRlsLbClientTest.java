@@ -42,6 +42,7 @@ import io.grpc.Attributes;
 import io.grpc.CallOptions;
 import io.grpc.ChannelCredentials;
 import io.grpc.ChannelLogger;
+import io.grpc.ClientStreamTracer;
 import io.grpc.ConnectivityState;
 import io.grpc.EquivalentAddressGroup;
 import io.grpc.ForwardingChannelBuilder2;
@@ -127,6 +128,8 @@ import org.mockito.junit.MockitoRule;
 public class CachingRlsLbClientTest {
 
   private static final RouteLookupConfig ROUTE_LOOKUP_CONFIG = getRouteLookupConfig();
+  private static final ClientStreamTracer.StreamInfo STREAM_INFO =
+      ClientStreamTracer.StreamInfo.newBuilder().build();
   private static final int SERVER_LATENCY_MILLIS = 10;
   private static final String DEFAULT_TARGET = "fallback.cloudbigtable.googleapis.com";
 
@@ -398,38 +401,83 @@ public class CachingRlsLbClientTest {
   }
 
   @Test
-  public void rlsPicker_attachesHeaderDataToPickedRpcs() throws Exception {
+  public void rlsPicker_eachStreamUsesHeaderDataFromItsPick() throws Exception {
     setUpRlsLbClient();
-    RlsProtoData.RouteLookupRequestKey routeLookupRequestKey =
+    RlsProtoData.RouteLookupRequestKey key =
         RlsProtoData.RouteLookupRequestKey.create(
             ImmutableMap.of(
                 "server", "bigtable.googleapis.com", "service-key", "service1",
                 "method-key", "create"));
-    rlsServerImpl.setLookupTable(
-        ImmutableMap.of(
-            routeLookupRequestKey,
-            RouteLookupResponse.create(
-                ImmutableList.of("primary.cloudbigtable.googleapis.com"),
-                "header-rls-data-value")));
-
-    // Populate cache and wait for server response
-    getInSyncContext(routeLookupRequestKey);
+    rlsServerImpl.setLookupTable(ImmutableMap.of(
+        key, RouteLookupResponse.create(ImmutableList.of("target1"), "old-header")));
+    getInSyncContext(key);
     fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
 
+    ClientStreamTracer.Factory childFactory = mock(ClientStreamTracer.Factory.class);
+    ClientStreamTracer childTracer = mock(ClientStreamTracer.class);
+    ChildPolicyWrapper child = getInSyncContext(key).getChildPolicyWrapper();
+    child.getHelper().updateBalancingState(ConnectivityState.READY,
+        new LoadBalancer.FixedResultPicker(
+            PickResult.withSubchannel(mock(LoadBalancer.Subchannel.class), childFactory)));
     ArgumentCaptor<SubchannelPicker> pickerCaptor =
         ArgumentCaptor.forClass(SubchannelPicker.class);
-    verify(helper, times(3))
+    verify(helper, atLeastOnce())
         .updateBalancingState(any(ConnectivityState.class), pickerCaptor.capture());
 
-    Metadata headers = new Metadata();
-    headers.put(RLS_DATA_KEY, "old-header-data");
+    // The first pick uses target1 and starts a background refresh.
+    rlsServerImpl.setLookupTable(ImmutableMap.of(
+        key, RouteLookupResponse.create(ImmutableList.of("target2"), "new-header")));
+    fakeClock.forwardTime(ROUTE_LOOKUP_CONFIG.staleAgeInNanos(), TimeUnit.NANOSECONDS);
+    PickResult oldPick = getPickResultForCreate(pickerCaptor);
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    PickResult newPick = getPickResultForCreate(pickerCaptor);
 
-    PickResult pickResult = getPickResultForCreate(pickerCaptor, headers);
+    // Even if the refresh finishes before stream creation, each pick keeps its own header.
+    Metadata oldHeaders = new Metadata();
+    when(childFactory.newClientStreamTracer(STREAM_INFO, oldHeaders)).thenReturn(childTracer);
+    assertThat(oldPick.getStreamTracerFactory().newClientStreamTracer(STREAM_INFO, oldHeaders))
+        .isSameInstanceAs(childTracer);
+    assertThat(oldHeaders.getAll(RLS_DATA_KEY)).containsExactly("old-header");
 
-    assertThat(pickResult.getStatus().isOk()).isTrue();
-    assertThat(headers.get(RLS_DATA_KEY)).isEqualTo("header-rls-data-value");
+    Metadata newHeaders = new Metadata();
+    newHeaders.put(RLS_DATA_KEY, "caller-header");
+    newPick.getStreamTracerFactory().newClientStreamTracer(STREAM_INFO, newHeaders);
+    assertThat(newHeaders.getAll(RLS_DATA_KEY)).containsExactly("new-header");
   }
 
+  @Test
+  public void rlsPicker_repickWithoutHeaderData_doesNotForwardStaleHeader() throws Exception {
+    setUpRlsLbClient();
+    RlsProtoData.RouteLookupRequestKey key =
+        RlsProtoData.RouteLookupRequestKey.create(
+            ImmutableMap.of(
+                "server", "bigtable.googleapis.com", "service-key", "service1",
+                "method-key", "create"));
+    rlsServerImpl.setLookupTable(ImmutableMap.of(
+        key, RouteLookupResponse.create(ImmutableList.of("target1"), "old-header")));
+    getInSyncContext(key);
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+
+    ChildPolicyWrapper child = getInSyncContext(key).getChildPolicyWrapper();
+    child.getHelper().updateBalancingState(ConnectivityState.CONNECTING,
+        new LoadBalancer.FixedResultPicker(PickResult.withNoResult()));
+    ArgumentCaptor<SubchannelPicker> pickerCaptor = ArgumentCaptor.forClass(SubchannelPicker.class);
+    verify(helper, atLeastOnce()).updateBalancingState(any(), pickerCaptor.capture());
+
+    // The pick starts a refresh and queues the RPC while target1 is connecting.
+    rlsServerImpl.setLookupTable(ImmutableMap.of(
+        key, RouteLookupResponse.create(ImmutableList.of("target2"), "")));
+    fakeClock.forwardTime(ROUTE_LOOKUP_CONFIG.staleAgeInNanos(), TimeUnit.NANOSECONDS);
+    PickSubchannelArgsImpl args = newPickArgs("service1/create");
+    assertThat(pickerCaptor.getValue().pickSubchannel(args).hasResult()).isFalse();
+
+    // The queued RPC reuses the same pick arguments after the refresh completes.
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    PickResult result = pickerCaptor.getValue().pickSubchannel(args);
+    assertThat(result.getSubchannel().toString()).isEqualTo("target2");
+    assertThat(result.getStreamTracerFactory()).isNull();
+    assertThat(args.getHeaders().get(RLS_DATA_KEY)).isNull();
+  }
 
   @Test
   public void rls_withCustomRlsChannelServiceConfig() throws Exception {
@@ -512,8 +560,7 @@ public class CachingRlsLbClientTest {
     assertThat(stateCaptor.getAllValues())
         .containsExactly(ConnectivityState.TRANSIENT_FAILURE, ConnectivityState.CONNECTING,
             ConnectivityState.CONNECTING);
-    Metadata headers = new Metadata();
-    PickResult pickResult = getPickResultForCreate(pickerCaptor, headers);
+    PickResult pickResult = getPickResultForCreate(pickerCaptor);
     assertThat(pickResult.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
     assertThat(pickResult.getStatus().getDescription()).isEqualTo("fallback not available");
   }
@@ -675,8 +722,7 @@ public class CachingRlsLbClientTest {
       assertThat(stateCaptor.getAllValues())
           .containsExactly(ConnectivityState.TRANSIENT_FAILURE, ConnectivityState.CONNECTING,
               ConnectivityState.CONNECTING, ConnectivityState.CONNECTING);
-      Metadata headers = new Metadata();
-      PickResult pickResult = getPickResultForCreate(pickerCaptor, headers);
+      PickResult pickResult = getPickResultForCreate(pickerCaptor);
       assertThat(pickResult.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
       assertThat(pickResult.getStatus().getDescription()).isEqualTo("fallback not available");
       isSuccess.set(true);
@@ -724,10 +770,11 @@ public class CachingRlsLbClientTest {
     assertThat(stateCaptor.getAllValues())
         .containsExactly(ConnectivityState.TRANSIENT_FAILURE, ConnectivityState.CONNECTING,
             ConnectivityState.READY);
-    Metadata headers = new Metadata();
-    PickResult pickResult = getPickResultForCreate(pickerCaptor, headers);
+    PickResult pickResult = getPickResultForCreate(pickerCaptor);
     assertThat(pickResult.getStatus().isOk()).isTrue();
     assertThat(pickResult.getSubchannel()).isNotNull();
+    Metadata headers = new Metadata();
+    pickResult.getStreamTracerFactory().newClientStreamTracer(STREAM_INFO, headers);
     assertThat(headers.get(RLS_DATA_KEY)).isEqualTo("header-rls-data-value");
     assertThat(fakeThrottler.getNumThrottled()).isEqualTo(0);
     assertThat(fakeThrottler.getNumUnthrottled()).isEqualTo(1);
@@ -748,14 +795,7 @@ public class CachingRlsLbClientTest {
     // Method /doesn/exists will use fallback child balancer and fail immediately.
     inOrder.verify(helper)
         .updateBalancingState(eq(ConnectivityState.READY), pickerCaptor.capture());
-    pickResult = pickerCaptor.getValue().pickSubchannel(
-        new PickSubchannelArgsImpl(
-            TestMethodDescriptors.voidMethod().toBuilder()
-                .setFullMethodName("doesn/exists")
-                .build(),
-            headers,
-            CallOptions.DEFAULT,
-            new PickDetailsConsumer() {}));
+    pickResult = pickerCaptor.getValue().pickSubchannel(newPickArgs("doesn/exists"));
     assertThat(pickResult.getStatus().getCode()).isEqualTo(Code.UNAVAILABLE);
     assertThat(pickResult.getStatus().getDescription()).contains("fallback not available");
     assertThat(fakeThrottler.getNumThrottled()).isEqualTo(1);
@@ -769,13 +809,7 @@ public class CachingRlsLbClientTest {
         ArgumentCaptor.forClass(SubchannelPicker.class);
     verify(helper)
         .updateBalancingState(eq(ConnectivityState.CONNECTING), pickerCaptor.capture());
-    PickResult pickResult = pickerCaptor.getValue().pickSubchannel(
-        new PickSubchannelArgsImpl(
-            TestMethodDescriptors.voidMethod().toBuilder()
-                .setFullMethodName("service1/create").build(),
-            new Metadata(),
-            CallOptions.DEFAULT,
-            new PickDetailsConsumer() {}));
+    PickResult pickResult = getPickResultForCreate(pickerCaptor);
     assertThat(pickResult.getDelayType()).isEqualTo("rls_lookup_pending");
     assertThat(pickResult.getDelayReason()).contains("Route Lookup Service query pending");
   }
@@ -813,13 +847,7 @@ public class CachingRlsLbClientTest {
         ArgumentCaptor.forClass(SubchannelPicker.class);
     verify(helper, atLeastOnce())
         .updateBalancingState(any(), pickerCaptor.capture());
-    PickResult pickResult = pickerCaptor.getValue().pickSubchannel(
-        new PickSubchannelArgsImpl(
-            TestMethodDescriptors.voidMethod().toBuilder()
-                .setFullMethodName("service1/create").build(),
-            new Metadata(),
-            CallOptions.DEFAULT,
-            new PickDetailsConsumer() {}));
+    PickResult pickResult = getPickResultForCreate(pickerCaptor);
     assertThat(pickResult.hasResult()).isFalse();
     assertThat(pickResult.getDelayType()).isEqualTo("connecting");
     assertThat(pickResult.getDelayReason()).isEqualTo(
@@ -854,31 +882,31 @@ public class CachingRlsLbClientTest {
         ArgumentCaptor.forClass(ConnectivityState.class);
     verify(helper, times(5)).updateBalancingState(stateCaptor.capture(), pickerCaptor.capture());
 
-    Metadata headers = new Metadata();
-    PickResult pickResult = getPickResultForCreate(pickerCaptor, headers);
+    PickResult pickResult = getPickResultForCreate(pickerCaptor);
     assertThat(pickResult.getStatus().isOk()).isTrue();
     assertThat(pickResult.getSubchannel().toString())
         .isEqualTo("primary.cloudbigtable.googleapis.com");
 
     fakeClock.forwardTime(5, TimeUnit.MINUTES);
-    PickResult pickResult2 = getPickResultForCreate(pickerCaptor, headers);
+    PickResult pickResult2 = getPickResultForCreate(pickerCaptor);
     assertThat(pickResult2.getSubchannel()).isNull();
     fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
-    PickResult pickResult3 = getPickResultForCreate(pickerCaptor, headers);
+    PickResult pickResult3 = getPickResultForCreate(pickerCaptor);
     assertThat(pickResult3.getSubchannel()).isNotNull();
     assertThat(pickResult3.getSubchannel().toString())
         .isEqualTo(pickResult.getSubchannel().toString());
   }
 
-  private static PickResult getPickResultForCreate(ArgumentCaptor<SubchannelPicker> pickerCaptor,
-      Metadata headers) {
-    return pickerCaptor.getValue().pickSubchannel(
-        new PickSubchannelArgsImpl(
-            TestMethodDescriptors.voidMethod().toBuilder().setFullMethodName("service1/create")
-                .build(),
-            headers,
-            CallOptions.DEFAULT,
-            new PickDetailsConsumer() {}));
+  private static PickResult getPickResultForCreate(ArgumentCaptor<SubchannelPicker> pickerCaptor) {
+    return pickerCaptor.getValue().pickSubchannel(newPickArgs("service1/create"));
+  }
+
+  private static PickSubchannelArgsImpl newPickArgs(String fullMethodName) {
+    return new PickSubchannelArgsImpl(
+        TestMethodDescriptors.voidMethod().toBuilder().setFullMethodName(fullMethodName).build(),
+        new Metadata(),
+        CallOptions.DEFAULT,
+        new PickDetailsConsumer() {});
   }
 
   @Test
@@ -928,9 +956,10 @@ public class CachingRlsLbClientTest {
     inOrder.verify(helper, times(3))
         .updateBalancingState(stateCaptor.capture(), pickerCaptor.capture());
 
-    Metadata headers = new Metadata();
-    PickResult pickResult = getPickResultForCreate(pickerCaptor, headers);
+    PickResult pickResult = getPickResultForCreate(pickerCaptor);
     assertThat(pickResult.getSubchannel()).isNotNull();
+    Metadata headers = new Metadata();
+    pickResult.getStreamTracerFactory().newClientStreamTracer(STREAM_INFO, headers);
     assertThat(headers.get(RLS_DATA_KEY)).isEqualTo("header-rls-data-value");
 
     // move backoff further back to only test error behavior
@@ -949,24 +978,12 @@ public class CachingRlsLbClientTest {
     // Method /doesn/exists will use fallback child balancer and fail immediately.
     inOrder.verify(helper)
         .updateBalancingState(eq(ConnectivityState.READY), pickerCaptor.capture());
-    PickSubchannelArgsImpl invalidArgs = getInvalidArgs(headers);
-    pickResult = pickerCaptor.getValue().pickSubchannel(invalidArgs);
+    pickResult = pickerCaptor.getValue().pickSubchannel(newPickArgs("doesn/exists"));
     assertThat(pickResult.getStatus().getCode()).isEqualTo(Code.UNAVAILABLE);
     assertThat(pickResult.getStatus().getDescription()).contains("fallback not available");
     long time = fakeClock.getTicker().read();
     assertThat(adaptiveThrottler.requestStat.get(time)).isEqualTo(2L);
     assertThat(adaptiveThrottler.throttledStat.get(time)).isEqualTo(1L);
-  }
-
-  private PickSubchannelArgsImpl getInvalidArgs(Metadata headers) {
-    PickSubchannelArgsImpl invalidArgs = new PickSubchannelArgsImpl(
-        TestMethodDescriptors.voidMethod().toBuilder()
-            .setFullMethodName("doesn/exists")
-            .build(),
-        headers,
-        CallOptions.DEFAULT,
-        new PickDetailsConsumer() {});
-    return invalidArgs;
   }
 
   @Test
