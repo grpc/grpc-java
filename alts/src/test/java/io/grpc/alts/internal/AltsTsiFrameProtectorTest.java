@@ -124,10 +124,7 @@ public class AltsTsiFrameProtectorTest {
     ByteBuf in =
         getDirectBuffer(
             AltsTsiFrameProtector.getHeaderBytes() + FakeChannelCrypter.getTagBytes(), ref);
-    in.writeIntLE(
-        AltsTsiFrameProtector.getLimitMaxAllowedFrameSize()
-            - AltsTsiFrameProtector.getHeaderLenFieldBytes()
-            + 1);
+    in.writeIntLE(AltsTsiFrameProtector.getLimitMaxAllowedFrameSize() + 1);
     in.writeIntLE(6);
     try {
       unprotector.unprotect(in, out, alloc);
@@ -205,9 +202,7 @@ public class AltsTsiFrameProtectorTest {
     ByteBuf in =
         getDirectBuffer(
             AltsTsiFrameProtector.getHeaderBytes() + FakeChannelCrypter.getTagBytes(), ref);
-    in.writeIntLE(
-        AltsTsiFrameProtector.getLimitMaxAllowedFrameSize()
-            - AltsTsiFrameProtector.getHeaderLenFieldBytes());
+    in.writeIntLE(AltsTsiFrameProtector.getLimitMaxAllowedFrameSize());
     in.writeIntLE(6);
 
     unprotector.unprotect(in, out, alloc);
