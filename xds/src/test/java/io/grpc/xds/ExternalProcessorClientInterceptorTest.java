@@ -1391,10 +1391,16 @@ public class ExternalProcessorClientInterceptorTest {
                 .build())
             .addInitialMetadata(io.envoyproxy.envoy.config.core.v3.HeaderValue.newBuilder()
                 .setKey("x-init-key").setValue("init-val").build())
+            .addInitialMetadata(io.envoyproxy.envoy.config.core.v3.HeaderValue.newBuilder()
+                .setKey("x-raw-ascii-key")
+                .setValue("ignored")
+                .setRawValue(ByteString.copyFromUtf8("raw-ascii-val"))
+                .build())
             .addInitialMetadata(
                 io.envoyproxy.envoy.config.core.v3.HeaderValue.newBuilder()
                     .setKey("x-bin-key-bin")
-                    .setRawValue(ByteString.copyFrom(new byte[] {1, 2, 3}))
+                    .setRawValue(ByteString.copyFromUtf8(
+                        BaseEncoding.base64().encode(new byte[] {1, 2, 3})))
                     .build())
             .build())
         .build();
@@ -1467,6 +1473,11 @@ public class ExternalProcessorClientInterceptorTest {
                 .get()
                 .get(Metadata.Key.of("x-init-key", Metadata.ASCII_STRING_MARSHALLER)))
         .isEqualTo("init-val");
+    assertThat(
+            capturedHeaders
+                .get()
+                .get(Metadata.Key.of("x-raw-ascii-key", Metadata.ASCII_STRING_MARSHALLER)))
+        .isEqualTo("raw-ascii-val");
     assertThat(
             capturedHeaders
                 .get()
