@@ -638,10 +638,11 @@ class NettyServerHandler extends AbstractNettyHandler {
       StreamException http2Ex) {
     NettyServerStream.TransportState serverStream = serverStream(
         connection().stream(Http2Exception.streamId(http2Ex)));
-    Level level = Level.WARNING;
-    if (serverStream == null && http2Ex.error() == Http2Error.STREAM_CLOSED) {
-      level = Level.FINE;
-    }
+    // A STREAM_CLOSED error means we already know the stream is gone (e.g. we ourselves reset it
+    // while tearing down the connection) and a subsequent write or frame for it failed as a
+    // result. That's expected and not worth warning about, regardless of whether our own
+    // bookkeeping for the stream has been cleared yet.
+    Level level = http2Ex.error() == Http2Error.STREAM_CLOSED ? Level.FINE : Level.WARNING;
     logger.log(level, "Stream Error", cause);
     Tag tag = serverStream != null ? serverStream.tag() : PerfMark.createTag();
     try (TaskCloseable ignore = PerfMark.traceTask("NettyServerHandler.onStreamError")) {
