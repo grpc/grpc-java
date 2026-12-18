@@ -22,6 +22,7 @@ import static io.grpc.alts.internal.AltsProtocolNegotiator.AUTH_CONTEXT_KEY;
 import static io.grpc.alts.internal.AltsProtocolNegotiator.TSI_PEER_KEY;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.grpc.Attributes;
 import io.grpc.ChannelLogger;
 import io.grpc.ChannelLogger.ChannelLogLevel;
@@ -84,6 +85,9 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
   }
 
   private static final int HANDSHAKE_FRAME_SIZE = 1024;
+  // ALTS whitepaper: max frame length is 1 MiB + 4 length bytes.
+  @VisibleForTesting
+  static final int MAX_BYTES_BUFFERED_WHILE_QUEUED = 1024 * 1024 + 4;
 
   private final NettyTsiHandshaker handshaker;
   private final HandshakeValidator handshakeValidator;
@@ -96,7 +100,6 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
   private ScheduledFuture<?> handshakeTimeout;
   private ChannelFuture pendingAcquire;
   private boolean semaphoreAcquired;
-  private boolean readPaused;
   private final ChannelLogger negotiationLogger;
 
   /**
@@ -134,7 +137,16 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
 
   @Override
   protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
-    if (!in.isReadable() || !ensurePermit(ctx)) {
+    if (!in.isReadable()) {
+      return;
+    }
+    if (!ensurePermit(ctx)) {
+      if (in.readableBytes() > MAX_BYTES_BUFFERED_WHILE_QUEUED) {
+        in.skipBytes(in.readableBytes());
+        ctx.fireExceptionCaught(Status.RESOURCE_EXHAUSTED
+            .withDescription("ALTS handshake: too many bytes received while waiting for permit")
+            .asException());
+      }
       return;
     }
 
@@ -206,7 +218,6 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
       return true;
     }
     pendingAcquire = acquire;
-    pauseAutoRead(ctx);
     acquire.addListener(new ChannelFutureListener() {
       @Override public void operationComplete(ChannelFuture future) {
         pendingAcquire = null;
@@ -214,7 +225,6 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
           return;
         }
         if (!future.isSuccess()) {
-          restoreAutoRead(ctx);
           ctx.fireExceptionCaught(future.cause());
           return;
         }
@@ -231,7 +241,6 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
   private void resumeAfterPermitAcquired(ChannelHandlerContext ctx) {
     boolean expectsPeer = handshaker.expectsPeerInitiation();
     if (expectsPeer && !internalBuffer().isReadable()) {
-      restoreAutoRead(ctx);
       semaphoreRelease();
       return;
     }
@@ -246,23 +255,8 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
     } catch (Exception ex) {
       ctx.fireExceptionCaught(ex);
     }
-    restoreAutoRead(ctx);
     if (!ctx.isRemoved()) {
       ctx.flush();
-    }
-  }
-
-  private void pauseAutoRead(ChannelHandlerContext ctx) {
-    if (!readPaused && ctx.channel().config().isAutoRead()) {
-      readPaused = true;
-      ctx.channel().config().setAutoRead(false);
-    }
-  }
-
-  private void restoreAutoRead(ChannelHandlerContext ctx) {
-    if (readPaused) {
-      readPaused = false;
-      ctx.channel().config().setAutoRead(true);
     }
   }
 
@@ -304,7 +298,6 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
 
   @Override
   protected void handlerRemoved0(ChannelHandlerContext ctx) throws Exception {
-    restoreAutoRead(ctx);
     if (handshakeTimeout != null) {
       handshakeTimeout.cancel(false);
     }

@@ -150,13 +150,11 @@ public class TsiHandshakeHandlerTest {
     ChannelFuture next = semaphore.acquire(ctx);
     assertThat(pendingAcquire.isDone()).isFalse();
     assertThat(next.isDone()).isFalse();
-    assertThat(channel.config().isAutoRead()).isFalse();
 
     channel.advanceTimeBy(HANDSHAKE_TIMEOUT_SECONDS, SECONDS);
     channel.runScheduledPendingTasks();
 
     assertHandshakeTimedOut();
-    assertThat(channel.config().isAutoRead()).isTrue();
     // Cancellation must happen before the original holder returns its permit.
     assertThat(pendingAcquire.isCancelled()).isTrue();
     assertThat(next.isDone()).isFalse();
@@ -214,7 +212,6 @@ public class TsiHandshakeHandlerTest {
 
     // Empty read must not acquire a permit or invoke the handshaker.
     channel.writeInbound(Unpooled.EMPTY_BUFFER);
-    assertThat(channel.config().isAutoRead()).isTrue();
     probe = semaphore.acquire(ctx);
     assertThat(probe.isSuccess()).isTrue();
     semaphore.release();
@@ -277,7 +274,6 @@ public class TsiHandshakeHandlerTest {
     startHandshake();
     // Arrival of multiple chunks before permit grant must queue once and buffer all bytes.
     channel.writeInbound(Unpooled.wrappedBuffer(new byte[] {1, 2}));
-    assertThat(channel.config().isAutoRead()).isFalse();
     channel.writeInbound(Unpooled.wrappedBuffer(new byte[] {3, 4}));
     ChannelFuture next = semaphore.acquire(ctx);
     assertThat(next.isDone()).isFalse();
@@ -286,8 +282,6 @@ public class TsiHandshakeHandlerTest {
 
     semaphore.release();
     channel.runPendingTasks();
-
-    assertThat(channel.config().isAutoRead()).isTrue();
 
     ArgumentCaptor<HandshakerReq> reqCaptor = ArgumentCaptor.forClass(HandshakerReq.class);
     verify(stub, times(1)).send(reqCaptor.capture());
@@ -306,7 +300,6 @@ public class TsiHandshakeHandlerTest {
     startHandshake();
 
     channel.writeInbound(Unpooled.wrappedBuffer(new byte[] {1}));
-    assertThat(channel.config().isAutoRead()).isFalse();
     channel.pipeline().fireChannelInactive();
     ChannelFuture next = semaphore.acquire(ctx);
     assertThat(next.isDone()).isFalse();
@@ -315,54 +308,64 @@ public class TsiHandshakeHandlerTest {
     channel.runPendingTasks();
 
     verify(stub, never()).send(any());
-    assertThat(channel.config().isAutoRead()).isTrue();
     assertThat(next.isSuccess()).isTrue();
     assertThat(semaphore.acquire(ctx).isDone()).isFalse();
   }
 
   @Test
-  public void serverQueuesOnFirstBytePartialFrameRestoresAutoReadAndCompletes() throws Exception {
+  public void serverBuffersUpToMaxBytesWhileQueuedAndProcessesOnPermit() throws Exception {
     initChannel(/* isClient= */ false);
-    byte[] peerFrame = MockAltsHandshakerResp.getOutFrame().toByteArray();
-    when(stub.send(any())).thenReturn(
-        MockAltsHandshakerResp.getEmptyOutFrameResponse(1),
-        MockAltsHandshakerResp.getFinishedResponse(peerFrame.length));
+    int maxBytes = TsiHandshakeHandler.MAX_BYTES_BUFFERED_WHILE_QUEUED;
+    byte[] maxPayload = new byte[maxBytes];
+    maxPayload[0] = 1;
+    maxPayload[maxBytes - 1] = 2;
+    when(stub.send(any())).thenReturn(MockAltsHandshakerResp.getFinishedResponse(maxBytes));
     when(validator.validatePeerObject(any())).thenReturn(
         new HandshakeValidator.SecurityDetails(SecurityLevel.PRIVACY_AND_INTEGRITY, null));
     assertThat(semaphore.acquire(ctx).isSuccess()).isTrue();
 
     startHandshake();
-    channel.writeInbound(Unpooled.wrappedBuffer(new byte[] {1}));
-    assertThat(channel.config().isAutoRead()).isFalse();
+    channel.writeInbound(Unpooled.wrappedBuffer(maxPayload));
+    assertThat(failure).isNull();
+    assertThat(channel.isOpen()).isTrue();
+    verify(stub, never()).send(any());
 
     semaphore.release();
     channel.runPendingTasks();
 
-    assertThat(channel.config().isAutoRead()).isTrue();
-    assertThat(channel.pipeline().get(TsiHandshakeHandler.class)).isNotNull();
-    verify(stub, times(1)).send(any());
-
-    channel.writeInbound(Unpooled.wrappedBuffer(peerFrame));
+    ArgumentCaptor<HandshakerReq> reqCaptor = ArgumentCaptor.forClass(HandshakerReq.class);
+    verify(stub, times(1)).send(reqCaptor.capture());
+    byte[] sent = reqCaptor.getValue().getServerStart().getInBytes().toByteArray();
+    assertThat(sent).hasLength(maxBytes);
+    assertThat(sent[0]).isEqualTo(1);
+    assertThat(sent[maxBytes - 1]).isEqualTo(2);
     assertThat(channel.pipeline().get(TsiFrameHandler.class)).isNotNull();
-    verify(stub, times(2)).send(any());
   }
 
   @Test
-  public void serverQueuedPreservesDisabledAutoRead() throws Exception {
+  public void serverExceedingMaxBufferedBytesWhileQueuedFailsAndCancelsAcquire() throws Exception {
     initChannel(/* isClient= */ false);
-    channel.config().setAutoRead(false);
-    when(stub.send(any())).thenReturn(MockAltsHandshakerResp.getEmptyOutFrameResponse(1));
     assertThat(semaphore.acquire(ctx).isSuccess()).isTrue();
-
     startHandshake();
+
+    channel.writeInbound(Unpooled.wrappedBuffer(
+        new byte[TsiHandshakeHandler.MAX_BYTES_BUFFERED_WHILE_QUEUED]));
+    ChannelFuture next = semaphore.acquire(ctx);
+    assertThat(failure).isNull();
+    assertThat(channel.isOpen()).isTrue();
+    assertThat(next.isDone()).isFalse();
+
+    // One byte over the limit must fail immediately and cancel the pending acquire.
     channel.writeInbound(Unpooled.wrappedBuffer(new byte[] {1}));
-    assertThat(channel.config().isAutoRead()).isFalse();
+    assertThat(failure).isNotNull();
+    Status status = Status.fromThrowable(failure);
+    assertThat(status.getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+    assertThat(channel.isOpen()).isFalse();
+    verify(stub, never()).send(any());
 
     semaphore.release();
-    channel.runPendingTasks();
-
-    assertThat(channel.config().isAutoRead()).isFalse();
-    verify(stub, times(1)).send(any());
+    assertThat(next.isSuccess()).isTrue();
+    assertThat(semaphore.acquire(ctx).isDone()).isFalse();
   }
 
   private void assertHandshakeTimedOut() {
