@@ -20,6 +20,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doThrow;
@@ -208,7 +209,7 @@ public class DelayedClientCallTest {
   }
 
   @Test
-  public void drainPendingCallFails_cancelsRealCallAndPassesThrough() {
+  public void drainPendingCallFails_cancelsRealCallAndIgnoresLaterCalls() {
     DelayedClientCall<String, Integer> delayedClientCall = new DelayedClientCall<>(
         "test", callExecutor, fakeClock.getScheduledExecutorService(), null);
     delayedClientCall.start(listener, new Metadata());
@@ -226,9 +227,20 @@ public class DelayedClientCallTest {
     // Remaining pending calls are discarded
     verify(mockRealCall, never()).request(2);
 
-    // Now in pass-through mode
+    // The real call was cancelled, so later calls from the application, which never cancelled,
+    // must be ignored rather than reaching the real call (where they would throw)
+    delayedClientCall.sendMessage("later");
     delayedClientCall.request(3);
-    verify(mockRealCall).request(3);
+    delayedClientCall.setMessageCompression(true);
+    delayedClientCall.halfClose();
+    delayedClientCall.cancel("app cancel", null);
+    assertThat(delayedClientCall.isReady()).isFalse();
+    verify(mockRealCall, never()).sendMessage(any());
+    verify(mockRealCall, never()).request(3);
+    verify(mockRealCall, never()).setMessageCompression(anyBoolean());
+    verify(mockRealCall, never()).halfClose();
+    verify(mockRealCall, never()).isReady();
+    verify(mockRealCall).cancel(any(), any());
 
     // Callbacks from the real call are delivered to the application listener
     @SuppressWarnings("unchecked")
@@ -258,8 +270,11 @@ public class DelayedClientCallTest {
     verify(mockRealCall).cancel(eq("Failed to drain pending calls"), same(error));
     verify(mockRealCall, never()).request(2);
 
+    // Later calls from the application are ignored
     delayedClientCall.request(3);
-    verify(mockRealCall).request(3);
+    delayedClientCall.halfClose();
+    verify(mockRealCall, never()).request(3);
+    verify(mockRealCall, never()).halfClose();
 
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Listener<Integer>> listenerCaptor = ArgumentCaptor.forClass(Listener.class);

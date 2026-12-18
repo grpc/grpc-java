@@ -326,6 +326,12 @@ public class DelayedClientCall<ReqT, RespT> extends ClientCall<ReqT, RespT> {
         } catch (Throwable t) {
           realCall.cancel("Failed to drain pending calls", t);
           synchronized (this) {
+            // realCall now looks as if the application cancelled it, so the application's later
+            // calls (e.g., sendMessage(), halfClose()) would throw. The RPC is dead and its
+            // listener still receives onClose(), so ignore those calls instead.
+            @SuppressWarnings("unchecked")
+            ClientCall<ReqT, RespT> noopCall = (ClientCall<ReqT, RespT>) NOOP_CALL;
+            realCall = noopCall;
             pendingRunnables = null;
             passThrough = true;
             delayedListener = this.delayedListener;
@@ -651,7 +657,8 @@ public class DelayedClientCall<ReqT, RespT> extends ClientCall<ReqT, RespT> {
     @Override
     public void sendMessage(Object message) {}
 
-    // Always returns {@code false}, since this is only used when the startup of the call fails.
+    // Always returns {@code false}, since this is only used when the startup of the call fails or
+    // the call was cancelled because draining its pending calls failed.
     @Override
     public boolean isReady() {
       return false;
