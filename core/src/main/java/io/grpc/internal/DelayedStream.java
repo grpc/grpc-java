@@ -172,8 +172,8 @@ class DelayedStream implements ClientStream {
     assert !passThrough;
     List<Runnable> toRun = new ArrayList<>();
     DelayedStreamListener delayedListener = null;
+    boolean drainFailed = false;
     Error error = null;
-    drainOut:
     while (true) {
       synchronized (this) {
         if (pendingCalls.isEmpty()) {
@@ -194,19 +194,18 @@ class DelayedStream implements ClientStream {
         try {
           runnable.run();
         } catch (Throwable t) {
-          Status status =
-              Status.CANCELLED.withDescription("Failed to drain pending calls").withCause(t);
-          realStream.cancel(status);
-          synchronized (this) {
-            pendingCalls = null;
-            passThrough = true;
-            delayedListener = this.delayedListener;
+          if (!drainFailed) {
+            drainFailed = true;
+            realStream.cancel(
+                Status.CANCELLED.withDescription("Failed to drain pending calls").withCause(t));
           }
-          if (t instanceof Error) {
-            // Rethrow after cleaning up, so the listener is still drained.
+          if (t instanceof Error && error == null) {
+            // Rethrow after draining, so the listener is still drained.
             error = (Error) t;
           }
-          break drainOut;
+          // Keep running the remaining calls against the cancelled stream, as calls made after
+          // the drain will be, so they release what they own (e.g., writeMessage() closes its
+          // InputStream).
         }
       }
       toRun.clear();

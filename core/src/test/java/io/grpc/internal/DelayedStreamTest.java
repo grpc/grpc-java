@@ -475,7 +475,7 @@ public class DelayedStreamTest {
   }
 
   @Test
-  public void drainPendingCallFails_cancelsRealStreamAndPassesThrough() {
+  public void drainPendingCallFails_cancelsRealStreamAndKeepsDraining() {
     stream.start(listener);
     stream.request(1);
     stream.request(2);
@@ -493,8 +493,11 @@ public class DelayedStreamTest {
     assertThat(statusCaptor.getValue().getDescription())
         .isEqualTo("Failed to drain pending calls");
     assertThat(statusCaptor.getValue().getCause()).isSameInstanceAs(error);
-    // Remaining pending calls are discarded
-    verify(realStream, never()).request(2);
+    // Remaining pending calls still go to the cancelled stream, after the cancel
+    InOrder inOrder = inOrder(realStream);
+    inOrder.verify(realStream).request(1);
+    inOrder.verify(realStream).cancel(any(Status.class));
+    inOrder.verify(realStream).request(2);
 
     // Now in pass-through mode
     stream.request(3);
@@ -526,7 +529,9 @@ public class DelayedStreamTest {
     verify(realStream).cancel(statusCaptor.capture());
     assertThat(statusCaptor.getValue().getCode()).isEqualTo(Status.Code.CANCELLED);
     assertThat(statusCaptor.getValue().getCause()).isSameInstanceAs(error);
-    verify(realStream, never()).request(2);
+    InOrder inOrder = inOrder(realStream);
+    inOrder.verify(realStream).cancel(any(Status.class));
+    inOrder.verify(realStream).request(2);
 
     stream.request(3);
     verify(realStream).request(3);
@@ -536,6 +541,43 @@ public class DelayedStreamTest {
         statusCaptor.getValue(), RpcProgress.PROCESSED, new Metadata());
     verify(listener).closed(
         same(statusCaptor.getValue()), any(RpcProgress.class), any(Metadata.class));
+  }
+
+  @Test
+  public void drainPendingCallFails_remainingWriteMessageGoesToCancelledStream() {
+    stream.start(listener);
+    stream.request(1);
+    InputStream message = new ByteArrayInputStream(new byte[] {'a'});
+    stream.writeMessage(message);
+    stream.flush();
+    doThrow(new RuntimeException("fail")).when(realStream).request(1);
+
+    callMeMaybe(stream.setStream(realStream));
+
+    // The stream takes ownership of the InputStream (and closes it), so it must not be dropped
+    InOrder inOrder = inOrder(realStream);
+    inOrder.verify(realStream).cancel(any(Status.class));
+    inOrder.verify(realStream).writeMessage(message);
+    inOrder.verify(realStream).flush();
+  }
+
+  @Test
+  public void drainPendingCallFailsRepeatedly_cancelsOnceAndKeepsDraining() {
+    stream.start(listener);
+    stream.request(1);
+    stream.request(2);
+    stream.request(3);
+    final RuntimeException error1 = new RuntimeException("fail1");
+    doThrow(error1).when(realStream).request(1);
+    doThrow(new RuntimeException("fail2")).when(realStream).request(2);
+
+    // Must not throw
+    callMeMaybe(stream.setStream(realStream));
+
+    ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+    verify(realStream).cancel(statusCaptor.capture());
+    assertThat(statusCaptor.getValue().getCause()).isSameInstanceAs(error1);
+    verify(realStream).request(3);
   }
 
   private void callMeMaybe(Runnable r) {
