@@ -21,6 +21,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.io.BaseEncoding;
+import com.google.protobuf.ByteString;
 import com.google.rpc.Code;
 import io.envoyproxy.envoy.config.core.v3.HeaderValue;
 import io.envoyproxy.envoy.config.core.v3.HeaderValueOption;
@@ -30,10 +32,12 @@ import io.envoyproxy.envoy.service.auth.v3.OkHttpResponse;
 import io.envoyproxy.envoy.type.v3.HttpStatus;
 import io.grpc.Status;
 import io.grpc.xds.internal.extauthz.AuthzResponse.Decision;
+import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
 import io.grpc.xds.internal.headermutations.HeaderMutationDisallowedException;
 import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
 import io.grpc.xds.internal.headermutations.HeaderMutations;
 import io.grpc.xds.internal.headermutations.HeaderValueOption.HeaderAppendAction;
+import java.nio.charset.StandardCharsets;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -214,14 +218,16 @@ public class CheckResponseHandlerTest {
 
   @Test
   public void handleResponse_ok_binaryHeadersPreserved() {
+    byte[] decodedBytes = "test".getBytes(StandardCharsets.UTF_8);
     HeaderValueOption binaryOption =
         HeaderValueOption.newBuilder().setHeader(HeaderValue.newBuilder().setKey("test-bin")
-            .setRawValue(com.google.protobuf.ByteString.copyFromUtf8("test"))).build();
+            .setRawValue(ByteString.copyFromUtf8(BaseEncoding.base64().encode(decodedBytes))))
+            .build();
 
     io.grpc.xds.internal.headermutations.HeaderValueOption expectedBinaryOption =
         io.grpc.xds.internal.headermutations.HeaderValueOption.create(
             io.grpc.xds.internal.grpcservice.HeaderValue.create("test-bin",
-                com.google.protobuf.ByteString.copyFromUtf8("test")),
+                ByteString.copyFrom(decodedBytes)),
             HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD);
 
     CheckResponse checkResponse = CheckResponse.newBuilder()
@@ -250,8 +256,9 @@ public class CheckResponseHandlerTest {
 
     assertThat(authzResponse.decision()).isEqualTo(Decision.DENY);
     assertThat(authzResponse.status().get().getCode()).isEqualTo(Status.INTERNAL.getCode());
-    assertThat(authzResponse.status().get().getDescription())
-        .contains("Header mutation disallowed for gRPC-owned key: host");
+    assertThat(authzResponse.status().get().getDescription()).contains("host");
+    assertThat(authzResponse.status().get().getCause())
+        .isInstanceOf(HeaderValueParseException.class);
   }
 
   @Test
@@ -355,4 +362,27 @@ public class CheckResponseHandlerTest {
         .isEqualTo(HeaderAppendAction.OVERWRITE_IF_EXISTS_OR_ADD);
   }
 
+  @Test
+  public void handleResponse_ok_asciiRawValuePreferredOverValue() {
+    HeaderValueOption option = HeaderValueOption.newBuilder()
+        .setHeader(HeaderValue.newBuilder()
+            .setKey("x-custom")
+            .setValue("legacy-val")
+            .setRawValue(ByteString.copyFromUtf8("raw-val")))
+        .build();
+
+    CheckResponse checkResponse = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(Code.OK_VALUE).build())
+        .setOkResponse(OkHttpResponse.newBuilder().addHeaders(option).build())
+        .build();
+    AuthzResponse authzResponse = responseHandler.handleResponse(checkResponse);
+
+    assertThat(authzResponse.decision()).isEqualTo(Decision.ALLOW);
+    io.grpc.xds.internal.headermutations.HeaderValueOption expected =
+        io.grpc.xds.internal.headermutations.HeaderValueOption.create(
+            io.grpc.xds.internal.grpcservice.HeaderValue.create("x-custom", "raw-val"),
+            HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD);
+    assertThat(authzResponse.requestHeaderMutations())
+        .isEqualTo(HeaderMutations.create(ImmutableList.of(expected), ImmutableList.of()));
+  }
 }

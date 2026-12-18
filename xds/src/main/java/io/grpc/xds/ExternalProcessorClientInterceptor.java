@@ -74,6 +74,7 @@ import io.grpc.xds.internal.extproc.ExtProcStreamState;
 import io.grpc.xds.internal.extproc.KnownLengthInputStream;
 import io.grpc.xds.internal.grpcservice.CachedChannelManager;
 import io.grpc.xds.internal.grpcservice.HeaderValue;
+import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
 import io.grpc.xds.internal.headermutations.HeaderMutationDisallowedException;
 import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
 import io.grpc.xds.internal.headermutations.HeaderMutationRulesConfig;
@@ -1474,7 +1475,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     private void handleImmediateResponse(
         ImmediateResponse immediate, DataPlaneListener<RespT> listener)
-        throws HeaderMutationDisallowedException {
+        throws HeaderMutationDisallowedException, HeaderValueParseException {
       Status status = Status.fromCodeValue(immediate.getGrpcStatus().getStatus());
       if (!immediate.getDetails().isEmpty()) {
         status = status.withDescription(immediate.getDetails());

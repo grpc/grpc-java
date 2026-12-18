@@ -78,6 +78,7 @@ import io.grpc.xds.ExternalProcessorFilter.ExternalProcessorFilterOverrideConfig
 import io.grpc.xds.client.Bootstrapper;
 import io.grpc.xds.client.EnvoyProtoData.Node;
 import io.grpc.xds.internal.grpcservice.CachedChannelManager;
+import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -27962,7 +27963,7 @@ public class ExternalProcessorClientInterceptorTest {
 
     assertThat(callClosedLatch.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(capturedStatus.get().getCode()).isEqualTo(Status.Code.INTERNAL);
-    assertThat(capturedStatus.get().getCause()).isInstanceOf(IllegalArgumentException.class);
+    assertThat(capturedStatus.get().getCause()).isInstanceOf(HeaderValueParseException.class);
 
     channelManager.close();
   }
@@ -28069,7 +28070,7 @@ public class ExternalProcessorClientInterceptorTest {
 
     assertThat(callClosedLatch.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(capturedStatus.get().getCode()).isEqualTo(Status.Code.INTERNAL);
-    assertThat(capturedStatus.get().getCause()).isInstanceOf(IllegalArgumentException.class);
+    assertThat(capturedStatus.get().getCause()).isInstanceOf(HeaderValueParseException.class);
 
     channelManager.close();
   }
@@ -28172,7 +28173,7 @@ public class ExternalProcessorClientInterceptorTest {
 
     assertThat(callClosedLatch.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(capturedStatus.get().getCode()).isEqualTo(Status.Code.INTERNAL);
-    assertThat(capturedStatus.get().getCause()).isInstanceOf(IllegalArgumentException.class);
+    assertThat(capturedStatus.get().getCause()).isInstanceOf(HeaderValueParseException.class);
 
     channelManager.close();
   }
@@ -28280,7 +28281,7 @@ public class ExternalProcessorClientInterceptorTest {
 
     assertThat(callClosedLatch.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(capturedStatus.get().getCode()).isEqualTo(Status.Code.INTERNAL);
-    assertThat(capturedStatus.get().getCause()).isInstanceOf(IllegalArgumentException.class);
+    assertThat(capturedStatus.get().getCause()).isInstanceOf(HeaderValueParseException.class);
 
     channelManager.close();
   }
@@ -28383,7 +28384,7 @@ public class ExternalProcessorClientInterceptorTest {
 
     assertThat(callClosedLatch.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(capturedStatus.get().getCode()).isEqualTo(Status.Code.INTERNAL);
-    assertThat(capturedStatus.get().getCause()).isInstanceOf(IllegalArgumentException.class);
+    assertThat(capturedStatus.get().getCause()).isInstanceOf(HeaderValueParseException.class);
 
     channelManager.close();
   }
@@ -28492,9 +28493,9 @@ public class ExternalProcessorClientInterceptorTest {
     }, new Metadata());
 
     assertThat(callClosedLatch.await(5, TimeUnit.SECONDS)).isTrue();
-    // The call should fail unconditionally due to IllegalArgumentException
+    // The call should fail unconditionally due to HeaderValueParseException
     assertThat(capturedStatus.get().getCode()).isEqualTo(Status.Code.INTERNAL);
-    assertThat(capturedStatus.get().getCause()).isInstanceOf(IllegalArgumentException.class);
+    assertThat(capturedStatus.get().getCause()).isInstanceOf(HeaderValueParseException.class);
 
     channelManager.close();
   }
