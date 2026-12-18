@@ -289,6 +289,14 @@ interface Filter extends Closeable {
      */
     abstract int recursionDepth();
 
+    /**
+     * Registry used by filters that parse nested filter configs (such as {@link CompositeFilter})
+     * to resolve child {@link Provider}s. Populated by {@link XdsListenerResource} and
+     * {@link XdsRouteConfigureResource}; {@code null} when not supplied by the caller.
+     */
+    @Nullable
+    abstract FilterRegistry filterRegistry();
+
     abstract Builder toBuilder();
 
     static Builder builder() {
@@ -302,6 +310,8 @@ interface Filter extends Closeable {
       abstract Builder serverInfo(ServerInfo info);
 
       abstract Builder recursionDepth(int depth);
+
+      abstract Builder filterRegistry(@Nullable FilterRegistry filterRegistry);
 
       abstract FilterConfigParseContext build();
     }

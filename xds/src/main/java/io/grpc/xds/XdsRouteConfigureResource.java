@@ -214,6 +214,7 @@ class XdsRouteConfigureResource extends XdsResourceType<RdsUpdate> {
     Filter.FilterConfigParseContext context = Filter.FilterConfigParseContext.builder()
         .bootstrapInfo(args.getBootstrapInfo())
         .serverInfo(args.getServerInfo())
+        .filterRegistry(filterRegistry)
         .build();
     Map<String, FilterConfig> overrideConfigs = new HashMap<>();
     for (String name : rawFilterConfigMap.keySet()) {

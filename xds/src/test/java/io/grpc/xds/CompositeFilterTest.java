@@ -163,7 +163,7 @@ public class CompositeFilterTest {
 
   private final RecordingFilter.Provider recording = new RecordingFilter.Provider();
   private final FilterRegistry registry = FilterRegistry.newRegistry();
-  private final CompositeFilter.Provider provider = new CompositeFilter.Provider(registry::get);
+  private final CompositeFilter.Provider provider = new CompositeFilter.Provider();
   private final FilterInstances instances = new FilterInstances(registry::get);
   private final ScheduledExecutorService scheduler = new FakeClock().getScheduledExecutorService();
   private final EchoService echoService = new EchoService();
@@ -191,7 +191,7 @@ public class CompositeFilterTest {
     assertThat(provider.isClientFilter()).isTrue();
     assertThat(provider.isServerFilter()).isTrue();
     assertThat(XdsListenerResource.isTerminalFilter(
-        parseComposite(provider, compositeAnyRunning(skip())))).isFalse();
+        parseComposite(registry, compositeAnyRunning(skip())))).isFalse();
   }
 
   @Test
@@ -319,11 +319,11 @@ public class CompositeFilterTest {
       List<String> expected = (List<String>) c[3];
       assertWithMessage("%s", c[0]).that(actual).containsExactlyElementsIn(expected);
     }
-    assertThat(parseComposite(provider, compositeAny(null)).matcher).isNull();
+    assertThat(parseComposite(registry, compositeAny(null)).matcher).isNull();
     // A TypedStruct child reaches its filter's parser as the unwrapped Struct.
     for (Any typedStructCase : Arrays.asList(udpaTypedStructCase, xdsTypedStructCase)) {
       NamedFilterConfig nestedConfig = Iterables.getOnlyElement(
-          parseComposite(provider, typedStructCase).nestedFilterConfigs());
+          parseComposite(registry, typedStructCase).nestedFilterConfigs());
       assertThat(((RecordingFilter.Config) nestedConfig.filterConfig).label)
           .isEqualTo(struct.toString());
     }
@@ -485,8 +485,9 @@ public class CompositeFilterTest {
   public void recursionAndMatcherDepthLimits() {
     Any config = compositeAnyRunning(execute("c", recordingAny("c")));
     Any override = perRouteAnyRunning(execute("c", recordingAny("c")));
-    FilterConfigParseContext depth7 = parseContext().toBuilder().recursionDepth(7).build();
-    FilterConfigParseContext depth8 = parseContext().toBuilder().recursionDepth(8).build();
+    FilterConfigParseContext context = parseContext(registry);
+    FilterConfigParseContext depth7 = context.toBuilder().recursionDepth(7).build();
+    FilterConfigParseContext depth8 = context.toBuilder().recursionDepth(8).build();
     assertThat(provider.parseFilterConfig(config, depth7).errorDetail).isNull();
     assertThat(provider.parseFilterConfigOverride(override, depth7).errorDetail).isNull();
     assertThat(provider.parseFilterConfig(config, depth8).errorDetail)
@@ -495,9 +496,9 @@ public class CompositeFilterTest {
         .isEqualTo("Maximum recursion depth of 8 exceeded");
 
     // A103: eight composites nested in one another parse; a ninth exceeds the bound.
-    assertThat(provider.parseFilterConfig(nestedComposites(8), parseContext()).errorDetail)
+    assertThat(provider.parseFilterConfig(nestedComposites(8), context).errorDetail)
         .isNull();
-    assertThat(provider.parseFilterConfig(nestedComposites(9), parseContext()).errorDetail)
+    assertThat(provider.parseFilterConfig(nestedComposites(9), context).errorDetail)
         .contains("Maximum recursion depth of 8 exceeded");
 
     // A106: matcher nesting deeper than 16 is rejected before any nested filter is parsed; 16 is
@@ -506,31 +507,63 @@ public class CompositeFilterTest {
     for (int i = 0; i < 16; i++) {
       deep = matcherFallingThroughTo(nested(deep));
     }
-    assertThat(provider.parseFilterConfig(compositeAny(deep), parseContext()).errorDetail)
+    assertThat(provider.parseFilterConfig(compositeAny(deep), context).errorDetail)
         .isNull();
+    Matcher siblingBeforeTooDeep = matcherList(
+        headerMatcher("x-early", "v", execute("early", recordingAny("early"))),
+        headerMatcher("x-deep", "v", nested(deep)));
     deep = matcherFallingThroughTo(nested(deep));
     int parsedBefore = recording.parseCount.get();
     ConfigOrError<CompositeFilterConfig> result =
-        provider.parseFilterConfig(compositeAny(deep), parseContext());
+        provider.parseFilterConfig(compositeAny(deep), context);
     assertThat(result.errorDetail).contains("Matcher tree depth exceeds limit of 16");
     assertThat(recording.parseCount.get()).isEqualTo(parsedBefore);
+    ConfigOrError<CompositeFilterConfig> siblingResult =
+        provider.parseFilterConfig(compositeAny(siblingBeforeTooDeep), context);
+    assertThat(siblingResult.errorDetail).contains("Matcher tree depth exceeds limit of 16");
+    assertThat(recording.parseCount.get()).isEqualTo(parsedBefore);
+  }
+
+  @Test
+  public void parse_missingFilterRegistry_failsFastOnlyWhenResolvingChild() {
+    FilterConfigParseContext noRegistry = parseContext();
+    // FaultFilter is in FilterRegistry.getDefaultRegistry(); parsing must still fail fast instead
+    // of falling back to the default registry or returning ConfigOrError.
+    Matcher.OnMatch executeFault = execute("fault", faultAbort(Status.Code.ABORTED));
+    NullPointerException topLevel = assertThrows(NullPointerException.class,
+        () -> provider.parseFilterConfig(compositeAnyRunning(executeFault), noRegistry));
+    assertThat(topLevel).hasMessageThat().contains("FilterConfigParseContext.filterRegistry()");
+    NullPointerException override = assertThrows(NullPointerException.class,
+        () -> provider.parseFilterConfigOverride(perRouteAnyRunning(executeFault), noRegistry));
+    assertThat(override).hasMessageThat().contains("FilterConfigParseContext.filterRegistry()");
+
+    // Configs that never resolve a child filter succeed without a filterRegistry.
+    assertThat(provider.parseFilterConfig(compositeAny(null), noRegistry).errorDetail).isNull();
+    assertThat(provider.parseFilterConfig(compositeAnyRunning(skip()), noRegistry).errorDetail)
+        .isNull();
+    assertThat(
+        provider.parseFilterConfigOverride(perRouteAnyRunning(skip()), noRegistry).errorDetail)
+        .isNull();
+    assertThat(
+        provider.parseFilterConfig(compositeAnyRunning(executeChain()), noRegistry).errorDetail)
+        .isNull();
   }
 
   @Test
   public void configEqualityIsByValue() {
     Any a = compositeAnyRunning(execute("a", recordingAny("a")));
-    CompositeFilterConfig a1 = parseComposite(provider, a);
-    CompositeFilterConfig a2 = parseComposite(provider, a);
-    CompositeFilterConfig b = parseComposite(provider,
+    CompositeFilterConfig a1 = parseComposite(registry, a);
+    CompositeFilterConfig a2 = parseComposite(registry, a);
+    CompositeFilterConfig b = parseComposite(registry,
         compositeAnyRunning(execute("b", recordingAny("b"))));
-    CompositeFilterConfig passthrough = parseComposite(provider, compositeAny(null));
+    CompositeFilterConfig passthrough = parseComposite(registry, compositeAny(null));
 
     assertThat(a1).isNotSameInstanceAs(a2);
     assertThat(a1).isEqualTo(a2);
     assertThat(a1.hashCode()).isEqualTo(a2.hashCode());
     assertThat(a1).isNotEqualTo(b);
     assertThat(a1).isNotEqualTo(passthrough);
-    assertThat(passthrough).isEqualTo(parseComposite(provider, compositeAny(null)));
+    assertThat(passthrough).isEqualTo(parseComposite(registry, compositeAny(null)));
   }
 
   @Test
@@ -573,8 +606,8 @@ public class CompositeFilterTest {
   public void nestedFilters_lookedUpByNameAndType_builtPerConfigWithoutOverride() {
     CompositeFilter composite = instances.newComposite("composite");
     CompositeFilterConfig topLevel =
-        parseComposite(provider, compositeAnyRunning(execute("a", recordingAny("top"))));
-    CompositeFilterConfig routeOverride = parseCompositeOverride(provider, perRouteAnyRunning(
+        parseComposite(registry, compositeAnyRunning(execute("a", recordingAny("top"))));
+    CompositeFilterConfig routeOverride = parseCompositeOverride(registry, perRouteAnyRunning(
         executeChain(child("a", recordingAny("o1")), child("b", recordingAny("o2")))));
     FilterConfig foreignOverride = () -> "type.googleapis.com/some.other.Filter";
     instances.createNested(topLevel);
@@ -614,15 +647,15 @@ public class CompositeFilterTest {
     try (PropertyScope unused =
         withSystemProperty("GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_CLIENT", "true")) {
       CompositeFilter composite = instances.newComposite("composite");
-      CompositeFilterConfig topLevel = parseComposite(provider, compositeAny(matcherList(
+      CompositeFilterConfig topLevel = parseComposite(registry, compositeAny(matcherList(
           headerMatcher("x", "read", execute("request_reader", extProc(true, false))),
           headerMatcher("x", "skip", skip()))));
       FilterConfig foreignOverride = () -> "type.googleapis.com/some.other.Filter";
-      CompositeFilterConfig nestedComposite = parseComposite(provider, compositeAnyRunning(
+      CompositeFilterConfig nestedComposite = parseComposite(registry, compositeAnyRunning(
           execute("inner", compositeAnyRunning(execute("nested_reader", extProc(false, true))))));
-      CompositeFilterConfig clientUnsupported = parseComposite(provider, compositeAnyRunning(
+      CompositeFilterConfig clientUnsupported = parseComposite(registry, compositeAnyRunning(
           executeChain(child("reader", extProc(true, true)), child("rbac", denyAllRbac()))));
-      CompositeFilterConfig passthrough = parseComposite(provider, compositeAny(null));
+      CompositeFilterConfig passthrough = parseComposite(registry, compositeAny(null));
       instances.createNested(topLevel);
       instances.createNested(nestedComposite);
       instances.createNested(clientUnsupported);
@@ -683,7 +716,7 @@ public class CompositeFilterTest {
     });
     try (PropertyScope unused =
         withSystemProperty("GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_CLIENT", "true")) {
-      CompositeFilterConfig brokenClientChain = parseComposite(provider, compositeAnyRunning(
+      CompositeFilterConfig brokenClientChain = parseComposite(registry, compositeAnyRunning(
           executeChain(child("ext_proc", extProc(true, false)), child("rbac", denyAllRbac()))));
       instances.createNested(brokenClientChain);
       ClientInterceptor client = instances.newComposite("composite")
@@ -696,7 +729,7 @@ public class CompositeFilterTest {
 
     // Server: [recording, fault]. Fault is client-only, so the shared recording instance must
     // not be built with this chain's config.
-    CompositeFilterConfig brokenServerChain = parseComposite(provider, compositeAnyRunning(
+    CompositeFilterConfig brokenServerChain = parseComposite(registry, compositeAnyRunning(
         executeChain(child("shared", recordingAny("broken-chain")),
             child("fault", faultAbort(Status.Code.ABORTED)))));
     instances.createNested(brokenServerChain);
@@ -716,7 +749,7 @@ public class CompositeFilterTest {
   @Test
   public void streamingRpc_matchedOnceAtStart_bothSides_nullChildPassesThrough() throws Exception {
     // A composite without a matcher builds no interceptor on either side.
-    CompositeFilterConfig passthrough = parseComposite(provider, compositeAny(null));
+    CompositeFilterConfig passthrough = parseComposite(registry, compositeAny(null));
     assertThat(instances.newComposite("composite").buildClientInterceptor(
         passthrough, null, scheduler)).isNull();
     assertThat(instances.newComposite("composite").buildServerInterceptor(passthrough, null))
@@ -728,7 +761,7 @@ public class CompositeFilterTest {
         headerMatcher(ROUTE_KEY.name(), "mixed", executeChain(
             child("null", recordingAny("null")), child("rec2", recordingAny("mixed"))))));
     CompositeFilter composite = instances.newComposite("composite");
-    CompositeFilterConfig parsed = parseComposite(provider, config);
+    CompositeFilterConfig parsed = parseComposite(registry, config);
     instances.createNested(parsed);
     ManagedChannel channel = inProcessChannel(
         composite.buildServerInterceptor(parsed, null),
@@ -759,6 +792,122 @@ public class CompositeFilterTest {
   }
 
   @Test
+  public void exactMatchTree_nestedMatcherMisses_executesOnNoMatch_clientAndServer() {
+    Any config = compositeAny(headerTree(
+        ROUTE_KEY.name(),
+        false,
+        ImmutableMap.of(
+            "nested", nested(matcherList(
+                headerMatcher("x-sub", "hit", execute("nested", recordingAny("nested")))))),
+        execute("fallback", recordingAny("fallback"))));
+    CompositeFilter composite = instances.newComposite("composite");
+    CompositeFilterConfig parsed = parseComposite(registry, config);
+    instances.createNested(parsed);
+
+    ManagedChannel clientOnly =
+        inProcessChannel(null, composite.buildClientInterceptor(parsed, null, scheduler));
+    ManagedChannel serverOnly =
+        inProcessChannel(composite.buildServerInterceptor(parsed, null));
+
+    RecordingFilter nestedFilter = findRecordingFilter("nested");
+    RecordingFilter fallbackFilter = findRecordingFilter("fallback");
+
+    // Client and server: key matches "nested", nested matcher misses -> runs on_no_match.
+    Metadata missNested = headers(ROUTE_KEY.name(), "nested", "x-sub", "miss");
+    assertThat(unaryStatus(clientOnly, missNested).getCode()).isEqualTo(Status.Code.OK);
+    assertThat(unaryStatus(serverOnly, missNested).getCode()).isEqualTo(Status.Code.OK);
+    assertThat(echoService.calls.get()).isEqualTo(2);
+    assertThat(nestedFilter.clientRpcs.get()).isEqualTo(0);
+    assertThat(nestedFilter.serverRpcs.get()).isEqualTo(0);
+    assertThat(fallbackFilter.clientRpcs.get()).isEqualTo(1);
+    assertThat(fallbackFilter.serverRpcs.get()).isEqualTo(1);
+
+    // Sanity check: when nested matcher hits, nested filter runs on both sides.
+    Metadata hitNested = headers(ROUTE_KEY.name(), "nested", "x-sub", "hit");
+    assertThat(unaryStatus(clientOnly, hitNested).getCode()).isEqualTo(Status.Code.OK);
+    assertThat(unaryStatus(serverOnly, hitNested).getCode()).isEqualTo(Status.Code.OK);
+    assertThat(echoService.calls.get()).isEqualTo(4);
+    assertThat(nestedFilter.clientRpcs.get()).isEqualTo(1);
+    assertThat(nestedFilter.serverRpcs.get()).isEqualTo(1);
+    assertThat(fallbackFilter.clientRpcs.get()).isEqualTo(1);
+    assertThat(fallbackFilter.serverRpcs.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void prefixMatchTree_nestedMatcherMisses_fallsBackToShorterOrOnNoMatch_clientAndServer() {
+    Any config = compositeAny(headerTree(
+        ROUTE_KEY.name(),
+        true,
+        ImmutableMap.of(
+            "/api/v1", nested(matcherList(
+                headerMatcher("x-v1", "hit", execute("v1", recordingAny("v1"))))),
+            "/api", nested(matcherList(
+                headerMatcher("x-api", "hit", execute("api", recordingAny("api")))))),
+        execute("fallback", recordingAny("fallback"))));
+    CompositeFilter composite = instances.newComposite("composite");
+    CompositeFilterConfig parsed = parseComposite(registry, config);
+    instances.createNested(parsed);
+
+    ManagedChannel clientOnly =
+        inProcessChannel(null, composite.buildClientInterceptor(parsed, null, scheduler));
+    ManagedChannel serverOnly =
+        inProcessChannel(composite.buildServerInterceptor(parsed, null));
+
+    RecordingFilter v1Filter = findRecordingFilter("v1");
+    RecordingFilter apiFilter = findRecordingFilter("api");
+    RecordingFilter fallbackFilter = findRecordingFilter("fallback");
+
+    // 1. Longest prefix (/api/v1) nested matcher misses -> falls back to shorter prefix (/api).
+    Metadata toShorter = headers(ROUTE_KEY.name(), "/api/v1/users", "x-v1", "miss", "x-api", "hit");
+    assertThat(unaryStatus(clientOnly, toShorter).getCode()).isEqualTo(Status.Code.OK);
+    assertThat(unaryStatus(serverOnly, toShorter).getCode()).isEqualTo(Status.Code.OK);
+    assertThat(echoService.calls.get()).isEqualTo(2);
+    assertThat(v1Filter.clientRpcs.get()).isEqualTo(0);
+    assertThat(v1Filter.serverRpcs.get()).isEqualTo(0);
+    assertThat(apiFilter.clientRpcs.get()).isEqualTo(1);
+    assertThat(apiFilter.serverRpcs.get()).isEqualTo(1);
+    assertThat(fallbackFilter.clientRpcs.get()).isEqualTo(0);
+    assertThat(fallbackFilter.serverRpcs.get()).isEqualTo(0);
+
+    // 2. All matching prefixes' nested matchers miss -> falls back to outer on_no_match.
+    Metadata toFallback =
+        headers(ROUTE_KEY.name(), "/api/v1/users", "x-v1", "miss", "x-api", "miss");
+    assertThat(unaryStatus(clientOnly, toFallback).getCode()).isEqualTo(Status.Code.OK);
+    assertThat(unaryStatus(serverOnly, toFallback).getCode()).isEqualTo(Status.Code.OK);
+    assertThat(echoService.calls.get()).isEqualTo(4);
+    assertThat(v1Filter.clientRpcs.get()).isEqualTo(0);
+    assertThat(v1Filter.serverRpcs.get()).isEqualTo(0);
+    assertThat(apiFilter.clientRpcs.get()).isEqualTo(1);
+    assertThat(apiFilter.serverRpcs.get()).isEqualTo(1);
+    assertThat(fallbackFilter.clientRpcs.get()).isEqualTo(1);
+    assertThat(fallbackFilter.serverRpcs.get()).isEqualTo(1);
+
+    // 3. Sanity check: when longest prefix (/api/v1) nested matcher hits, v1 filter runs.
+    Metadata toLongest = headers(ROUTE_KEY.name(), "/api/v1/users", "x-v1", "hit", "x-api", "hit");
+    assertThat(unaryStatus(clientOnly, toLongest).getCode()).isEqualTo(Status.Code.OK);
+    assertThat(unaryStatus(serverOnly, toLongest).getCode()).isEqualTo(Status.Code.OK);
+    assertThat(echoService.calls.get()).isEqualTo(6);
+    assertThat(v1Filter.clientRpcs.get()).isEqualTo(1);
+    assertThat(v1Filter.serverRpcs.get()).isEqualTo(1);
+    assertThat(apiFilter.clientRpcs.get()).isEqualTo(1);
+    assertThat(apiFilter.serverRpcs.get()).isEqualTo(1);
+    assertThat(fallbackFilter.clientRpcs.get()).isEqualTo(1);
+    assertThat(fallbackFilter.serverRpcs.get()).isEqualTo(1);
+  }
+
+  private RecordingFilter findRecordingFilter(String label) {
+    for (RecordingFilter filter : recording.instances) {
+      for (String build : filter.builds) {
+        if (build.startsWith("client " + label + " ")
+            || build.startsWith("server " + label + " ")) {
+          return filter;
+        }
+      }
+    }
+    throw new AssertionError("RecordingFilter not found for label: " + label);
+  }
+
+  @Test
   public void matchContext_hostPathAndMethod() {
     // Client: CallOptions authority takes precedence over the channel's.
     ClientInterceptor callHost = clientInterceptor(compositeAny(matcherList(
@@ -774,7 +923,7 @@ public class CompositeFilterTest {
 
     // Server: host is the call's authority; path is "/" + full method name; method is POST.
     ServerInterceptor server = instances.newComposite("composite").buildServerInterceptor(
-        parseComposite(provider, compositeAny(matcherList(celMatcher(
+        parseComposite(registry, compositeAny(matcherList(celMatcher(
             "request.host == 'channel-host' && request.method == 'POST'"
                 + " && request.path == '/" + unaryMethod().getFullMethodName() + "'",
             skip())))), null);
@@ -789,7 +938,7 @@ public class CompositeFilterTest {
     assertThat(otherPath.getStatus().getDescription())
         .isEqualTo("no match found in composite filter");
     ServerInterceptor otherHost = instances.newComposite("composite").buildServerInterceptor(
-        parseComposite(provider, compositeAny(matcherList(
+        parseComposite(registry, compositeAny(matcherList(
             celMatcher("request.host == 'other-host'", skip())))), null);
     Status otherHostStatus = unaryStatus(inProcessChannel(otherHost), new Metadata());
     assertThat(otherHostStatus.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
@@ -1024,8 +1173,8 @@ public class CompositeFilterTest {
 
   private ConfigOrError<CompositeFilterConfig> parse(Message input, boolean override) {
     return override
-        ? provider.parseFilterConfigOverride(input, parseContext())
-        : provider.parseFilterConfig(input, parseContext());
+        ? provider.parseFilterConfigOverride(input, parseContext(registry))
+        : provider.parseFilterConfig(input, parseContext(registry));
   }
 
   private static List<String> keys(String... recordingNames) {
@@ -1103,7 +1252,7 @@ public class CompositeFilterTest {
   }
 
   private ClientInterceptor clientInterceptor(Any compositeConfig) {
-    CompositeFilterConfig config = parseComposite(provider, compositeConfig);
+    CompositeFilterConfig config = parseComposite(registry, compositeConfig);
     instances.createNested(config);
     return instances.newComposite("composite").buildClientInterceptor(config, null, scheduler);
   }

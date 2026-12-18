@@ -27,6 +27,7 @@ import io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -258,6 +259,70 @@ public class UnifiedMatcherValidationTest {
     } catch (IllegalArgumentException e) {
       assertThat(e).hasMessageThat().contains("exceeds limit");
     }
+  }
+
+  @Test
+  public void recursionLimit_boundaryAndRejectsBeforeParsingEarlierSibling() {
+    TypedExtensionConfig headerInput = TypedExtensionConfig.newBuilder()
+        .setTypedConfig(Any.pack(
+            HttpRequestHeaderMatchInput.newBuilder().setHeaderName("k").build()))
+        .build();
+    Matcher.MatcherList.Predicate predicate = Matcher.MatcherList.Predicate.newBuilder()
+        .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
+            .setInput(headerInput)
+            .setValueMatch(com.github.xds.type.matcher.v3.StringMatcher
+                .newBuilder().setExact("exact")))
+        .build();
+    Matcher depth16 = Matcher.newBuilder()
+        .setOnNoMatch(Matcher.OnMatch.newBuilder()
+            .setAction(TypedExtensionConfig.newBuilder().setName("leaf")))
+        .build();
+    for (int i = 0; i < 16; i++) {
+      depth16 = Matcher.newBuilder()
+          .setMatcherList(Matcher.MatcherList.newBuilder()
+              .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                  .setPredicate(predicate)
+                  .setOnMatch(Matcher.OnMatch.newBuilder().setMatcher(depth16))))
+          .build();
+    }
+    // Depth 16 succeeds.
+    assertThat(UnifiedMatcher.fromProto(depth16)).isNotNull();
+
+    // Depth 17 throws exact message.
+    Matcher depth17 = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                .setPredicate(predicate)
+                .setOnMatch(Matcher.OnMatch.newBuilder().setMatcher(depth16))))
+        .build();
+    IllegalArgumentException depth17Error = assertThrows(
+        IllegalArgumentException.class, () -> UnifiedMatcher.fromProto(depth17));
+    assertThat(depth17Error).hasMessageThat().isEqualTo("Matcher tree depth exceeds limit of 16");
+
+    // Rule 0 has an action and rule 1 nests 17 levels deep: depth check must fail before
+    // actionParser is invoked on rule 0.
+    Matcher siblingBeforeTooDeep = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                .setPredicate(predicate)
+                .setOnMatch(Matcher.OnMatch.newBuilder()
+                    .setAction(TypedExtensionConfig.newBuilder().setName("early"))))
+            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                .setPredicate(predicate)
+                .setOnMatch(Matcher.OnMatch.newBuilder().setMatcher(depth16))))
+        .build();
+    AtomicInteger parseCalls = new AtomicInteger();
+    IllegalArgumentException siblingError = assertThrows(IllegalArgumentException.class, () ->
+        UnifiedMatcher.fromProto(
+            siblingBeforeTooDeep,
+            /* allowKeepMatching= */ true,
+            /* allowEmptyMatcher= */ true,
+            action -> {
+              parseCalls.incrementAndGet();
+              return action;
+            }));
+    assertThat(siblingError).hasMessageThat().isEqualTo("Matcher tree depth exceeds limit of 16");
+    assertThat(parseCalls.get()).isEqualTo(0);
   }
 
   @Test

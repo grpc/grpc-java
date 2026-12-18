@@ -127,14 +127,13 @@ final class MatcherTree<A> extends UnifiedMatcher<A> {
     OnMatch<A> match = exactMatchMap.get(value);
     if (match != null) {
       MatchResult<A> result = match.evaluate(context);
-
-      List<A> accumulated = new ArrayList<>(result.actions);
-
-      if (result.matched && !match.keepMatching) {
-        return MatchResult.create(accumulated);
+      if (result.matched) {
+        return result;
       }
-
-      return MatchResult.noMatch(accumulated);
+      if (onNoMatch == null) {
+        return result;
+      }
+      return evaluateOnNoMatch(context, new ArrayList<>(result.actions));
     }
     return onNoMatch != null ? onNoMatch.evaluate(context) : MatchResult.noMatch();
   }
@@ -152,12 +151,23 @@ final class MatcherTree<A> extends UnifiedMatcher<A> {
       MatchResult<A> result = onMatch.evaluate(context);
       accumulatedActions.addAll(result.actions);
 
-      if (result.matched && !onMatch.keepMatching) {
+      if (result.matched) {
         return MatchResult.create(accumulatedActions);
       }
     }
 
-    return MatchResult.noMatch(accumulatedActions);
+    return evaluateOnNoMatch(context, accumulatedActions);
+  }
+
+  private MatchResult<A> evaluateOnNoMatch(MatchContext context, List<A> accumulated) {
+    if (onNoMatch != null) {
+      MatchResult<A> noMatchResult = onNoMatch.evaluate(context);
+      accumulated.addAll(noMatchResult.actions);
+      if (noMatchResult.matched) {
+        return MatchResult.create(accumulated);
+      }
+    }
+    return MatchResult.noMatch(accumulated);
   }
 
   private static final class PrefixTrie<A> {

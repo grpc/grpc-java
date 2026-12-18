@@ -57,9 +57,7 @@ final class MatcherList<A> extends UnifiedMatcher<A> {
         accumulated.addAll(result.actions);
 
         if (result.matched) {
-          if (!matcher.onMatch.keepMatching) {
-            return MatchResult.create(accumulated);
-          }
+          return MatchResult.create(accumulated);
         }
       }
     }

@@ -18,6 +18,7 @@ package io.grpc.xds.internal.matcher;
 
 import com.github.xds.core.v3.TypedExtensionConfig;
 import com.github.xds.type.matcher.v3.Matcher;
+import com.google.common.annotations.VisibleForTesting;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import javax.annotation.Nullable;
@@ -27,7 +28,10 @@ import javax.annotation.Nullable;
  */
 public abstract class UnifiedMatcher<A> {
 
-  static final int MAX_RECURSION_DEPTH = 16;
+  private static final int MAX_RECURSION_DEPTH = 16;
+
+  @VisibleForTesting
+  protected UnifiedMatcher() {}
 
   public abstract MatchResult<A> match(MatchContext context);
 
@@ -122,7 +126,7 @@ public abstract class UnifiedMatcher<A> {
       checkRecursionDepth(proto.getOnNoMatch().getMatcher(), currentDepth + 1);
     }
   }
-  
+
   private static final class NoOpMatcher<A> extends UnifiedMatcher<A> {
     @Nullable
     private final OnMatch<A> onNoMatch;

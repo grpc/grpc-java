@@ -68,6 +68,8 @@ import org.junit.rules.ExternalResource;
  */
 final class CompositeFilterTestHelpers {
   static final String COMPOSITE_FLAG = "GRPC_EXPERIMENTAL_XDS_COMPOSITE_FILTER";
+  private static final CompositeFilter.Provider COMPOSITE_PROVIDER =
+      new CompositeFilter.Provider();
   private static final CelCompiler CEL_COMPILER = CelCompilerFactory.standardCelCompilerBuilder()
       .addVar("request", SimpleType.DYN)
       .build();
@@ -108,6 +110,10 @@ final class CompositeFilterTestHelpers {
   }
 
   static FilterConfigParseContext parseContext() {
+    return parseContext(null);
+  }
+
+  static FilterConfigParseContext parseContext(@Nullable FilterRegistry filterRegistry) {
     return FilterConfigParseContext.builder()
         .bootstrapInfo(Bootstrapper.BootstrapInfo.builder()
             .servers(Collections.singletonList(
@@ -116,6 +122,7 @@ final class CompositeFilterTestHelpers {
             .build())
         .serverInfo(Bootstrapper.ServerInfo.create(
             "test_target", Collections.emptyMap(), false, true, false, false))
+        .filterRegistry(filterRegistry)
         .build();
   }
 
@@ -427,17 +434,17 @@ final class CompositeFilterTestHelpers {
   // --- Parsing ---
 
   static CompositeFilter.CompositeFilterConfig parseComposite(
-      CompositeFilter.Provider provider, Any config) {
+      FilterRegistry filterRegistry, Any config) {
     ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
-        provider.parseFilterConfig(config, parseContext());
+        COMPOSITE_PROVIDER.parseFilterConfig(config, parseContext(filterRegistry));
     assertWithMessage("parse error").that(result.errorDetail).isNull();
     return result.config;
   }
 
   static CompositeFilter.CompositeFilterConfig parseCompositeOverride(
-      CompositeFilter.Provider provider, Any config) {
+      FilterRegistry filterRegistry, Any config) {
     ConfigOrError<CompositeFilter.CompositeFilterConfig> result =
-        provider.parseFilterConfigOverride(config, parseContext());
+        COMPOSITE_PROVIDER.parseFilterConfigOverride(config, parseContext(filterRegistry));
     assertWithMessage("parse error").that(result.errorDetail).isNull();
     return result.config;
   }

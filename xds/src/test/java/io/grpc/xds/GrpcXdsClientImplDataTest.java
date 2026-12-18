@@ -1824,6 +1824,48 @@ public class GrpcXdsClientImplDataTest {
   }
 
   @Test
+  public void parseCompositeFilter_usesProvidedFilterRegistry() {
+    String customTypeUrl = "type.googleapis.com/grpc.test.CustomCompositeChild";
+    assertThat(FilterRegistry.getDefaultRegistry().get(customTypeUrl)).isNull();
+    assertThat(FilterRegistry.getDefaultRegistry().get(FaultFilter.TYPE_URL)).isNotNull();
+    FilterRegistry customRegistry = FilterRegistry.newRegistry()
+        .register(new CompositeFilter.Provider(), new StatefulFilter.Provider(customTypeUrl));
+    Any customChild = Any.newBuilder().setTypeUrl(customTypeUrl).build();
+    Any faultChild = Any.pack(HTTPFault.getDefaultInstance());
+    String expectedMissingFault = "Invalid filter config for HttpFilter [composite]: "
+        + "Failed to create matcher: Action filter not found: " + FaultFilter.TYPE_URL;
+
+    try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, "true")) {
+      StructOrError<FilterConfig> topLevel = XdsListenerResource.parseHttpFilter(
+          HttpFilter.newBuilder().setName("composite")
+              .setTypedConfig(compositeAnyRunning(execute("custom", customChild))).build(),
+          customRegistry, true, getXdsResourceTypeArgs(true));
+      assertThat(topLevel.getErrorDetail()).isNull();
+      assertThat(Iterables.getOnlyElement(topLevel.getStruct().nestedFilterConfigs())
+          .filterStateKey()).isEqualTo("custom_" + customTypeUrl);
+
+      StructOrError<Map<String, FilterConfig>> override =
+          XdsRouteConfigureResource.parseOverrideFilterConfigs(
+              ImmutableMap.of("composite", perRouteAnyRunning(execute("custom", customChild))),
+              customRegistry, getXdsResourceTypeArgs(true));
+      assertThat(override.getErrorDetail()).isNull();
+      assertThat(Iterables.getOnlyElement(
+          override.getStruct().get("composite").nestedFilterConfigs()).filterStateKey())
+          .isEqualTo("custom_" + customTypeUrl);
+
+      assertThat(XdsListenerResource.parseHttpFilter(
+          HttpFilter.newBuilder().setName("composite")
+              .setTypedConfig(compositeAnyRunning(execute("fault", faultChild))).build(),
+          customRegistry, true, getXdsResourceTypeArgs(true)).getErrorDetail())
+          .isEqualTo(expectedMissingFault);
+      assertThat(XdsRouteConfigureResource.parseOverrideFilterConfigs(
+          ImmutableMap.of("composite", perRouteAnyRunning(execute("fault", faultChild))),
+          customRegistry, getXdsResourceTypeArgs(true)).getErrorDetail())
+          .isEqualTo(expectedMissingFault);
+    }
+  }
+
+  @Test
   public void parseHttpConnectionManager_xffNumTrustedHopsUnsupported()
       throws ResourceInvalidException {
     @SuppressWarnings("deprecation")

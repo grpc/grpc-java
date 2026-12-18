@@ -21,6 +21,7 @@ import static com.google.common.truth.Truth.assertThat;
 import com.github.xds.core.v3.TypedExtensionConfig;
 import com.github.xds.type.matcher.v3.HttpAttributesCelMatchInput;
 import com.github.xds.type.matcher.v3.Matcher;
+import com.github.xds.type.matcher.v3.StringMatcher;
 import com.google.protobuf.Any;
 import io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput;
 import io.grpc.Metadata;
@@ -134,7 +135,7 @@ public class MatcherTreeTest {
   }
 
   @Test
-  public void matcherTree_prefixFoundButNestedFailed_returnNoMatch_notOnNoMatch() {
+  public void matcherTree_prefixFoundButNestedFailed_fallsBackToOnNoMatch() {
     Matcher.MatcherTree nestedProto = Matcher.MatcherTree.newBuilder()
         .setInput(TypedExtensionConfig.newBuilder().setTypedConfig(
              Any.pack(HttpRequestHeaderMatchInput.newBuilder()
@@ -153,14 +154,14 @@ public class MatcherTreeTest {
                 .setMatcher(Matcher.newBuilder().setMatcherTree(nestedProto))
                 .build()))
         .build();
-    
+
     Matcher.OnMatch onNoMatch = Matcher.OnMatch.newBuilder()
-        .setAction(TypedExtensionConfig.newBuilder().setName("should-not-be-called"))
+        .setAction(TypedExtensionConfig.newBuilder().setName("fallback"))
         .build();
-        
+
     MatcherTree<TypedExtensionConfig> tree =
         new MatcherTree<>(proto, onNoMatch, true, true, Function.identity());
-    
+
     Metadata metadata = new Metadata();
     metadata.put(Metadata.Key.of("path", Metadata.ASCII_STRING_MARSHALLER),
         "/prefix/foo");
@@ -168,11 +169,12 @@ public class MatcherTreeTest {
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(metadata)
         .build();
-    
+
     MatchResult<TypedExtensionConfig> result = tree.match(context);
-    
-    assertThat(result.matched).isFalse();
-    assertThat(result.actions).isEmpty();
+
+    assertThat(result.matched).isTrue();
+    assertThat(result.actions).hasSize(1);
+    assertThat(result.actions.get(0).getName()).isEqualTo("fallback");
   }
 
   @Test
@@ -325,9 +327,10 @@ public class MatcherTreeTest {
         .build();
 
     MatchResult<TypedExtensionConfig> result = matcher.match(context);
-    assertThat(result.matched).isFalse();
-    assertThat(result.actions).hasSize(1);
+    assertThat(result.matched).isTrue();
+    assertThat(result.actions).hasSize(2);
     assertThat(result.actions.get(0).getName()).isEqualTo("A1");
+    assertThat(result.actions.get(1).getName()).isEqualTo("A2");
   }
 
   @Test
@@ -474,17 +477,18 @@ public class MatcherTreeTest {
         .build();
 
     MatchResult<TypedExtensionConfig> result = matcher.match(context);
-    assertThat(result.matched).isFalse();
-    assertThat(result.actions).hasSize(1);
+    assertThat(result.matched).isTrue();
+    assertThat(result.actions).hasSize(2);
     assertThat(result.actions.get(0).getName()).isEqualTo("A1");
+    assertThat(result.actions.get(1).getName()).isEqualTo("A2");
   }
 
   @Test
   public void matcherTree_exactMatch_keepMatching_nestedMatcher_fails() {
-    // Exact match "val" -> Nested Matcher (always fails), keepMatching=true
-    // Nested no-match aborts the match; 
-    // keepMatching does not trigger onNoMatch fallback here.
-    
+    // Exact match "val" -> Nested Matcher (fails), keepMatching=true.
+    // Because the nested matcher does not match, the entry is considered not to have matched and
+    // falls back to onNoMatch ("A2").
+
     Matcher.MatcherTree nestedProto = Matcher.MatcherTree.newBuilder()
         .setInput(TypedExtensionConfig.newBuilder().setTypedConfig(
              Any.pack(HttpRequestHeaderMatchInput.newBuilder()
@@ -516,9 +520,9 @@ public class MatcherTreeTest {
         .build();
 
     MatchResult<TypedExtensionConfig> result = matcher.match(context);
-    assertThat(result.matched).isFalse();
-    // nested matcher failed, so it should abort unconditionally, keepMatching=true is ignored.
-    assertThat(result.actions).isEmpty();
+    assertThat(result.matched).isTrue();
+    assertThat(result.actions).hasSize(1);
+    assertThat(result.actions.get(0).getName()).isEqualTo("A2");
   }
 
   @Test
@@ -548,6 +552,340 @@ public class MatcherTreeTest {
     assertThat(result.matched).isFalse();
     assertThat(result.actions).hasSize(1);
     assertThat(result.actions.get(0).getName()).isEqualTo("A1");
+  }
+
+  @Test
+  public void matcherTree_prefixMatch_longestNestedFails_fallsBackToShorterPrefix() {
+    Matcher nestedBar = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("bar"))
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("baz", actionOnMatch("A1", false))))
+        .build();
+    Matcher proto = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("path"))
+            .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("/api/v1", Matcher.OnMatch.newBuilder().setMatcher(nestedBar).build())
+                .putMap("/api", actionOnMatch("A2", false))))
+        .setOnNoMatch(actionOnMatch("fallback", false))
+        .build();
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
+
+    Metadata missNested = metadataWith("path", "/api/v1/users");
+    missNested.put(Metadata.Key.of("bar", Metadata.ASCII_STRING_MARSHALLER), "wrong");
+    MatchResult<TypedExtensionConfig> shorterResult =
+        matcher.match(MatchContext.newBuilder().setMetadata(missNested).build());
+    assertThat(shorterResult.matched).isTrue();
+    assertThat(shorterResult.actions).hasSize(1);
+    assertThat(shorterResult.actions.get(0).getName()).isEqualTo("A2");
+
+    Metadata hitNested = metadataWith("path", "/api/v1/users");
+    hitNested.put(Metadata.Key.of("bar", Metadata.ASCII_STRING_MARSHALLER), "baz");
+    MatchResult<TypedExtensionConfig> longerResult =
+        matcher.match(MatchContext.newBuilder().setMetadata(hitNested).build());
+    assertThat(longerResult.matched).isTrue();
+    assertThat(longerResult.actions).hasSize(1);
+    assertThat(longerResult.actions.get(0).getName()).isEqualTo("A1");
+  }
+
+  @Test
+  public void matcherTree_prefixMatch_allNestedFail_fallsBackToOnNoMatch() {
+    Matcher nestedBar = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("bar"))
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("baz", actionOnMatch("A1", false))))
+        .build();
+    Matcher nestedQux = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("qux"))
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("quux", actionOnMatch("A2", false))))
+        .build();
+    Matcher proto = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("path"))
+            .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("/api/v1", Matcher.OnMatch.newBuilder().setMatcher(nestedBar).build())
+                .putMap("/api", Matcher.OnMatch.newBuilder().setMatcher(nestedQux).build())))
+        .setOnNoMatch(actionOnMatch("fallback", false))
+        .build();
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
+
+    Metadata metadata = metadataWith("path", "/api/v1/users");
+    metadata.put(Metadata.Key.of("bar", Metadata.ASCII_STRING_MARSHALLER), "wrong");
+    metadata.put(Metadata.Key.of("qux", Metadata.ASCII_STRING_MARSHALLER), "wrong");
+    MatchResult<TypedExtensionConfig> result =
+        matcher.match(MatchContext.newBuilder().setMetadata(metadata).build());
+    assertThat(result.matched).isTrue();
+    assertThat(result.actions).hasSize(1);
+    assertThat(result.actions.get(0).getName()).isEqualTo("fallback");
+  }
+
+  @Test
+  public void matcherTree_prefixMatch_keepMatching_fallsBackToShorterPrefixAndOnNoMatch() {
+    Matcher nestedBar = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("bar"))
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("baz", actionOnMatch("A2", false))))
+        .build();
+    Matcher proto = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("path"))
+            .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("/abc", actionOnMatch("A1", true))
+                .putMap("/ab", Matcher.OnMatch.newBuilder().setMatcher(nestedBar).build())
+                .putMap("/a", actionOnMatch("A3", true))))
+        .setOnNoMatch(actionOnMatch("A4", false))
+        .build();
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
+
+    Metadata hitShorter = metadataWith("path", "/abc");
+    hitShorter.put(Metadata.Key.of("bar", Metadata.ASCII_STRING_MARSHALLER), "baz");
+    MatchResult<TypedExtensionConfig> resultHit =
+        matcher.match(MatchContext.newBuilder().setMetadata(hitShorter).build());
+    assertThat(resultHit.matched).isTrue();
+    assertThat(resultHit.actions).hasSize(2);
+    assertThat(resultHit.actions.get(0).getName()).isEqualTo("A1");
+    assertThat(resultHit.actions.get(1).getName()).isEqualTo("A2");
+
+    Metadata missNested = metadataWith("path", "/abc");
+    missNested.put(Metadata.Key.of("bar", Metadata.ASCII_STRING_MARSHALLER), "wrong");
+    MatchResult<TypedExtensionConfig> resultFallback =
+        matcher.match(MatchContext.newBuilder().setMetadata(missNested).build());
+    assertThat(resultFallback.matched).isTrue();
+    assertThat(resultFallback.actions).hasSize(3);
+    assertThat(resultFallback.actions.get(0).getName()).isEqualTo("A1");
+    assertThat(resultFallback.actions.get(1).getName()).isEqualTo("A3");
+    assertThat(resultFallback.actions.get(2).getName()).isEqualTo("A4");
+  }
+
+  @Test
+  public void matcherTree_exactMatch_nestedFails_fallsBackToOnNoMatch() {
+    Matcher nestedBar = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("bar"))
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("baz", actionOnMatch("A1", false))))
+        .build();
+    Matcher proto = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("key"))
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("k1", Matcher.OnMatch.newBuilder().setMatcher(nestedBar).build())))
+        .setOnNoMatch(actionOnMatch("fallback", false))
+        .build();
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
+
+    Metadata metadata = metadataWith("key", "k1");
+    metadata.put(Metadata.Key.of("bar", Metadata.ASCII_STRING_MARSHALLER), "wrong");
+    MatchResult<TypedExtensionConfig> result =
+        matcher.match(MatchContext.newBuilder().setMetadata(metadata).build());
+    assertThat(result.matched).isTrue();
+    assertThat(result.actions).hasSize(1);
+    assertThat(result.actions.get(0).getName()).isEqualTo("fallback");
+  }
+
+  @Test
+  public void matcherTree_multiLevelNesting_accumulatesAndFallsBack() {
+    // prefix "/v1/admin" -> nested exact_match_map on "role":
+    //   "user" -> nested MatcherList (env == "prod", keep_matching=true -> "inner_rule")
+    //             with inner on_no_match -> "inner_no_match" (keep_matching=true)
+    // prefix "/v1" -> nested exact_match_map on "fallback_mode":
+    //   "enabled" -> "shorter_match"
+    // outer on_no_match -> "outer_fallback"
+    Matcher innerList = Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
+                .setPredicate(Matcher.MatcherList.Predicate.newBuilder()
+                    .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
+                        .setInput(headerInput("env"))
+                        .setValueMatch(StringMatcher.newBuilder().setExact("prod"))))
+                .setOnMatch(actionOnMatch("inner_rule", true))))
+        .setOnNoMatch(actionOnMatch("inner_no_match", true))
+        .build();
+    Matcher innerExact = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("role"))
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("user", Matcher.OnMatch.newBuilder().setMatcher(innerList).build())))
+        .build();
+    Matcher shorterExact = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("fallback_mode"))
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("enabled", actionOnMatch("shorter_match", false))))
+        .build();
+    Matcher proto = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("path"))
+            .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("/v1/admin", Matcher.OnMatch.newBuilder().setMatcher(innerExact).build())
+                .putMap("/v1", Matcher.OnMatch.newBuilder().setMatcher(shorterExact).build())))
+        .setOnNoMatch(actionOnMatch("outer_fallback", false))
+        .build();
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
+
+    Metadata toShorter = metadataWith("path", "/v1/admin/users");
+    toShorter.put(Metadata.Key.of("role", Metadata.ASCII_STRING_MARSHALLER), "user");
+    toShorter.put(Metadata.Key.of("env", Metadata.ASCII_STRING_MARSHALLER), "prod");
+    toShorter.put(Metadata.Key.of("fallback_mode", Metadata.ASCII_STRING_MARSHALLER), "enabled");
+    MatchResult<TypedExtensionConfig> shorterResult =
+        matcher.match(MatchContext.newBuilder().setMetadata(toShorter).build());
+    assertThat(shorterResult.matched).isTrue();
+    assertThat(shorterResult.actions).hasSize(3);
+    assertThat(shorterResult.actions.get(0).getName()).isEqualTo("inner_rule");
+    assertThat(shorterResult.actions.get(1).getName()).isEqualTo("inner_no_match");
+    assertThat(shorterResult.actions.get(2).getName()).isEqualTo("shorter_match");
+
+    Metadata toOuter = metadataWith("path", "/v1/admin/users");
+    toOuter.put(Metadata.Key.of("role", Metadata.ASCII_STRING_MARSHALLER), "user");
+    toOuter.put(Metadata.Key.of("env", Metadata.ASCII_STRING_MARSHALLER), "prod");
+    toOuter.put(Metadata.Key.of("fallback_mode", Metadata.ASCII_STRING_MARSHALLER), "disabled");
+    MatchResult<TypedExtensionConfig> outerResult =
+        matcher.match(MatchContext.newBuilder().setMetadata(toOuter).build());
+    assertThat(outerResult.matched).isTrue();
+    assertThat(outerResult.actions).hasSize(3);
+    assertThat(outerResult.actions.get(0).getName()).isEqualTo("inner_rule");
+    assertThat(outerResult.actions.get(1).getName()).isEqualTo("inner_no_match");
+    assertThat(outerResult.actions.get(2).getName()).isEqualTo("outer_fallback");
+  }
+
+  @Test
+  public void matcherTree_onNoMatch_keepMatchingTrue_returnsNoMatchWithActions() {
+    Matcher exactWithKeepOnNoMatch = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("key"))
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("val", actionOnMatch("A1", true))))
+        .setOnNoMatch(actionOnMatch("A_on_no_match", true))
+        .build();
+    UnifiedMatcher<TypedExtensionConfig> exactMatcher =
+        UnifiedMatcher.fromProto(exactWithKeepOnNoMatch);
+
+    // 1. Absent input -> on_no_match (keep_matching=true)
+    MatchResult<TypedExtensionConfig> absentResult =
+        exactMatcher.match(MatchContext.newBuilder().setMetadata(new Metadata()).build());
+    assertThat(absentResult.matched).isFalse();
+    assertThat(absentResult.actions).hasSize(1);
+    assertThat(absentResult.actions.get(0).getName()).isEqualTo("A_on_no_match");
+
+    // 2. Missed key -> on_no_match (keep_matching=true)
+    MatchResult<TypedExtensionConfig> missedResult =
+        exactMatcher.match(MatchContext.newBuilder()
+            .setMetadata(metadataWith("key", "other")).build());
+    assertThat(missedResult.matched).isFalse();
+    assertThat(missedResult.actions).hasSize(1);
+    assertThat(missedResult.actions.get(0).getName()).isEqualTo("A_on_no_match");
+
+    // 3. Matched entry with keep_matching=true -> on_no_match (keep_matching=true)
+    MatchResult<TypedExtensionConfig> keepResult =
+        exactMatcher.match(MatchContext.newBuilder()
+            .setMetadata(metadataWith("key", "val")).build());
+    assertThat(keepResult.matched).isFalse();
+    assertThat(keepResult.actions).hasSize(2);
+    assertThat(keepResult.actions.get(0).getName()).isEqualTo("A1");
+    assertThat(keepResult.actions.get(1).getName()).isEqualTo("A_on_no_match");
+
+    // 4. Nested matcher in on_no_match with keep_matching=true on prefix_match_map
+    Matcher nestedOnNoMatch = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("inner"))
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("hit", actionOnMatch("A_nested", false))))
+        .build();
+    Matcher prefixWithNestedKeepOnNoMatch = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("path"))
+            .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("/p", actionOnMatch("A_prefix", true))))
+        .setOnNoMatch(Matcher.OnMatch.newBuilder()
+            .setMatcher(nestedOnNoMatch)
+            .setKeepMatching(true))
+        .build();
+    Metadata m = metadataWith("path", "/p/x");
+    m.put(Metadata.Key.of("inner", Metadata.ASCII_STRING_MARSHALLER), "hit");
+    MatchResult<TypedExtensionConfig> prefixResult =
+        UnifiedMatcher.fromProto(prefixWithNestedKeepOnNoMatch)
+            .match(MatchContext.newBuilder().setMetadata(m).build());
+    assertThat(prefixResult.matched).isFalse();
+    assertThat(prefixResult.actions).hasSize(2);
+    assertThat(prefixResult.actions.get(0).getName()).isEqualTo("A_prefix");
+    assertThat(prefixResult.actions.get(1).getName()).isEqualTo("A_nested");
+  }
+
+  @Test
+  public void matcherTree_exactMatch_keepMatching_noOnNoMatch() {
+    Matcher proto = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("key"))
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("val", actionOnMatch("A1", true))))
+        .build();
+    MatchResult<TypedExtensionConfig> result = UnifiedMatcher.fromProto(proto)
+        .match(MatchContext.newBuilder().setMetadata(metadataWith("key", "val")).build());
+    assertThat(result.matched).isFalse();
+    assertThat(result.actions).hasSize(1);
+    assertThat(result.actions.get(0).getName()).isEqualTo("A1");
+  }
+
+  @Test
+  public void matcherTree_emptyStringValue_matchesEmptyKey_unlikeAbsent() {
+    Matcher exactProto = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("key"))
+            .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("", actionOnMatch("exact_empty", false))))
+        .setOnNoMatch(actionOnMatch("fallback", false))
+        .build();
+    Matcher prefixProto = Matcher.newBuilder()
+        .setMatcherTree(Matcher.MatcherTree.newBuilder()
+            .setInput(headerInput("key"))
+            .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
+                .putMap("", actionOnMatch("prefix_empty", false))))
+        .setOnNoMatch(actionOnMatch("fallback", false))
+        .build();
+    UnifiedMatcher<TypedExtensionConfig> exactMatcher = UnifiedMatcher.fromProto(exactProto);
+    UnifiedMatcher<TypedExtensionConfig> prefixMatcher = UnifiedMatcher.fromProto(prefixProto);
+
+    MatchContext emptyValueCtx =
+        MatchContext.newBuilder().setMetadata(metadataWith("key", "")).build();
+    MatchResult<TypedExtensionConfig> exactEmptyResult = exactMatcher.match(emptyValueCtx);
+    assertThat(exactEmptyResult.matched).isTrue();
+    assertThat(exactEmptyResult.actions).hasSize(1);
+    assertThat(exactEmptyResult.actions.get(0).getName()).isEqualTo("exact_empty");
+
+    MatchResult<TypedExtensionConfig> prefixEmptyResult = prefixMatcher.match(emptyValueCtx);
+    assertThat(prefixEmptyResult.matched).isTrue();
+    assertThat(prefixEmptyResult.actions).hasSize(1);
+    assertThat(prefixEmptyResult.actions.get(0).getName()).isEqualTo("prefix_empty");
+
+    MatchContext absentCtx = MatchContext.newBuilder().setMetadata(new Metadata()).build();
+    MatchResult<TypedExtensionConfig> exactAbsentResult = exactMatcher.match(absentCtx);
+    assertThat(exactAbsentResult.matched).isTrue();
+    assertThat(exactAbsentResult.actions).hasSize(1);
+    assertThat(exactAbsentResult.actions.get(0).getName()).isEqualTo("fallback");
+
+    MatchResult<TypedExtensionConfig> prefixAbsentResult = prefixMatcher.match(absentCtx);
+    assertThat(prefixAbsentResult.matched).isTrue();
+    assertThat(prefixAbsentResult.actions).hasSize(1);
+    assertThat(prefixAbsentResult.actions.get(0).getName()).isEqualTo("fallback");
+  }
+
+  private static TypedExtensionConfig headerInput(String headerName) {
+    return TypedExtensionConfig.newBuilder()
+        .setTypedConfig(Any.pack(
+            HttpRequestHeaderMatchInput.newBuilder().setHeaderName(headerName).build()))
+        .build();
+  }
+
+  private static Matcher.OnMatch actionOnMatch(String name, boolean keepMatching) {
+    return Matcher.OnMatch.newBuilder()
+        .setAction(TypedExtensionConfig.newBuilder().setName(name))
+        .setKeepMatching(keepMatching)
+        .build();
   }
 
   private Metadata metadataWith(String key, String value) {

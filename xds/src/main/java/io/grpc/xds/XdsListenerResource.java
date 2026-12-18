@@ -611,6 +611,7 @@ class XdsListenerResource extends XdsResourceType<LdsUpdate> {
     Filter.FilterConfigParseContext filterContext = Filter.FilterConfigParseContext.builder()
         .bootstrapInfo(args.getBootstrapInfo())
         .serverInfo(args.getServerInfo())
+        .filterRegistry(filterRegistry)
         .build();
     ConfigOrError<? extends FilterConfig> filterConfig =
         provider.parseFilterConfig(rawConfig, filterContext);

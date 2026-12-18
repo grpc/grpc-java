@@ -48,7 +48,7 @@ import io.grpc.xds.internal.matcher.MatchResult;
 import io.grpc.xds.internal.matcher.UnifiedMatcher;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -88,17 +88,6 @@ final class CompositeFilter implements Filter {
   }
 
   static final class Provider implements Filter.Provider {
-
-    private final Function<String, Filter.Provider> registryLookup;
-
-    Provider() {
-      this(typeUrl -> FilterRegistry.getDefaultRegistry().get(typeUrl));
-    }
-
-    @VisibleForTesting
-    Provider(Function<String, Filter.Provider> registryLookup) {
-      this.registryLookup = Preconditions.checkNotNull(registryLookup, "registryLookup");
-    }
 
     @Override
     public String[] typeUrls() {
@@ -189,7 +178,7 @@ final class CompositeFilter implements Filter {
       }
     }
 
-    private ConfigOrError<CompositeFilterConfig> parseMatcherConfig(
+    private static ConfigOrError<CompositeFilterConfig> parseMatcherConfig(
         @Nullable Matcher matcherProto, FilterConfigParseContext context) {
       if (matcherProto == null) {
         return ConfigOrError.fromConfig(
@@ -212,7 +201,7 @@ final class CompositeFilter implements Filter {
       return GrpcUtil.getFlag("GRPC_EXPERIMENTAL_XDS_COMPOSITE_FILTER", false);
     }
 
-    private FilterDelegate createFilterDelegate(
+    private static FilterDelegate createFilterDelegate(
         TypedExtensionConfig config, FilterConfigParseContext context) {
       Any actionAny = config.getTypedConfig();
       if (actionAny.is(SkipFilter.class)) {
@@ -264,7 +253,11 @@ final class CompositeFilter implements Filter {
           throw new IllegalArgumentException("Failed to unpack TypedStruct", e);
         }
         String typeUrl = unpacked.typeUrl;
-        Filter.Provider provider = registryLookup.apply(typeUrl);
+        FilterRegistry registry = Preconditions.checkNotNull(
+            context.filterRegistry(),
+            "CompositeFilter needs FilterConfigParseContext.filterRegistry() to parse nested "
+                + "filters; contexts must be built with filterRegistry()");
+        Filter.Provider provider = registry.get(typeUrl);
         if (provider == null || (!provider.isClientFilter() && !provider.isServerFilter())) {
           throw new IllegalArgumentException("Action filter not found: " + typeUrl);
         }
@@ -539,8 +532,8 @@ final class CompositeFilter implements Filter {
       boolean isServer,
       BiFunction<Filter, FilterConfig, I> buildInterceptor,
       Function<List<I>, I> combineInterceptors) {
-    // Keyed by FilterDelegate instance identity (FilterDelegate does not override equals/hashCode).
-    Map<FilterDelegate, StatusOr<I>> resolved = new HashMap<>();
+    // Keyed by FilterDelegate instance identity.
+    IdentityHashMap<FilterDelegate, StatusOr<I>> resolved = new IdentityHashMap<>();
     effective.matcher.forEachAction(delegate -> {
       if (delegate == FilterDelegate.SKIP) {
         return;

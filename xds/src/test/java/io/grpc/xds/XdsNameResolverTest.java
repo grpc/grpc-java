@@ -237,7 +237,7 @@ public class XdsNameResolverTest {
   @Captor
   ArgumentCaptor<Status> errorCaptor;
   private XdsNameResolver resolver;
-  private CompositeFilter.Provider compositeProvider;
+  private FilterRegistry compositeRegistry;
   private TestCall<?, ?> testCall;
   private boolean originalEnableTimeout;
   private String targetUri = AUTHORITY;
@@ -1762,8 +1762,8 @@ public class XdsNameResolverTest {
         compositeAnyRunning(executeStatefulChain("childB"))));
 
     xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
-        new NamedFilterConfig("p1", parseComposite(compositeProvider, p1Proto)),
-        new NamedFilterConfig("p2", parseComposite(compositeProvider, p2Proto)),
+        new NamedFilterConfig("p1", parseComposite(compositeRegistry, p1Proto)),
+        new NamedFilterConfig("p2", parseComposite(compositeRegistry, p2Proto)),
         new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG)));
     createAndDeliverClusterUpdates(xdsClient, cluster1);
     assertClusterResolutionResult(call1, cluster1);
@@ -1781,9 +1781,9 @@ public class XdsNameResolverTest {
 
     xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
         new NamedFilterConfig("p1", parseComposite(
-            compositeProvider, compositeAnyRunning(executeStatefulChain("")))),
+            compositeRegistry, compositeAnyRunning(executeStatefulChain("")))),
         new NamedFilterConfig("p2", parseComposite(
-            compositeProvider, compositeAnyRunning(executeStatefulChain("")))),
+            compositeRegistry, compositeAnyRunning(executeStatefulChain("")))),
         router));
     createAndDeliverClusterUpdates(xdsClient, cluster1);
     assertClusterResolutionResult(call1, cluster1);
@@ -1795,7 +1795,7 @@ public class XdsNameResolverTest {
     // Dropping one composite keeps the shared instance; dropping both closes it.
     xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
         new NamedFilterConfig("p2", parseComposite(
-            compositeProvider, compositeAnyRunning(executeStatefulChain("")))),
+            compositeRegistry, compositeAnyRunning(executeStatefulChain("")))),
         router));
     assertThat(unnamed.isShutdown()).isFalse();
 
@@ -1816,14 +1816,14 @@ public class XdsNameResolverTest {
     xdsClient.deliverLdsUpdateForRdsNameWithFilters(RDS_RESOURCE_NAME, ImmutableList.of(
         new NamedFilterConfig(STATEFUL_1, new StatefulFilter.Config(STATEFUL_1)),
         new NamedFilterConfig("c", parseComposite(
-            compositeProvider, compositeAnyRunning(executeStatefulChain("a")))),
+            compositeRegistry, compositeAnyRunning(executeStatefulChain("a")))),
         new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG)));
 
     Route routeWithIgnoredOverrides = filterStateTestRoute(ImmutableMap.of(
         STATEFUL_1, parseCompositeOverride(
-            compositeProvider, perRouteAnyRunning(executeStatefulChain("ignored-type"))),
+            compositeRegistry, perRouteAnyRunning(executeStatefulChain("ignored-type"))),
         "not-in-hcm", parseCompositeOverride(
-            compositeProvider, perRouteAnyRunning(executeStatefulChain("ignored-absent")))));
+            compositeRegistry, perRouteAnyRunning(executeStatefulChain("ignored-absent")))));
 
     // RDS 1: two routes; overrides under non-composite or absent top-level names are ignored.
     xdsClient.deliverRdsUpdate(RDS_RESOURCE_NAME, VirtualHost.create(
@@ -1846,9 +1846,9 @@ public class XdsNameResolverTest {
         RouteMatch.withPathExactOnly(call2.getFullMethodNameForPath()),
         RouteAction.forCluster(cluster1, NO_HASH_POLICIES, null, null, true),
         ImmutableMap.of("c", parseCompositeOverride(
-            compositeProvider, perRouteAnyRunning(executeStatefulChain("a", "r")))));
+            compositeRegistry, perRouteAnyRunning(executeStatefulChain("a", "r")))));
     FilterConfig vhostOverride = parseCompositeOverride(
-        compositeProvider, perRouteAnyRunning(executeStatefulChain("v")));
+        compositeRegistry, perRouteAnyRunning(executeStatefulChain("v")));
     xdsClient.deliverRdsUpdate(RDS_RESOURCE_NAME, VirtualHost.create(
         "stateful-vhost", ImmutableList.of(expectedLdsResourceName),
         ImmutableList.of(filterStateTestRoute(NO_FILTER_OVERRIDES), route2OverridingC),
@@ -1895,13 +1895,13 @@ public class XdsNameResolverTest {
     FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
     ImmutableList<NamedFilterConfig> filterConfigs = ImmutableList.of(
         new NamedFilterConfig("c", parseComposite(
-            compositeProvider, compositeAnyRunning(executeStatefulChain("a")))),
+            compositeRegistry, compositeAnyRunning(executeStatefulChain("a")))),
         new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG));
 
     // LDS 1: weighted cluster overrides "c" with a matcher that runs "x".
     xdsClient.deliverLdsUpdateWithFilters(filterStateTestWeightedClusterVhost(ImmutableMap.of(
         "c", parseCompositeOverride(
-            compositeProvider, perRouteAnyRunning(executeStatefulChain("x"))))), filterConfigs);
+            compositeRegistry, perRouteAnyRunning(executeStatefulChain("x"))))), filterConfigs);
     createAndDeliverClusterUpdates(xdsClient, cluster1);
     assertClusterResolutionResult(call1, cluster1);
     assertThat(statefulFilterNames(statefulProvider)).containsExactly("a", "x").inOrder();
@@ -1931,7 +1931,7 @@ public class XdsNameResolverTest {
       String name = removeTopLevelFirst ? "g1" : "g2";
       NamedFilterConfig topLevel = new NamedFilterConfig(name, new StatefulFilter.Config(name));
       NamedFilterConfig nesting = new NamedFilterConfig("c", parseComposite(
-          compositeProvider, compositeAnyRunning(executeStatefulChain(name))));
+          compositeRegistry, compositeAnyRunning(executeStatefulChain(name))));
       int beforeCount = statefulProvider.getAllInstances().size();
 
       xdsClient.deliverLdsUpdateWithFilters(
@@ -1963,7 +1963,7 @@ public class XdsNameResolverTest {
     FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
 
     xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
-        new NamedFilterConfig("c", parseComposite(compositeProvider, compositeAnyRunning(
+        new NamedFilterConfig("c", parseComposite(compositeRegistry, compositeAnyRunning(
             executeChain(
                 statefulChild("n", StatefulFilter.DEFAULT_TYPE_URL),
                 statefulChild("n", altTypeUrl))))),
@@ -1981,7 +1981,7 @@ public class XdsNameResolverTest {
     StatefulFilter.Provider statefulProvider = filterStateTestSetupResolverWithComposite();
     FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
     CompositeFilter.CompositeFilterConfig nestingA =
-        parseComposite(compositeProvider, compositeAnyRunning(executeStatefulChain("a")));
+        parseComposite(compositeRegistry, compositeAnyRunning(executeStatefulChain("a")));
     NamedFilterConfig router =
         new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
 
@@ -2008,7 +2008,7 @@ public class XdsNameResolverTest {
         new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
 
     xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
-        new NamedFilterConfig("outer", parseComposite(compositeProvider, compositeAnyRunning(
+        new NamedFilterConfig("outer", parseComposite(compositeRegistry, compositeAnyRunning(
             execute("inner", compositeAnyRunning(executeStatefulChain("a", "b")))))),
         router));
     createAndDeliverClusterUpdates(xdsClient, cluster1);
@@ -2017,7 +2017,7 @@ public class XdsNameResolverTest {
     assertThat(statefulFilterNames(statefulProvider)).containsExactly("a", "b");
 
     xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
-        new NamedFilterConfig("outer", parseComposite(compositeProvider, compositeAnyRunning(
+        new NamedFilterConfig("outer", parseComposite(compositeRegistry, compositeAnyRunning(
             execute("inner", compositeAnyRunning(executeStatefulChain("a")))))),
         router));
     assertClusterResolutionResult(call1, cluster1);
@@ -2076,7 +2076,7 @@ public class XdsNameResolverTest {
         headerMatcher("x-branch", "1", execute("gcp_authn_instance", gcpAuthnAny)),
         headerMatcher("x-branch", "2", execute("gcp_authn_instance", gcpAuthnAny))));
     xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
-        new NamedFilterConfig("c", parseComposite(compositeProvider, compositeProto)),
+        new NamedFilterConfig("c", parseComposite(compositeRegistry, compositeProto)),
         new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG)));
     CdsUpdate cdsUpdate = CdsUpdate
         .forEds(cluster1, cluster1, null, null, null, null, false, null)
@@ -2124,7 +2124,7 @@ public class XdsNameResolverTest {
     ImmutableList<NamedFilterConfig> filterConfigs = ImmutableList.of(
         new NamedFilterConfig(STATEFUL_1, new StatefulFilter.Config(STATEFUL_1)),
         new NamedFilterConfig("c", parseComposite(
-            compositeProvider, compositeAnyRunning(executeStatefulChain("a")))),
+            compositeRegistry, compositeAnyRunning(executeStatefulChain("a")))),
         new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG));
 
     xdsClient.deliverLdsUpdateForRdsNameWithFilters(RDS_RESOURCE_NAME, filterConfigs);
@@ -2194,12 +2194,11 @@ public class XdsNameResolverTest {
   private StatefulFilter.Provider filterStateTestSetupResolverWithComposite(
       Filter.Provider... extraProviders) {
     StatefulFilter.Provider statefulProvider = new StatefulFilter.Provider();
-    FilterRegistry filterRegistry = FilterRegistry.newRegistry();
-    compositeProvider = new CompositeFilter.Provider(filterRegistry::get);
-    filterRegistry.register(statefulProvider, compositeProvider, ROUTER_FILTER_PROVIDER)
+    compositeRegistry = FilterRegistry.newRegistry()
+        .register(statefulProvider, new CompositeFilter.Provider(), ROUTER_FILTER_PROVIDER)
         .register(extraProviders);
     resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
-        syncContext, scheduler, xdsClientPoolFactory, mockRandom, filterRegistry, rawBootstrap,
+        syncContext, scheduler, xdsClientPoolFactory, mockRandom, compositeRegistry, rawBootstrap,
         metricRecorder, nameResolverArgs);
     resolver.start(mockListener);
     return statefulProvider;
@@ -3822,7 +3821,7 @@ public class XdsNameResolverTest {
         new StatefulFilter.Provider(respTypeUrl, false, true));
     FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
     ImmutableList<NamedFilterConfig> topFilters = ImmutableList.of(
-        new NamedFilterConfig("composite", parseComposite(compositeProvider,
+        new NamedFilterConfig("composite", parseComposite(compositeRegistry,
             compositeAnyRunning(executeChain(statefulChild("req-reader", reqTypeUrl))))),
         new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG));
 
@@ -3837,7 +3836,7 @@ public class XdsNameResolverTest {
 
     // Per-route override swaps to response-payload access only.
     xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(ImmutableMap.of(
-        "composite", parseCompositeOverride(compositeProvider,
+        "composite", parseCompositeOverride(compositeRegistry,
             perRouteAnyRunning(executeChain(statefulChild("resp-reader", respTypeUrl)))))),
         topFilters);
     assertClusterResolutionResult(call1, cluster1);

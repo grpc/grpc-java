@@ -20,6 +20,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.github.xds.core.v3.TypedExtensionConfig;
 import com.github.xds.type.matcher.v3.Matcher;
+import java.util.Collections;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import javax.annotation.Nullable;
@@ -30,7 +31,7 @@ import javax.annotation.Nullable;
 final class OnMatch<A> {
   @Nullable private final UnifiedMatcher<A> nestedMatcher;
   @Nullable private final A action;
-  final boolean keepMatching;
+  private final boolean keepMatching;
 
   OnMatch(Matcher.OnMatch proto, boolean allowKeepMatching, boolean allowEmptyMatcher,
       Function<TypedExtensionConfig, A> actionParser) {
@@ -52,9 +53,15 @@ final class OnMatch<A> {
 
   MatchResult<A> evaluate(MatchContext context) {
     if (nestedMatcher != null) {
-      return nestedMatcher.match(context);
+      MatchResult<A> result = nestedMatcher.match(context);
+      if (result.matched && keepMatching) {
+        return MatchResult.noMatch(result.actions);
+      }
+      return result;
     }
-    return MatchResult.create(action);
+    return keepMatching
+        ? MatchResult.noMatch(Collections.singletonList(action))
+        : MatchResult.create(action);
   }
 
   void forEachAction(Consumer<A> consumer) {

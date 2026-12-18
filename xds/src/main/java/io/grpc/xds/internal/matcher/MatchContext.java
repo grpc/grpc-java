@@ -27,10 +27,10 @@ public final class MatchContext {
   private final String method;
   private final String id;
 
-  MatchContext(Metadata metadata, String path,
+  private MatchContext(Metadata metadata, String path,
       String host, String method,
       String id) {
-    this.metadata = Preconditions.checkNotNull(metadata, "metadata");
+    this.metadata = metadata;
     this.path = path;
     this.host = host;
     this.method = method;
@@ -67,6 +67,8 @@ public final class MatchContext {
     private String host;
     private String method;
     private String id;
+
+    private Builder() {}
 
     public Builder setMetadata(Metadata metadata) {
       this.metadata = Preconditions.checkNotNull(metadata, "metadata");
