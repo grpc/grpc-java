@@ -18,6 +18,7 @@ package io.grpc.internal;
 
 import static com.google.common.truth.Truth.assertThat;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
@@ -230,6 +231,36 @@ public class DelayedClientCallTest {
     verify(mockRealCall).request(3);
 
     // Callbacks from the real call are delivered to the application listener
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<Listener<Integer>> listenerCaptor = ArgumentCaptor.forClass(Listener.class);
+    verify(mockRealCall).start(listenerCaptor.capture(), any(Metadata.class));
+    Status cancelled = Status.CANCELLED.withCause(error);
+    listenerCaptor.getValue().onClose(cancelled, new Metadata());
+    verify(listener).onClose(same(cancelled), any(Metadata.class));
+  }
+
+  @Test
+  public void drainPendingCallThrowsError_cancelsRealCallAndRethrows() {
+    DelayedClientCall<String, Integer> delayedClientCall = new DelayedClientCall<>(
+        "test", callExecutor, fakeClock.getScheduledExecutorService(), null);
+    delayedClientCall.start(listener, new Metadata());
+    delayedClientCall.request(1);
+    delayedClientCall.request(2);
+    Error error = new Error("fake error");
+    doThrow(error).when(mockRealCall).request(1);
+
+    Runnable r = delayedClientCall.setCall(mockRealCall);
+    assertThat(r).isNotNull();
+    Error thrown = assertThrows(Error.class, r::run);
+    assertThat(thrown).isSameInstanceAs(error);
+
+    // Cleaned up as for other exceptions before rethrowing
+    verify(mockRealCall).cancel(eq("Failed to drain pending calls"), same(error));
+    verify(mockRealCall, never()).request(2);
+
+    delayedClientCall.request(3);
+    verify(mockRealCall).request(3);
+
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Listener<Integer>> listenerCaptor = ArgumentCaptor.forClass(Listener.class);
     verify(mockRealCall).start(listenerCaptor.capture(), any(Metadata.class));

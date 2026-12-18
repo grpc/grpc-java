@@ -21,6 +21,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -500,6 +501,36 @@ public class DelayedStreamTest {
     verify(realStream).request(3);
 
     // Callbacks from the real stream are delivered to the application listener
+    verify(realStream).start(listenerCaptor.capture());
+    listenerCaptor.getValue().closed(
+        statusCaptor.getValue(), RpcProgress.PROCESSED, new Metadata());
+    verify(listener).closed(
+        same(statusCaptor.getValue()), any(RpcProgress.class), any(Metadata.class));
+  }
+
+  @Test
+  public void drainPendingCallThrowsError_cancelsRealStreamAndRethrows() {
+    stream.start(listener);
+    stream.request(1);
+    stream.request(2);
+    final Error error = new Error("fake error");
+    doThrow(error).when(realStream).request(1);
+
+    Runnable runnable = stream.setStream(realStream);
+    assertNotNull(runnable);
+    Error thrown = assertThrows(Error.class, runnable::run);
+    assertThat(thrown).isSameInstanceAs(error);
+
+    // Cleaned up as for other exceptions before rethrowing
+    ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+    verify(realStream).cancel(statusCaptor.capture());
+    assertThat(statusCaptor.getValue().getCode()).isEqualTo(Status.Code.CANCELLED);
+    assertThat(statusCaptor.getValue().getCause()).isSameInstanceAs(error);
+    verify(realStream, never()).request(2);
+
+    stream.request(3);
+    verify(realStream).request(3);
+
     verify(realStream).start(listenerCaptor.capture());
     listenerCaptor.getValue().closed(
         statusCaptor.getValue(), RpcProgress.PROCESSED, new Metadata());

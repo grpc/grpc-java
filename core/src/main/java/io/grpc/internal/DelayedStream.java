@@ -172,6 +172,7 @@ class DelayedStream implements ClientStream {
     assert !passThrough;
     List<Runnable> toRun = new ArrayList<>();
     DelayedStreamListener delayedListener = null;
+    Error error = null;
     drainOut:
     while (true) {
       synchronized (this) {
@@ -201,6 +202,10 @@ class DelayedStream implements ClientStream {
             passThrough = true;
             delayedListener = this.delayedListener;
           }
+          if (t instanceof Error) {
+            // Rethrow after cleaning up, so the listener is still drained.
+            error = (Error) t;
+          }
           break drainOut;
         }
       }
@@ -208,6 +213,9 @@ class DelayedStream implements ClientStream {
     }
     if (delayedListener != null) {
       delayedListener.drainPendingCallbacks();
+    }
+    if (error != null) {
+      throw error;
     }
   }
 

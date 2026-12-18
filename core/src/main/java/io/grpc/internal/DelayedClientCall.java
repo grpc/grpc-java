@@ -302,6 +302,7 @@ public class DelayedClientCall<ReqT, RespT> extends ClientCall<ReqT, RespT> {
     assert !passThrough;
     List<Runnable> toRun = new ArrayList<>();
     DelayedListener<RespT> delayedListener ;
+    Error error = null;
     drainOut:
     while (true) {
       synchronized (this) {
@@ -329,6 +330,10 @@ public class DelayedClientCall<ReqT, RespT> extends ClientCall<ReqT, RespT> {
             passThrough = true;
             delayedListener = this.delayedListener;
           }
+          if (t instanceof Error) {
+            // Rethrow after cleaning up, so the listener drain is still scheduled.
+            error = (Error) t;
+          }
           break drainOut;
         }
       }
@@ -348,6 +353,9 @@ public class DelayedClientCall<ReqT, RespT> extends ClientCall<ReqT, RespT> {
       }
 
       callExecutor.execute(new DrainListenerRunnable());
+    }
+    if (error != null) {
+      throw error;
     }
   }
 

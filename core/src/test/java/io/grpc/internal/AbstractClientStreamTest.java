@@ -506,6 +506,30 @@ public class AbstractClientStreamTest {
   }
 
   @Test
+  public void writeMessage_inputStreamThrowsError_rethrowsWithoutCancelling() throws IOException {
+    AbstractClientStream.Sink sink = mock(AbstractClientStream.Sink.class);
+    AbstractClientStream stream = new BaseAbstractClientStream(
+        allocator, new BaseTransportState(statsTraceCtx, transportTracer), sink, statsTraceCtx,
+        transportTracer);
+    stream.start(mockListener);
+    final Error error = new Error("fake error");
+    InputStream input = mock(InputStream.class, delegatesTo(new InputStream() {
+      @Override
+      public int read() {
+        throw error;
+      }
+    }));
+
+    // Errors are left to the caller (ClientCallImpl), which cancels the RPC and rethrows
+    Error thrown = assertThrows(Error.class, () -> stream.writeMessage(input));
+
+    assertSame(error, thrown);
+    assertTrue(stream.framer().isClosed());
+    verify(input).close();
+    verify(sink, never()).cancel(any(Status.class));
+  }
+
+  @Test
   public void deadlineTimeoutPopulatedToHeaders() {
     AbstractClientStream.Sink sink = mock(AbstractClientStream.Sink.class);
     ClientStream stream = new BaseAbstractClientStream(

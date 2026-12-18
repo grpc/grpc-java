@@ -453,6 +453,27 @@ public class AbstractServerStreamTest {
   }
 
   @Test
+  public void writeMessage_inputStreamThrowsError_rethrowsWithoutClosing() throws Exception {
+    stream.writeHeaders(new Metadata(), true);
+    final Error error = new Error("fake error");
+    InputStream input = mock(InputStream.class, delegatesTo(new InputStream() {
+      @Override
+      public int read() {
+        throw error;
+      }
+    }));
+
+    // Errors are left to the caller (ServerCallImpl), which closes the RPC and rethrows
+    Error thrown = assertThrows(Error.class, () -> stream.writeMessage(input));
+
+    assertSame(error, thrown);
+    assertTrue(stream.framer().isClosed());
+    verify(input).close();
+    verify(sink, never()).writeTrailers(any(Metadata.class), anyBoolean(), any(Status.class));
+    verify(sink, never()).cancel(any(Status.class));
+  }
+
+  @Test
   public void close_thenComplete_reportsOkToListener() throws Exception {
     ServerStreamListener listener = mock(ServerStreamListener.class);
     stream.transportState().setListener(listener);
