@@ -23,6 +23,7 @@ import static org.mockito.Mockito.mock;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.google.protobuf.ByteString;
 import io.envoyproxy.envoy.config.core.v3.HeaderValue;
 import io.envoyproxy.envoy.config.core.v3.HeaderValueOption;
 import io.envoyproxy.envoy.service.auth.v3.AuthorizationGrpc;
@@ -718,8 +719,7 @@ public class AuthzCallbackObserverTest {
             .target("test-cluster")
             .configuredChannelCredentials(
                 ConfiguredChannelCredentials.create(
-                    mock(ChannelCredentials.class),
-                    mock(ConfiguredChannelCredentials.ChannelCredsConfig.class)))
+                    mock(ChannelCredentials.class), "fake_type", ByteString.EMPTY))
             .build();
     GrpcServiceConfig grpcServiceConfig =
         GrpcServiceConfig.builder()
@@ -743,8 +743,7 @@ public class AuthzCallbackObserverTest {
             .target("test-cluster")
             .configuredChannelCredentials(
                 ConfiguredChannelCredentials.create(
-                    mock(ChannelCredentials.class),
-                    mock(ConfiguredChannelCredentials.ChannelCredsConfig.class)))
+                    mock(ChannelCredentials.class), "fake_type", ByteString.EMPTY))
             .build();
     GrpcServiceConfig grpcServiceConfig =
         GrpcServiceConfig.builder()

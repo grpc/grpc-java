@@ -26,7 +26,6 @@ import io.envoyproxy.envoy.config.core.v3.GrpcService;
 import io.envoyproxy.envoy.extensions.grpc_service.call_credentials.access_token.v3.AccessTokenCredentials;
 import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.xds.v3.XdsCredentials;
 import io.grpc.CallCredentials;
-import io.grpc.CompositeCallCredentials;
 import io.grpc.InsecureChannelCredentials;
 import io.grpc.Metadata;
 import io.grpc.NameResolverRegistry;
@@ -36,6 +35,7 @@ import io.grpc.auth.MoreCallCredentials;
 import io.grpc.xds.client.AllowedGrpcServices;
 import io.grpc.xds.client.AllowedGrpcServices.AllowedGrpcService;
 import io.grpc.xds.client.Bootstrapper;
+import io.grpc.xds.client.ConfiguredCallCredentials;
 import io.grpc.xds.client.ConfiguredChannelCredentials;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.grpcservice.GrpcServiceParseException;
@@ -44,7 +44,6 @@ import io.grpc.xds.internal.grpcservice.HeaderValueValidationUtils;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
@@ -174,28 +173,22 @@ final class GrpcServiceConfigParser {
             "Untrusted xDS server & URI not found in allowed_grpc_services: " + targetUri);
       }
 
-      GrpcServiceConfig.GoogleGrpcConfig.Builder builder =
-          GrpcServiceConfig.GoogleGrpcConfig.builder().target(targetUri)
-              .configuredChannelCredentials(override.get().configuredChannelCredentials());
-      if (override.get().callCredentials().isPresent()) {
-        builder.callCredentials(override.get().callCredentials().get());
-      }
-      return builder.build();
+      return GrpcServiceConfig.GoogleGrpcConfig.builder().target(targetUri)
+          .configuredChannelCredentials(override.get().configuredChannelCredentials())
+          .configuredCallCredentials(override.get().configuredCallCredentials())
+          .build();
     }
 
     ConfiguredChannelCredentials channelCreds =
         extractChannelCredentials(googleGrpcProto.getChannelCredentialsPluginList());
 
-    Optional<CallCredentials> callCreds =
+    ImmutableList<ConfiguredCallCredentials> callCreds =
         extractCallCredentials(googleGrpcProto.getCallCredentialsPluginList());
 
-    GrpcServiceConfig.GoogleGrpcConfig.Builder builder =
-        GrpcServiceConfig.GoogleGrpcConfig.builder().target(googleGrpcProto.getTargetUri())
-            .configuredChannelCredentials(channelCreds);
-    if (callCreds.isPresent()) {
-      builder.callCredentials(callCreds.get());
-    }
-    return builder.build();
+    return GrpcServiceConfig.GoogleGrpcConfig.builder().target(googleGrpcProto.getTargetUri())
+        .configuredChannelCredentials(channelCreds)
+        .configuredCallCredentials(callCreds)
+        .build();
   }
 
   private static Optional<ConfiguredChannelCredentials> channelCredsFromProto(Any cred)
@@ -206,10 +199,10 @@ final class GrpcServiceConfigParser {
         case GOOGLE_DEFAULT_CREDENTIALS_TYPE_URL:
           return Optional
               .of(ConfiguredChannelCredentials.create(GoogleDefaultChannelCredentials.create(),
-                  new ProtoChannelCredsConfig(typeUrl, cred)));
+                  typeUrl, cred.getValue()));
         case INSECURE_CREDENTIALS_TYPE_URL:
           return Optional.of(ConfiguredChannelCredentials.create(
-              InsecureChannelCredentials.create(), new ProtoChannelCredsConfig(typeUrl, cred)));
+              InsecureChannelCredentials.create(), typeUrl, cred.getValue()));
         case XDS_CREDENTIALS_TYPE_URL:
           XdsCredentials xdsConfig = cred.unpack(XdsCredentials.class);
           Optional<ConfiguredChannelCredentials> fallbackCreds =
@@ -220,7 +213,7 @@ final class GrpcServiceConfigParser {
           }
           return Optional.of(ConfiguredChannelCredentials.create(
               XdsChannelCredentials.create(fallbackCreds.get().channelCredentials()),
-              new ProtoChannelCredsConfig(typeUrl, cred)));
+              typeUrl, cred.getValue()));
         case LOCAL_CREDENTIALS_TYPE_URL:
           throw new GrpcServiceParseException(
               "LocalCredentials are not supported in grpc-java. "
@@ -235,7 +228,8 @@ final class GrpcServiceConfigParser {
           return Optional.empty();
       }
     } catch (InvalidProtocolBufferException e) {
-      throw new GrpcServiceParseException("Failed to parse channel credentials: " + e.getMessage());
+      throw new GrpcServiceParseException(
+          "Failed to parse channel credentials: " + e.getMessage(), e);
     }
   }
 
@@ -250,7 +244,7 @@ final class GrpcServiceConfigParser {
     throw new GrpcServiceParseException("No valid supported channel_credentials found");
   }
 
-  private static Optional<CallCredentials> callCredsFromProto(Any cred)
+  private static Optional<ConfiguredCallCredentials> callCredsFromProto(Any cred)
       throws GrpcServiceParseException {
     if (cred.is(AccessTokenCredentials.class)) {
       try {
@@ -258,27 +252,29 @@ final class GrpcServiceConfigParser {
         if (accessToken.getToken().isEmpty()) {
           throw new GrpcServiceParseException("Missing or empty access token in call credentials.");
         }
-        return Optional
-            .of(new SecurityAwareAccessTokenCredentials(MoreCallCredentials.from(OAuth2Credentials
-                .create(new AccessToken(accessToken.getToken(), new Date(Long.MAX_VALUE))))));
+        CallCredentials creds =
+            new SecurityAwareAccessTokenCredentials(MoreCallCredentials.from(OAuth2Credentials
+                .create(new AccessToken(accessToken.getToken(), new Date(Long.MAX_VALUE)))));
+        return Optional.of(
+            ConfiguredCallCredentials.create(creds, cred.getTypeUrl(), cred.getValue()));
       } catch (InvalidProtocolBufferException e) {
         throw new GrpcServiceParseException(
-            "Failed to parse access token credentials: " + e.getMessage());
+            "Failed to parse access token credentials: " + e.getMessage(), e);
       }
     }
     return Optional.empty();
   }
 
-  private static Optional<CallCredentials> extractCallCredentials(List<Any> callCredentialPlugins)
-      throws GrpcServiceParseException {
-    List<CallCredentials> creds = new ArrayList<>();
+  private static ImmutableList<ConfiguredCallCredentials> extractCallCredentials(
+      List<Any> callCredentialPlugins) throws GrpcServiceParseException {
+    ImmutableList.Builder<ConfiguredCallCredentials> creds = ImmutableList.builder();
     for (Any cred : callCredentialPlugins) {
-      Optional<CallCredentials> parsed = callCredsFromProto(cred);
+      Optional<ConfiguredCallCredentials> parsed = callCredsFromProto(cred);
       if (parsed.isPresent()) {
         creds.add(parsed.get());
       }
     }
-    return creds.stream().reduce(CompositeCallCredentials::new);
+    return creds.build();
   }
 
   private static final class SecurityAwareAccessTokenCredentials extends CallCredentials {
@@ -297,44 +293,6 @@ final class GrpcServiceConfigParser {
       } else {
         applier.apply(new Metadata());
       }
-    }
-  }
-
-  static final class ProtoChannelCredsConfig
-      implements ConfiguredChannelCredentials.ChannelCredsConfig {
-    private final String type;
-    private final Any configProto;
-
-    ProtoChannelCredsConfig(String type, Any configProto) {
-      this.type = type;
-      this.configProto = configProto;
-    }
-
-    @Override
-    public String type() {
-      return type;
-    }
-
-    Any configProto() {
-      return configProto;
-    }
-
-    @Override
-    public boolean equals(Object o) {
-      if (this == o) {
-        return true;
-      }
-      if (o == null || getClass() != o.getClass()) {
-        return false;
-      }
-      ProtoChannelCredsConfig that = (ProtoChannelCredsConfig) o;
-      return java.util.Objects.equals(type, that.type)
-          && java.util.Objects.equals(configProto, that.configProto);
-    }
-
-    @Override
-    public int hashCode() {
-      return java.util.Objects.hash(type, configProto);
     }
   }
 
