@@ -52,6 +52,7 @@ public class FailingClientCallTest {
 
     call.start(listener, metadata); // Must call start first
 
+    assertThat(call.isReady()).isFalse();
     call.request(1);
     call.cancel("message", new RuntimeException("cause"));
     call.halfClose();
