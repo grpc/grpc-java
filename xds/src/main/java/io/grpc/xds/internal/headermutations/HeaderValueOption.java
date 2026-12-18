@@ -26,6 +26,8 @@ import io.grpc.xds.internal.grpcservice.HeaderValue;
 @AutoValue
 public abstract class HeaderValueOption {
 
+  HeaderValueOption() {}
+
   public static HeaderValueOption create(
       HeaderValue header, HeaderAppendAction appendAction) {
     return new AutoValue_HeaderValueOption(header, appendAction);
