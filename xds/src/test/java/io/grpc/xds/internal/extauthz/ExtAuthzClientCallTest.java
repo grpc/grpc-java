@@ -88,6 +88,7 @@ public class ExtAuthzClientCallTest {
   @Mock
   private AuthorizationGrpc.AuthorizationImplBase authzService;
 
+  private final io.grpc.MetricRecorder metricRecorder = new io.grpc.MetricRecorder() {};
   private final ScheduledExecutorService scheduler =
       Executors.newSingleThreadScheduledExecutor();
   private Server server;
@@ -207,8 +208,7 @@ public class ExtAuthzClientCallTest {
       return null;
     }).when(authzService).check(any(CheckRequest.class), any());
 
-    HeaderMutations emptyMutations = HeaderMutations.create(
-        ImmutableList.of(), ImmutableList.of());
+    HeaderMutations emptyMutations = HeaderMutations.EMPTY_MUTATIONS;
     AuthzResponse authzResponse =
         AuthzResponse.allow(emptyMutations)
             .setResponseHeaderMutations(emptyMutations)
@@ -260,7 +260,7 @@ public class ExtAuthzClientCallTest {
         new ExtAuthzClientCall<>(
             callOptions.getExecutor(), scheduler, callOptions, channel,
             SimpleServiceGrpc.getUnaryRpcMethod(), interceptedStub,
-            mockCheckRequestBuilder, mockResponseHandler, config));
+            mockCheckRequestBuilder, mockResponseHandler, config, metricRecorder, "test-target"));
 
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
     call.start(listener, new Metadata());
@@ -309,8 +309,7 @@ public class ExtAuthzClientCallTest {
         .check(any(CheckRequest.class),
             ArgumentMatchers.any());
 
-    HeaderMutations emptyMutations = HeaderMutations.create(
-        ImmutableList.of(), ImmutableList.of());
+    HeaderMutations emptyMutations = HeaderMutations.EMPTY_MUTATIONS;
     AuthzResponse authzResponse =
         AuthzResponse.allow(emptyMutations)
             .setResponseHeaderMutations(emptyMutations)
@@ -375,8 +374,7 @@ public class ExtAuthzClientCallTest {
       return null;
     }).when(authzService).check(any(CheckRequest.class), ArgumentMatchers.any());
 
-    HeaderMutations emptyMutations = HeaderMutations.create(
-        ImmutableList.of(), ImmutableList.of());
+    HeaderMutations emptyMutations = HeaderMutations.EMPTY_MUTATIONS;
     AuthzResponse authzResponse = AuthzResponse.allow(emptyMutations)
         .setResponseHeaderMutations(emptyMutations)
         .build();
@@ -411,8 +409,7 @@ public class ExtAuthzClientCallTest {
             HeaderValue.create("foo", "bar"),
             HeaderValueOption.HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD)),
         ImmutableList.of());
-    HeaderMutations responseMutations = HeaderMutations.create(
-        ImmutableList.of(), ImmutableList.of());
+    HeaderMutations responseMutations = HeaderMutations.EMPTY_MUTATIONS;
     AuthzResponse authzResponse = AuthzResponse.allow(requestMutations)
         .setResponseHeaderMutations(responseMutations)
         .build();
@@ -443,8 +440,7 @@ public class ExtAuthzClientCallTest {
       return null;
     }).when(authzService).check(any(CheckRequest.class), ArgumentMatchers.any());
 
-    HeaderMutations emptyMutations = HeaderMutations.create(
-        ImmutableList.of(), ImmutableList.of());
+    HeaderMutations emptyMutations = HeaderMutations.EMPTY_MUTATIONS;
     AuthzResponse authzResponse = AuthzResponse.deny(Status.PERMISSION_DENIED)
         .setResponseHeaderMutations(emptyMutations)
         .build();
@@ -613,8 +609,7 @@ public class ExtAuthzClientCallTest {
       return null;
     }).when(authzService).check(any(CheckRequest.class), ArgumentMatchers.any());
 
-    HeaderMutations emptyMutations = HeaderMutations.create(
-        ImmutableList.of(), ImmutableList.of());
+    HeaderMutations emptyMutations = HeaderMutations.EMPTY_MUTATIONS;
     AuthzResponse authzResponse = AuthzResponse.allow(emptyMutations)
         .setResponseHeaderMutations(emptyMutations)
         .build();
@@ -670,7 +665,7 @@ public class ExtAuthzClientCallTest {
         SimpleServiceGrpc.getUnaryRpcMethod(),
         AuthorizationGrpc.newStub(channel),
         mockCheckRequestBuilder, mockResponseHandler,
-        config);
+        config, metricRecorder, "test-target");
   }
 
   private static ExtAuthzConfig buildConfig() {

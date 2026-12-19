@@ -18,10 +18,10 @@ package io.grpc.xds;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 import static io.grpc.xds.client.Bootstrapper.XDSTP_SCHEME;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Joiner;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -476,21 +476,7 @@ final class XdsNameResolver extends NameResolver {
       } while (!retainCluster(cluster));
 
       final RouteAction routeAction = selectedRoute.routeAction;
-      Long timeoutNanos = null;
-      if (enableTimeout) {
-        timeoutNanos = routeAction.timeoutNano();
-        if (timeoutNanos == null) {
-          timeoutNanos = routingCfg.fallbackTimeoutNano;
-        }
-        if (timeoutNanos <= 0) {
-          timeoutNanos = null;
-        }
-      }
-      RetryPolicy retryPolicy = routeAction.retryPolicy();
-      // TODO(chengyuanzhang): avoid service config generation and parsing for each call.
-      Map<String, ?> rawServiceConfig =
-          generateServiceConfigWithMethodConfig(timeoutNanos, retryPolicy);
-      ConfigOrError parsedServiceConfig = serviceConfigParser.parseServiceConfig(rawServiceConfig);
+      ConfigOrError parsedServiceConfig = selectedRoute.parsedServiceConfig;
       Object config = parsedServiceConfig.getConfig();
       if (config == null) {
         releaseCluster(cluster);
@@ -593,7 +579,7 @@ final class XdsNameResolver extends NameResolver {
       for (HashPolicy policy : hashPolicies) {
         Long newHash = null;
         if (policy.type() == HashPolicy.Type.HEADER) {
-          String value = getHeaderValue(headers, policy.headerName());
+          String value = RoutingUtils.getHeaderValue(headers, policy.headerName());
           if (value != null) {
             if (policy.regEx() != null && policy.regExSubstitution() != null) {
               value = policy.regEx().matcher(value).replaceAll(policy.regExSubstitution());
@@ -642,24 +628,6 @@ final class XdsNameResolver extends NameResolver {
         return next.newCall(method, callOptions);
       }
     };
-  }
-
-  @Nullable
-  private static String getHeaderValue(Metadata headers, String headerName) {
-    if (headerName.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
-      return null;
-    }
-    if (headerName.equals("content-type")) {
-      return "application/grpc";
-    }
-    Metadata.Key<String> key;
-    try {
-      key = Metadata.Key.of(headerName, Metadata.ASCII_STRING_MARSHALLER);
-    } catch (IllegalArgumentException e) {
-      return null;
-    }
-    Iterable<String> values = headers.getAll(key);
-    return values == null ? null : Joiner.on(",").join(values);
   }
 
   private static String prefixedClusterName(String name) {
@@ -781,15 +749,31 @@ final class XdsNameResolver extends NameResolver {
       Map<String, RlsPluginConfig> rlsPluginConfigMap = new HashMap<>();
       for (Route route : routes) {
         RouteAction action = route.routeAction();
+        ConfigOrError parsedServiceConfig = null;
+        if (action != null) {
+          Long timeoutNanos = null;
+          if (enableTimeout) {
+            timeoutNanos = action.timeoutNano();
+            if (timeoutNanos == null) {
+              timeoutNanos = httpMaxStreamDurationNano;
+            }
+            if (timeoutNanos <= 0) {
+              timeoutNanos = null;
+            }
+          }
+          // These settings depend only on the routing snapshot, not on the individual RPC.
+          parsedServiceConfig = serviceConfigParser.parseServiceConfig(
+              generateServiceConfigWithMethodConfig(timeoutNanos, action.retryPolicy()));
+        }
         String prefixedName;
         if (action == null) {
-          routesData.add(new RouteData(route.routeMatch(), null, ImmutableList.of()));
+          routesData.add(new RouteData(route.routeMatch(), null, ImmutableList.of(), null));
         } else if (action.cluster() != null) {
           prefixedName = prefixedClusterName(action.cluster());
           clusters.add(prefixedName);
           clusterNameMap.put(prefixedName, action.cluster());
           ClientInterceptor filters = createFilters(filterConfigs, virtualHost, route, null);
-          routesData.add(new RouteData(route.routeMatch(), route.routeAction(), filters));
+          routesData.add(new RouteData(route.routeMatch(), action, filters, parsedServiceConfig));
         } else if (action.weightedClusters() != null) {
           ImmutableList.Builder<ClientInterceptor> filterList = ImmutableList.builder();
           for (ClusterWeight weightedCluster : action.weightedClusters()) {
@@ -799,7 +783,7 @@ final class XdsNameResolver extends NameResolver {
             filterList.add(createFilters(filterConfigs, virtualHost, route, weightedCluster));
           }
           routesData.add(
-              new RouteData(route.routeMatch(), route.routeAction(), filterList.build()));
+              new RouteData(route.routeMatch(), action, filterList.build(), parsedServiceConfig));
         } else if (action.namedClusterSpecifierPluginConfig() != null) {
           PluginConfig pluginConfig = action.namedClusterSpecifierPluginConfig().config();
           if (pluginConfig instanceof RlsPluginConfig) {
@@ -809,7 +793,7 @@ final class XdsNameResolver extends NameResolver {
             rlsPluginConfigMap.put(prefixedName, (RlsPluginConfig) pluginConfig);
           }
           ClientInterceptor filters = createFilters(filterConfigs, virtualHost, route, null);
-          routesData.add(new RouteData(route.routeMatch(), route.routeAction(), filters));
+          routesData.add(new RouteData(route.routeMatch(), action, filters, parsedServiceConfig));
         } else {
           // Discard route
         }
@@ -864,7 +848,7 @@ final class XdsNameResolver extends NameResolver {
       }
       // Make newly added clusters selectable by config selector and deleted clusters no longer
       // selectable.
-      routingConfig = new RoutingConfig(xdsConfig, httpMaxStreamDurationNano, routesData.build());
+      routingConfig = new RoutingConfig(xdsConfig, routesData.build());
       for (String cluster : deletedClusters) {
         int count = clusterRefs.get(cluster).refCount.decrementAndGet();
         if (count == 0) {
@@ -955,21 +939,18 @@ final class XdsNameResolver extends NameResolver {
    */
   private static class RoutingConfig {
     final XdsConfig xdsConfig;
-    final long fallbackTimeoutNano;
     final ImmutableList<RouteData> routes;
     final Status errorStatus;
 
     private RoutingConfig(
-        XdsConfig xdsConfig, long fallbackTimeoutNano, ImmutableList<RouteData> routes) {
+        XdsConfig xdsConfig, ImmutableList<RouteData> routes) {
       this.xdsConfig = checkNotNull(xdsConfig, "xdsConfig");
-      this.fallbackTimeoutNano = fallbackTimeoutNano;
       this.routes = checkNotNull(routes, "routes");
       this.errorStatus = null;
     }
 
     private RoutingConfig(Status errorStatus) {
       this.xdsConfig = null;
-      this.fallbackTimeoutNano = 0;
       this.routes = null;
       this.errorStatus = checkNotNull(errorStatus, "errorStatus");
       checkArgument(!errorStatus.isOk(), "errorStatus should not be okay");
@@ -987,20 +968,27 @@ final class XdsNameResolver extends NameResolver {
      * clusters.
      */
     final ImmutableList<ClientInterceptor> filterChoices;
+    /** Parsed method config shared by RPCs using this route; null for non-forwarding actions. */
+    @Nullable
+    final ConfigOrError parsedServiceConfig;
 
-    RouteData(RouteMatch routeMatch, @Nullable RouteAction routeAction, ClientInterceptor filter) {
-      this(routeMatch, routeAction, ImmutableList.of(filter));
+    RouteData(RouteMatch routeMatch, @Nullable RouteAction routeAction, ClientInterceptor filter,
+        @Nullable ConfigOrError parsedServiceConfig) {
+      this(routeMatch, routeAction, ImmutableList.of(filter), parsedServiceConfig);
     }
 
     RouteData(
         RouteMatch routeMatch,
         @Nullable RouteAction routeAction,
-        ImmutableList<ClientInterceptor> filterChoices) {
+        ImmutableList<ClientInterceptor> filterChoices,
+        @Nullable ConfigOrError parsedServiceConfig) {
       this.routeMatch = checkNotNull(routeMatch, "routeMatch");
       checkArgument(
           routeAction == null || !filterChoices.isEmpty(),
           "filter may be empty only for non-forwarding action");
       this.routeAction = routeAction;
+      this.parsedServiceConfig = routeAction == null ? null
+          : checkNotNull(parsedServiceConfig, "parsedServiceConfig");
       if (routeAction != null && routeAction.weightedClusters() != null) {
         checkArgument(
             routeAction.weightedClusters().size() == filterChoices.size(),
@@ -1201,6 +1189,7 @@ final class XdsNameResolver extends NameResolver {
 
         @Override
         public void start(Listener<RespT> responseListener, Metadata headers) {
+          checkNotCancelled();
           rawCall.start(createRawListener(method, responseListener), headers);
         }
 
@@ -1224,6 +1213,7 @@ final class XdsNameResolver extends NameResolver {
 
         @Override
         public void start(Listener<RespT> responseListener, Metadata headers) {
+          checkNotCancelled();
           rawCall.start(responseListener, headers);
         }
 
@@ -1247,11 +1237,13 @@ final class XdsNameResolver extends NameResolver {
 
         @Override
         public void start(Listener<RespT> responseListener, Metadata headers) {
+          checkNotCancelled();
           rawCall.start(createRawListener(method, responseListener), headers);
         }
 
         @Override
         public void sendMessage(ReqT message) {
+          checkNotCancelled();
           rawCall.sendMessage(message);
         }
       };
@@ -1283,35 +1275,47 @@ final class XdsNameResolver extends NameResolver {
       };
     }
 
-    private static <ReqT> void sendSerializedMessage(
-        ClientCall<InputStream, ?> rawCall,
-        MethodDescriptor<ReqT, ?> method,
-        ReqT message) {
-      ByteString byteString;
-      try {
-        InputStream stream = method.getRequestMarshaller().stream(message);
-        try {
-          byteString = ExternalProcessorUtil.outboundStreamToByteString(stream);
-        } finally {
-          try {
-            stream.close();
-          } catch (IOException ignored) {
-            // ignore
-          }
-        }
-      } catch (IOException | RuntimeException e) {
-        rawCall.cancel("Failed to read message for raw message interceptor", e);
-        return;
-      } catch (Error e) {
-        rawCall.cancel("Client sendMessage() failed with Error", e);
-        throw e;
-      }
-      rawCall.sendMessage(new KnownLengthInputStream(byteString));
-    }
-
     private abstract static class PartialForwardingClientCall<ReqT, RespT>
         extends ClientCall<ReqT, RespT> {
+      private boolean aborted;
+      private volatile boolean cancelCalled;
+
       protected abstract ClientCall<?, ?> delegate();
+
+      protected void checkNotCancelled() {
+        checkState(!cancelCalled, "call was cancelled");
+      }
+
+      protected void sendSerializedMessage(
+          ClientCall<InputStream, ?> rawCall,
+          MethodDescriptor<ReqT, ?> method,
+          ReqT message) {
+        checkNotCancelled();
+        if (aborted) {
+          return;
+        }
+        ByteString byteString;
+        try {
+          InputStream stream = method.getRequestMarshaller().stream(message);
+          try {
+            byteString = ExternalProcessorUtil.outboundStreamToByteString(stream);
+          } finally {
+            try {
+              stream.close();
+            } catch (IOException ignored) {
+              // ignore
+            }
+          }
+        } catch (IOException | RuntimeException e) {
+          aborted = true;
+          rawCall.cancel("Failed to read message for raw message interceptor", e);
+          return;
+        } catch (Error e) {
+          rawCall.cancel("Client sendMessage() failed with Error", e);
+          throw e;
+        }
+        rawCall.sendMessage(new KnownLengthInputStream(byteString));
+      }
 
       @Override
       public void request(int numMessages) {
@@ -1320,11 +1324,16 @@ final class XdsNameResolver extends NameResolver {
 
       @Override
       public void cancel(@Nullable String message, @Nullable Throwable cause) {
+        cancelCalled = true;
         delegate().cancel(message, cause);
       }
 
       @Override
       public void halfClose() {
+        checkNotCancelled();
+        if (aborted) {
+          return;
+        }
         delegate().halfClose();
       }
 

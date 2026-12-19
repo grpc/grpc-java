@@ -23,7 +23,9 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
 
+import com.google.common.collect.ImmutableList;
 import io.grpc.Attributes;
 import io.grpc.Channel;
 import io.grpc.ChannelLogger;
@@ -31,17 +33,24 @@ import io.grpc.Grpc;
 import io.grpc.InternalChannelz;
 import io.grpc.ManagedChannel;
 import io.grpc.SecurityLevel;
+import io.grpc.Server;
+import io.grpc.alts.internal.AltsProtocolNegotiator.ClientAltsProtocolNegotiatorFactory;
+import io.grpc.alts.internal.AltsProtocolNegotiator.GoogleDefaultProtocolNegotiatorFactory;
 import io.grpc.alts.internal.AltsProtocolNegotiator.LazyChannel;
 import io.grpc.alts.internal.AltsProtocolNegotiator.ServerAltsProtocolNegotiator;
 import io.grpc.alts.internal.TsiFrameProtector.Consumer;
 import io.grpc.alts.internal.TsiPeer.Property;
+import io.grpc.inprocess.InProcessChannelBuilder;
+import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.internal.FixedObjectPool;
 import io.grpc.internal.GrpcAttributes;
 import io.grpc.internal.ObjectPool;
 import io.grpc.internal.TestUtils.NoopChannelLogger;
 import io.grpc.netty.GrpcHttp2ConnectionHandler;
 import io.grpc.netty.InternalProtocolNegotiationEvent;
+import io.grpc.netty.InternalProtocolNegotiator.ProtocolNegotiator;
 import io.grpc.netty.NettyChannelBuilder;
+import io.grpc.stub.StreamObserver;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.CompositeByteBuf;
@@ -65,6 +74,7 @@ import io.netty.handler.codec.http2.Http2ConnectionEncoder;
 import io.netty.handler.codec.http2.Http2FrameReader;
 import io.netty.handler.codec.http2.Http2FrameWriter;
 import io.netty.handler.codec.http2.Http2Settings;
+import io.netty.handler.ssl.SslContext;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.ReferenceCounted;
 import java.nio.ByteBuffer;
@@ -382,6 +392,154 @@ public class AltsProtocolNegotiatorTest {
         .isEqualTo(AltsProtocolNegotiator.DEFAULT_ALTS_MAX_CONCURRENT_HANDSHAKES);
   }
 
+  @Test
+  public void serverSemaphoreExhaustion_doesNotBlockClients() throws Exception {
+    try (IsolationFixture fixture = new IsolationFixture()) {
+      fixture.drain(AltsProtocolNegotiator.serverHandshakeSemaphore);
+
+      ProtocolNegotiator serverNegotiator = fixture.track(new ServerAltsProtocolNegotiator(
+          FakeTsiHandshaker.clientHandshakerFactory(), new LazyChannel(fixture.handshakerPool)));
+      EmbeddedChannel blockedServer = fixture.startChannel(
+          serverNegotiator.newHandler(capturingGrpcHandler()));
+      assertThat(blockedServer.outboundMessages()).isEmpty();
+
+      ProtocolNegotiator clientNegotiator = fixture.track(new ClientAltsProtocolNegotiatorFactory(
+          ImmutableList.<String>of(), fixture.handshakerPool).newNegotiator());
+      EmbeddedChannel unblockedClient = fixture.startChannel(
+          clientNegotiator.newHandler(capturingGrpcHandler()));
+      assertThat(unblockedClient.outboundMessages()).hasSize(1);
+
+      ProtocolNegotiator googleDefaultNegotiator = fixture.newGoogleDefaultNegotiator();
+      EmbeddedChannel unblockedDirectPathClient = fixture.startChannel(
+          googleDefaultNegotiator.newHandler(fixture.newDirectPathGrpcHandler()));
+      assertThat(unblockedDirectPathClient.outboundMessages()).hasSize(1);
+      assertThat(fixture.handshakerRequests.get()).isEqualTo(2);
+
+      fixture.releaseOneDrainedPermit();
+      blockedServer.runPendingTasks();
+      assertThat(blockedServer.outboundMessages()).hasSize(1);
+    }
+  }
+
+  @Test
+  public void clientSemaphoreExhaustion_doesNotBlockServer() throws Exception {
+    try (IsolationFixture fixture = new IsolationFixture()) {
+      fixture.drain(AltsProtocolNegotiator.clientHandshakeSemaphore);
+
+      ProtocolNegotiator clientNegotiator = fixture.track(new ClientAltsProtocolNegotiatorFactory(
+          ImmutableList.<String>of(), fixture.handshakerPool).newNegotiator());
+      EmbeddedChannel blockedClient = fixture.startChannel(
+          clientNegotiator.newHandler(capturingGrpcHandler()));
+      assertThat(blockedClient.outboundMessages()).isEmpty();
+
+      ProtocolNegotiator googleDefaultNegotiator = fixture.newGoogleDefaultNegotiator();
+      EmbeddedChannel blockedDirectPathClient = fixture.startChannel(
+          googleDefaultNegotiator.newHandler(fixture.newDirectPathGrpcHandler()));
+      assertThat(blockedDirectPathClient.outboundMessages()).isEmpty();
+      assertThat(fixture.handshakerRequests.get()).isEqualTo(0);
+
+      ProtocolNegotiator serverNegotiator = fixture.track(
+          AltsProtocolNegotiator.serverAltsProtocolNegotiator(fixture.handshakerPool));
+      EmbeddedChannel unblockedServer = fixture.startChannel(
+          serverNegotiator.newHandler(capturingGrpcHandler()));
+      unblockedServer.writeInbound(
+          Unpooled.wrappedBuffer(MockAltsHandshakerResp.getOutFrame().toByteArray()));
+      assertThat(unblockedServer.outboundMessages()).hasSize(1);
+      assertThat(fixture.handshakerRequests.get()).isEqualTo(1);
+
+      fixture.releaseOneDrainedPermit();
+      blockedClient.runPendingTasks();
+      assertThat(blockedClient.outboundMessages()).hasSize(1);
+
+      fixture.releaseOneDrainedPermit();
+      blockedDirectPathClient.runPendingTasks();
+      assertThat(blockedDirectPathClient.outboundMessages()).hasSize(1);
+    }
+  }
+
+  private final class IsolationFixture implements AutoCloseable {
+    final AtomicInteger handshakerRequests = new AtomicInteger();
+    final Server handshakerServer;
+    final ManagedChannel handshakerChannel;
+    final ObjectPool<Channel> handshakerPool;
+    final Attributes.Key<String> originalClusterKey =
+        GoogleDefaultProtocolNegotiatorFactory.clusterNameAttrKey;
+    final Attributes.Key<String> testClusterKey =
+        Attributes.Key.create("io.grpc.xds.InternalXdsAttributes.clusterName");
+    final EmbeddedChannel permHolder = new EmbeddedChannel(new ChannelInboundHandlerAdapter());
+    final List<EmbeddedChannel> testChannels = new ArrayList<>();
+    final List<ProtocolNegotiator> negotiators = new ArrayList<>();
+    AsyncSemaphore drainedSemaphore;
+    int drainedPermits;
+
+    IsolationFixture() throws Exception {
+      // setup() opens `channel` with ServerAltsProtocolNegotiator, holding one server permit.
+      channel.finishAndReleaseAll();
+      String serverName = InProcessServerBuilder.generateName();
+      handshakerServer = startFakeHandshakerServer(serverName, handshakerRequests);
+      handshakerChannel = InProcessChannelBuilder.forName(serverName).directExecutor().build();
+      handshakerPool = new FixedObjectPool<>(handshakerChannel);
+    }
+
+    void drain(AsyncSemaphore semaphore) {
+      int maxHandshakes = AltsProtocolNegotiator.getAltsMaxConcurrentHandshakes();
+      drainedSemaphore = semaphore;
+      ChannelHandlerContext ctx = permHolder.pipeline().firstContext();
+      for (int i = 0; i < maxHandshakes; i++) {
+        assertThat(semaphore.acquire(ctx).isSuccess()).isTrue();
+        drainedPermits++;
+      }
+    }
+
+    void releaseOneDrainedPermit() {
+      drainedSemaphore.release();
+      drainedPermits--;
+    }
+
+    EmbeddedChannel startChannel(ChannelHandler handler) {
+      EmbeddedChannel testChannel = new EmbeddedChannel(new KickNegotiationHandler(handler));
+      testChannels.add(testChannel);
+      return testChannel;
+    }
+
+    ProtocolNegotiator track(ProtocolNegotiator negotiator) {
+      negotiators.add(negotiator);
+      return negotiator;
+    }
+
+    ProtocolNegotiator newGoogleDefaultNegotiator() {
+      GoogleDefaultProtocolNegotiatorFactory.clusterNameAttrKey = testClusterKey;
+      return track(
+          new GoogleDefaultProtocolNegotiatorFactory(
+              ImmutableList.<String>of(), handshakerPool, mock(SslContext.class))
+              .newNegotiator());
+    }
+
+    CapturingGrpcHttp2ConnectionHandler newDirectPathGrpcHandler() {
+      return capturingGrpcHandler(
+          Attributes.newBuilder().set(testClusterKey, "api.googleapis.com").build());
+    }
+
+    @Override
+    public void close() {
+      GoogleDefaultProtocolNegotiatorFactory.clusterNameAttrKey = originalClusterKey;
+      // Release drained permits before closing channels so any still-queued handlers acquire and
+      // immediately release via handlerRemoved0() without leaving stale promises in the queue.
+      for (; drainedPermits > 0; drainedPermits--) {
+        drainedSemaphore.release();
+      }
+      for (EmbeddedChannel testChannel : testChannels) {
+        testChannel.finishAndReleaseAll();
+      }
+      permHolder.finishAndReleaseAll();
+      for (ProtocolNegotiator negotiator : negotiators) {
+        negotiator.close();
+      }
+      handshakerChannel.shutdownNow();
+      handshakerServer.shutdownNow();
+    }
+  }
+
   private void doHandshake() throws Exception {
     // Capture the client frame and add to the server.
     assertEquals(1, channel.outboundMessages().size());
@@ -412,7 +570,43 @@ public class AltsProtocolNegotiatorTest {
     assertNotNull(grpcHandler.attrs);
   }
 
+  private static Server startFakeHandshakerServer(
+      String serverName, final AtomicInteger handshakerRequests) throws Exception {
+    return InProcessServerBuilder.forName(serverName)
+        .directExecutor()
+        .addService(
+            new HandshakerServiceGrpc.HandshakerServiceImplBase() {
+              @Override
+              public StreamObserver<HandshakerReq> doHandshake(
+                  final StreamObserver<HandshakerResp> responseObserver) {
+                return new StreamObserver<HandshakerReq>() {
+                  @Override
+                  public void onNext(HandshakerReq req) {
+                    handshakerRequests.incrementAndGet();
+                    int bytesConsumed =
+                        req.hasServerStart() ? req.getServerStart().getInBytes().size() : 0;
+                    responseObserver.onNext(MockAltsHandshakerResp.getOkResponse(bytesConsumed));
+                  }
+
+                  @Override
+                  public void onError(Throwable t) {}
+
+                  @Override
+                  public void onCompleted() {
+                    responseObserver.onCompleted();
+                  }
+                };
+              }
+            })
+        .build()
+        .start();
+  }
+
   private CapturingGrpcHttp2ConnectionHandler capturingGrpcHandler() {
+    return capturingGrpcHandler(Attributes.EMPTY);
+  }
+
+  private CapturingGrpcHttp2ConnectionHandler capturingGrpcHandler(Attributes eagAttributes) {
     // Netty Boilerplate.  We don't really need any of this, but there is a tight coupling
     // between an Http2ConnectionHandler and its dependencies.
     Http2Connection connection = new DefaultHttp2Connection(true);
@@ -423,18 +617,32 @@ public class AltsProtocolNegotiatorTest {
     DefaultHttp2ConnectionDecoder decoder =
         new DefaultHttp2ConnectionDecoder(connection, encoder, frameReader);
 
-    return new CapturingGrpcHttp2ConnectionHandler(decoder, encoder, new Http2Settings());
+    return new CapturingGrpcHttp2ConnectionHandler(
+        decoder, encoder, new Http2Settings(), eagAttributes);
   }
 
   private final class CapturingGrpcHttp2ConnectionHandler extends GrpcHttp2ConnectionHandler {
 
     private Attributes attrs;
+    private final Attributes eagAttributes;
 
     private CapturingGrpcHttp2ConnectionHandler(
         Http2ConnectionDecoder decoder,
         Http2ConnectionEncoder encoder,
-        Http2Settings initialSettings) {
+        Http2Settings initialSettings,
+        Attributes eagAttributes) {
       super(null, decoder, encoder, initialSettings, new NoopChannelLogger());
+      this.eagAttributes = eagAttributes;
+    }
+
+    @Override
+    public String getAuthority() {
+      return "localhost:8080";
+    }
+
+    @Override
+    public Attributes getEagAttributes() {
+      return eagAttributes;
     }
 
     @Override

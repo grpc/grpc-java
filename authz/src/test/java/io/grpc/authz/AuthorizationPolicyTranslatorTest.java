@@ -300,6 +300,34 @@ public class AuthorizationPolicyTranslatorTest {
   }
 
   @Test
+  public void unsupportedMixedCaseGrpcPrefixHeaders() throws Exception {
+    String policy = "{"
+        + " \"name\" : \"authz\" ,"
+        + " \"allow_rules\": ["
+        + "   {"
+        + "     \"name\": \"allow_access\","
+        + "     \"request\": {"
+        + "       \"headers\": ["
+        + "         {"
+        + "           \"key\": \"GRPC-xxx\","
+        + "           \"values\": ["
+        + "             \"foo\""
+        + "           ]"
+        + "         }"
+        + "       ]"
+        + "     }"
+        + "   }"
+        + " ]"
+        + "}";
+    try {
+      AuthorizationPolicyTranslator.translate(policy);
+      fail("exception expected");
+    } catch (IllegalArgumentException iae) {
+      assertThat(iae).hasMessageThat().isEqualTo("Unsupported \"key\" GRPC-xxx");
+    }
+  }
+
+  @Test
   public void unsupportedHostHeaders() throws Exception {
     String policy = "{"
         + " \"name\" : \"authz\" ,"
