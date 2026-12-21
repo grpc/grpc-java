@@ -16,19 +16,23 @@
 
 package io.grpc.xds;
 
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.BaseEncoding;
+import com.google.common.testing.EqualsTester;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Duration;
+import com.google.protobuf.InvalidProtocolBufferException;
 import io.envoyproxy.envoy.config.core.v3.GrpcService;
 import io.envoyproxy.envoy.extensions.grpc_service.call_credentials.access_token.v3.AccessTokenCredentials;
 import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.google_default.v3.GoogleDefaultCredentials;
 import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.insecure.v3.InsecureCredentials;
 import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.local.v3.LocalCredentials;
+import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.tls.v3.TlsCredentials;
 import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.xds.v3.XdsCredentials;
 import io.grpc.Attributes;
 import io.grpc.CallCredentials;
@@ -52,8 +56,6 @@ import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
 import java.io.InputStream;
 import java.util.Collections;
 import java.util.Optional;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -61,9 +63,6 @@ import org.mockito.Mockito;
 
 @RunWith(JUnit4.class)
 public class GrpcServiceConfigParserTest {
-
-  private static final String CALL_CREDENTIALS_CLASS_NAME =
-      "io.grpc.xds.GrpcServiceConfigParser$SecurityAwareAccessTokenCredentials";
 
   private static BootstrapInfo dummyBootstrapInfo() {
     return dummyBootstrapInfo(Optional.empty());
@@ -129,8 +128,13 @@ public class GrpcServiceConfigParserTest {
 
     // Assert call credentials
     assertThat(config.googleGrpc().callCredentials().isPresent()).isTrue();
-    assertThat(config.googleGrpc().callCredentials().get().getClass().getName())
-        .isEqualTo(CALL_CREDENTIALS_CLASS_NAME);
+    RecordingMetadataApplier applier = new RecordingMetadataApplier();
+    config.googleGrpc().callCredentials().get().applyRequestMetadata(
+        new FakeRequestInfo(SecurityLevel.PRIVACY_AND_INTEGRITY), Runnable::run, applier);
+    assertThat(applier.applied).isTrue();
+    assertThat(applier.appliedHeaders.get(
+        Metadata.Key.of("Authorization", Metadata.ASCII_STRING_MARSHALLER)))
+        .isEqualTo("Bearer test_token");
 
     // Assert timeout
     assertThat(config.timeout().isPresent()).isTrue();
@@ -187,6 +191,38 @@ public class GrpcServiceConfigParserTest {
   }
 
   @Test
+  public void parse_untrustedServer_ignoresInitialMetadataWithoutValidating()
+      throws GrpcServiceParseException {
+    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
+    GrpcService.GoogleGrpc googleGrpc = GrpcService.GoogleGrpc.newBuilder().setTargetUri("test_uri")
+        .addChannelCredentialsPlugin(insecureCreds).build();
+    io.envoyproxy.envoy.config.core.v3.HeaderValue validHeader =
+        io.envoyproxy.envoy.config.core.v3.HeaderValue.newBuilder()
+            .setKey("x-custom").setValue("val").build();
+    io.envoyproxy.envoy.config.core.v3.HeaderValue invalidHeader =
+        io.envoyproxy.envoy.config.core.v3.HeaderValue.newBuilder()
+            .setKey("grpc-illegal").setValue("bad\n").build();
+    GrpcService grpcService = GrpcService.newBuilder().setGoogleGrpc(googleGrpc)
+        .addInitialMetadata(validHeader)
+        .addInitialMetadata(invalidHeader)
+        .build();
+
+    ConfiguredChannelCredentials overrideChannelCreds = ConfiguredChannelCredentials.create(
+        InsecureChannelCredentials.create(),
+        new GrpcServiceConfigParser.ProtoChannelCredsConfig(
+            GrpcServiceConfigParser.INSECURE_CREDENTIALS_TYPE_URL, insecureCreds));
+    AllowedGrpcServices servicesMap = AllowedGrpcServices.create(ImmutableMap.of(
+        "test_uri",
+        AllowedGrpcService.builder().configuredChannelCredentials(overrideChannelCreds).build()));
+    BootstrapInfo bootstrapInfo =
+        dummyBootstrapInfo(Optional.of(GrpcBootstrapImplConfig.create(servicesMap)));
+
+    GrpcServiceConfig config = parse(grpcService, bootstrapInfo, dummyServerInfo(false));
+
+    assertThat(config.initialMetadata()).isEmpty();
+  }
+
+  @Test
   public void parse_disallowedInitialMetadata() {
     Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
     GrpcService.GoogleGrpc googleGrpc = GrpcService.GoogleGrpc.newBuilder().setTargetUri("test_uri")
@@ -223,13 +259,17 @@ public class GrpcServiceConfigParserTest {
 
   @Test
   public void parse_missingGoogleGrpc() {
-    GrpcService grpcService = GrpcService.newBuilder().build();
+    GrpcService grpcService = GrpcService.newBuilder()
+        .addInitialMetadata(io.envoyproxy.envoy.config.core.v3.HeaderValue.newBuilder()
+            .setKey("x-secret").setValue("do-not-leak"))
+        .build();
     GrpcServiceParseException exception = assertThrows(GrpcServiceParseException.class,
         () -> parse(grpcService,
                     dummyBootstrapInfo(),
-            dummyServerInfo()));
+            dummyServerInfo(false)));
     assertThat(exception).hasMessageThat()
-        .startsWith("Unsupported: GrpcService must have GoogleGrpc, got: ");
+        .isEqualTo("Unsupported: GrpcService must have GoogleGrpc");
+    assertThat(exception).hasMessageThat().doesNotContain("do-not-leak");
   }
 
   @Test
@@ -284,20 +324,16 @@ public class GrpcServiceConfigParserTest {
   }
 
   @Test
-  public void parse_localCredentials() throws GrpcServiceParseException {
+  public void parse_localCredentials() {
     Any localCreds = Any.pack(LocalCredentials.getDefaultInstance());
-    Any accessTokenCreds =
-        Any.pack(AccessTokenCredentials.newBuilder().setToken("test_token").build());
     GrpcService.GoogleGrpc googleGrpc = GrpcService.GoogleGrpc.newBuilder().setTargetUri("test_uri")
-        .addChannelCredentialsPlugin(localCreds).addCallCredentialsPlugin(accessTokenCreds).build();
+        .addChannelCredentialsPlugin(localCreds).build();
     GrpcService grpcService = GrpcService.newBuilder().setGoogleGrpc(googleGrpc).build();
 
     GrpcServiceParseException exception = assertThrows(GrpcServiceParseException.class,
-            () -> parse(grpcService,
-                    dummyBootstrapInfo(),
-            dummyServerInfo()));
+        () -> parse(grpcService, dummyBootstrapInfo(), dummyServerInfo()));
     assertThat(exception).hasMessageThat()
-        .contains("LocalCredentials are not supported in grpc-java");
+        .isEqualTo("No valid supported channel_credentials found");
   }
 
   @Test
@@ -327,21 +363,57 @@ public class GrpcServiceConfigParserTest {
 
   @Test
   public void parse_tlsCredentials_notSupported() {
-    Any tlsCreds = Any
-        .pack(io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.tls.v3.TlsCredentials
-            .getDefaultInstance());
-    Any accessTokenCreds =
-        Any.pack(AccessTokenCredentials.newBuilder().setToken("test_token").build());
+    Any tlsCreds = Any.pack(TlsCredentials.getDefaultInstance());
     GrpcService.GoogleGrpc googleGrpc = GrpcService.GoogleGrpc.newBuilder().setTargetUri("test_uri")
-        .addChannelCredentialsPlugin(tlsCreds).addCallCredentialsPlugin(accessTokenCreds).build();
+        .addChannelCredentialsPlugin(tlsCreds).build();
     GrpcService grpcService = GrpcService.newBuilder().setGoogleGrpc(googleGrpc).build();
 
     GrpcServiceParseException exception = assertThrows(GrpcServiceParseException.class,
-            () -> parse(grpcService,
-                    dummyBootstrapInfo(),
-            dummyServerInfo()));
+        () -> parse(grpcService, dummyBootstrapInfo(), dummyServerInfo()));
     assertThat(exception).hasMessageThat()
-        .contains("TlsCredentials input stream construction pending");
+        .isEqualTo("No valid supported channel_credentials found");
+  }
+
+  @Test
+  public void parse_localChannelCredentials_skippedForFallbackPlugin()
+      throws GrpcServiceParseException {
+    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
+    GrpcService grpcService = GrpcService.newBuilder()
+        .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+            .setTargetUri("test_uri")
+            .addChannelCredentialsPlugin(Any.pack(LocalCredentials.getDefaultInstance()))
+            .addChannelCredentialsPlugin(insecureCreds))
+        .build();
+
+    GrpcServiceConfig config = parse(grpcService, dummyBootstrapInfo(), dummyServerInfo());
+
+    assertThat(config.googleGrpc().configuredChannelCredentials().channelCredentials())
+        .isInstanceOf(InsecureChannelCredentials.class);
+    GrpcServiceConfigParser.ProtoChannelCredsConfig credsConfig =
+        (GrpcServiceConfigParser.ProtoChannelCredsConfig)
+            config.googleGrpc().configuredChannelCredentials().channelCredsConfig();
+    assertThat(credsConfig.configProto()).isEqualTo(insecureCreds);
+  }
+
+  @Test
+  public void parse_tlsChannelCredentials_skippedForFallbackPlugin()
+      throws GrpcServiceParseException {
+    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
+    GrpcService grpcService = GrpcService.newBuilder()
+        .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+            .setTargetUri("test_uri")
+            .addChannelCredentialsPlugin(Any.pack(TlsCredentials.getDefaultInstance()))
+            .addChannelCredentialsPlugin(insecureCreds))
+        .build();
+
+    GrpcServiceConfig config = parse(grpcService, dummyBootstrapInfo(), dummyServerInfo());
+
+    assertThat(config.googleGrpc().configuredChannelCredentials().channelCredentials())
+        .isInstanceOf(InsecureChannelCredentials.class);
+    GrpcServiceConfigParser.ProtoChannelCredsConfig credsConfig =
+        (GrpcServiceConfigParser.ProtoChannelCredsConfig)
+            config.googleGrpc().configuredChannelCredentials().channelCredsConfig();
+    assertThat(credsConfig.configProto()).isEqualTo(insecureCreds);
   }
 
   @Test
@@ -376,6 +448,61 @@ public class GrpcServiceConfigParserTest {
             dummyBootstrapInfo(),
             dummyServerInfo());
     assertThat(config.googleGrpc().callCredentials().isPresent()).isFalse();
+  }
+
+  @Test
+  public void parse_nonStandardTypeUrlPrefixCallCredentials_ignored()
+      throws GrpcServiceParseException {
+    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
+    Any customPrefixAccessToken = Any.newBuilder()
+        .setTypeUrl(
+            "example.com/envoy.extensions.grpc_service.call_credentials."
+                + "access_token.v3.AccessTokenCredentials")
+        .setValue(AccessTokenCredentials.newBuilder().setToken("test_token").build().toByteString())
+        .build();
+    GrpcService grpcService = GrpcService.newBuilder()
+        .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+            .setTargetUri("test_uri")
+            .addChannelCredentialsPlugin(insecureCreds)
+            .addCallCredentialsPlugin(customPrefixAccessToken))
+        .build();
+
+    GrpcServiceConfig config = parse(grpcService, dummyBootstrapInfo(), dummyServerInfo());
+    assertThat(config.googleGrpc().callCredentials().isPresent()).isFalse();
+  }
+
+  @Test
+  public void parse_unsupportedCallCredentials_skippedForFollowingAccessToken()
+      throws GrpcServiceParseException {
+    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
+    Any unknownPlugin = Any.pack(Duration.getDefaultInstance());
+    Any customPrefixAccessToken = Any.newBuilder()
+        .setTypeUrl(
+            "example.com/envoy.extensions.grpc_service.call_credentials."
+                + "access_token.v3.AccessTokenCredentials")
+        .setValue(
+            AccessTokenCredentials.newBuilder().setToken("wrong_token").build().toByteString())
+        .build();
+    Any validAccessToken =
+        Any.pack(AccessTokenCredentials.newBuilder().setToken("valid_token").build());
+    GrpcService grpcService = GrpcService.newBuilder()
+        .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+            .setTargetUri("test_uri")
+            .addChannelCredentialsPlugin(insecureCreds)
+            .addCallCredentialsPlugin(unknownPlugin)
+            .addCallCredentialsPlugin(customPrefixAccessToken)
+            .addCallCredentialsPlugin(validAccessToken))
+        .build();
+
+    GrpcServiceConfig config = parse(grpcService, dummyBootstrapInfo(), dummyServerInfo());
+    assertThat(config.googleGrpc().callCredentials().isPresent()).isTrue();
+    RecordingMetadataApplier applier = new RecordingMetadataApplier();
+    config.googleGrpc().callCredentials().get().applyRequestMetadata(
+        new FakeRequestInfo(SecurityLevel.PRIVACY_AND_INTEGRITY), Runnable::run, applier);
+    assertThat(applier.applied).isTrue();
+    assertThat(applier.appliedHeaders.get(
+        Metadata.Key.of("Authorization", Metadata.ASCII_STRING_MARSHALLER)))
+        .isEqualTo("Bearer valid_token");
   }
 
   @Test
@@ -467,6 +594,42 @@ public class GrpcServiceConfigParserTest {
   }
 
   @Test
+  public void parse_untrustedControlPlane_ignoresMalformedAndValidProtoCredentials()
+      throws GrpcServiceParseException {
+    Any malformedChannelCreds = Any.newBuilder()
+        .setTypeUrl(GrpcServiceConfigParser.XDS_CREDENTIALS_TYPE_URL)
+        .setValue(ByteString.copyFrom(new byte[] {1, 2, 3}))
+        .build();
+    Any validCallCreds =
+        Any.pack(AccessTokenCredentials.newBuilder().setToken("untrusted_token").build());
+    Any malformedCallCreds = Any.pack(AccessTokenCredentials.newBuilder().setToken("").build());
+    GrpcService grpcService = GrpcService.newBuilder()
+        .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+            .setTargetUri("test_uri")
+            .addChannelCredentialsPlugin(malformedChannelCreds)
+            .addCallCredentialsPlugin(validCallCreds)
+            .addCallCredentialsPlugin(malformedCallCreds))
+        .build();
+
+    ConfiguredChannelCredentials overrideChannelCreds = ConfiguredChannelCredentials.create(
+        GoogleDefaultChannelCredentials.create(),
+        new GrpcServiceConfigParser.ProtoChannelCredsConfig(
+            GrpcServiceConfigParser.GOOGLE_DEFAULT_CREDENTIALS_TYPE_URL,
+            Any.pack(GoogleDefaultCredentials.getDefaultInstance())));
+    AllowedGrpcServices servicesMap = AllowedGrpcServices.create(ImmutableMap.of(
+        "test_uri",
+        AllowedGrpcService.builder().configuredChannelCredentials(overrideChannelCreds).build()));
+    BootstrapInfo untrustedBootstrapInfo =
+        dummyBootstrapInfo(Optional.of(GrpcBootstrapImplConfig.create(servicesMap)));
+
+    GrpcServiceConfig config = parse(grpcService, untrustedBootstrapInfo, dummyServerInfo(false));
+
+    assertThat(config.googleGrpc().configuredChannelCredentials())
+        .isEqualTo(overrideChannelCreds);
+    assertThat(config.googleGrpc().callCredentials().isPresent()).isFalse();
+  }
+
+  @Test
   public void parse_invalidTimeout() {
     Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
     GrpcService.GoogleGrpc googleGrpc = GrpcService.GoogleGrpc.newBuilder().setTargetUri("test_uri")
@@ -514,6 +677,24 @@ public class GrpcServiceConfigParserTest {
         .contains("Target URI scheme is not resolvable");
   }
 
+  @Test
+  public void parse_xdsCredentials_unsupportedFallbackDoesNotSkipToNextPlugin() {
+    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
+    Any xdsWithTlsFallback = Any.pack(XdsCredentials.newBuilder()
+        .setFallbackCredentials(Any.pack(TlsCredentials.getDefaultInstance())).build());
+    GrpcService grpcService = GrpcService.newBuilder()
+        .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+            .setTargetUri("test_uri")
+            .addChannelCredentialsPlugin(xdsWithTlsFallback)
+            .addChannelCredentialsPlugin(insecureCreds))
+        .build();
+
+    GrpcServiceParseException exception = assertThrows(
+        GrpcServiceParseException.class,
+        () -> parse(grpcService, dummyBootstrapInfo(), dummyServerInfo()));
+    assertThat(exception).hasMessageThat()
+        .contains("Unsupported fallback credentials type for XdsCredentials");
+  }
 
   @Test
   public void parse_invalidDuration() {
@@ -543,19 +724,52 @@ public class GrpcServiceConfigParserTest {
     GrpcServiceParseException exception = assertThrows(GrpcServiceParseException.class,
         () -> parse(grpcService, dummyBootstrapInfo(), dummyServerInfo()));
     assertThat(exception).hasMessageThat().contains("Failed to parse channel credentials");
+    assertThat(exception).hasCauseThat().isInstanceOf(InvalidProtocolBufferException.class);
+  }
+
+  private static GrpcService xdsFallbackGrpcService(Any fallback) {
+    XdsCredentials xds = XdsCredentials.newBuilder().setFallbackCredentials(fallback).build();
+    GrpcService.GoogleGrpc googleGrpc = GrpcService.GoogleGrpc.newBuilder()
+        .setTargetUri("test_uri")
+        .addChannelCredentialsPlugin(Any.pack(xds))
+        .build();
+    return GrpcService.newBuilder().setGoogleGrpc(googleGrpc).build();
   }
 
   @Test
-  public void parse_unsupportedXdsFallbackCreds() {
-    Any unsupportedFallback = Any.pack(Duration.getDefaultInstance());
-    XdsCredentials xds =
-        XdsCredentials.newBuilder().setFallbackCredentials(unsupportedFallback).build();
-    Any xdsCredsAny = Any.newBuilder()
-        .setTypeUrl(GrpcServiceConfigParser.XDS_CREDENTIALS_TYPE_URL)
-        .setValue(xds.toByteString()).build();
-    GrpcService.GoogleGrpc googleGrpc = GrpcService.GoogleGrpc.newBuilder().setTargetUri("test_uri")
-        .addChannelCredentialsPlugin(xdsCredsAny).build();
-    GrpcService grpcService = GrpcService.newBuilder().setGoogleGrpc(googleGrpc).build();
+  public void parse_xdsFallbackCreds_emptyAnyThrows() {
+    GrpcService grpcService = xdsFallbackGrpcService(Any.getDefaultInstance());
+
+    GrpcServiceParseException exception = assertThrows(GrpcServiceParseException.class,
+        () -> parse(grpcService, dummyBootstrapInfo(), dummyServerInfo()));
+    assertThat(exception).hasMessageThat()
+        .contains("Unsupported fallback credentials type for XdsCredentials");
+  }
+
+  @Test
+  public void parse_xdsFallbackCreds_unknownTypeThrows() {
+    GrpcService grpcService = xdsFallbackGrpcService(Any.pack(Duration.getDefaultInstance()));
+
+    GrpcServiceParseException exception = assertThrows(GrpcServiceParseException.class,
+        () -> parse(grpcService, dummyBootstrapInfo(), dummyServerInfo()));
+    assertThat(exception).hasMessageThat()
+        .contains("Unsupported fallback credentials type for XdsCredentials");
+  }
+
+  @Test
+  public void parse_xdsFallbackCreds_localCredsThrows() {
+    GrpcService grpcService =
+        xdsFallbackGrpcService(Any.pack(LocalCredentials.getDefaultInstance()));
+
+    GrpcServiceParseException exception = assertThrows(GrpcServiceParseException.class,
+        () -> parse(grpcService, dummyBootstrapInfo(), dummyServerInfo()));
+    assertThat(exception).hasMessageThat()
+        .contains("Unsupported fallback credentials type for XdsCredentials");
+  }
+
+  @Test
+  public void parse_xdsFallbackCreds_tlsCredsThrows() {
+    GrpcService grpcService = xdsFallbackGrpcService(Any.pack(TlsCredentials.getDefaultInstance()));
 
     GrpcServiceParseException exception = assertThrows(GrpcServiceParseException.class,
         () -> parse(grpcService, dummyBootstrapInfo(), dummyServerInfo()));
@@ -579,6 +793,7 @@ public class GrpcServiceConfigParserTest {
     GrpcServiceParseException exception = assertThrows(GrpcServiceParseException.class,
         () -> parse(grpcService, dummyBootstrapInfo(), dummyServerInfo()));
     assertThat(exception).hasMessageThat().contains("Failed to parse access token credentials");
+    assertThat(exception).hasCauseThat().isInstanceOf(InvalidProtocolBufferException.class);
   }
 
   @Test
@@ -651,20 +866,153 @@ public class GrpcServiceConfigParserTest {
     assertThat(config1.equals(configDifferentProto)).isFalse();
   }
 
+  @Test
+  public void accessTokenCallCredentials_secureConnection_appliesToken() throws Exception {
+    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
+    String token = "a.b+c/d=!~";
+    Any accessTokenCreds =
+        Any.pack(AccessTokenCredentials.newBuilder().setToken(token).build());
+    GrpcService.GoogleGrpc googleGrpc = GrpcService.GoogleGrpc.newBuilder()
+        .setTargetUri("test_uri")
+        .addChannelCredentialsPlugin(insecureCreds)
+        .addCallCredentialsPlugin(accessTokenCreds)
+        .build();
+    GrpcService grpcService = GrpcService.newBuilder().setGoogleGrpc(googleGrpc).build();
+
+    GrpcServiceConfig config = parse(grpcService, dummyBootstrapInfo(), dummyServerInfo());
+
+    CallCredentials creds = config.googleGrpc().callCredentials().get();
+    RecordingMetadataApplier applier = new RecordingMetadataApplier();
+
+    creds.applyRequestMetadata(
+        new FakeRequestInfo(SecurityLevel.PRIVACY_AND_INTEGRITY), Runnable::run, applier);
+
+    assertThat(applier.applied).isTrue();
+    assertThat(applier.failed).isFalse();
+    assertThat(applier.appliedHeaders.get(
+        Metadata.Key.of("Authorization", Metadata.ASCII_STRING_MARSHALLER)))
+        .isEqualTo("Bearer " + token);
+  }
+
+  @Test
+  public void accessTokenCallCredentials_noneSecurityLevel_failsUnauthenticated()
+      throws Exception {
+    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
+    Any accessTokenCreds =
+        Any.pack(AccessTokenCredentials.newBuilder().setToken("test_token").build());
+    GrpcService.GoogleGrpc googleGrpc = GrpcService.GoogleGrpc.newBuilder()
+        .setTargetUri("test_uri")
+        .addChannelCredentialsPlugin(insecureCreds)
+        .addCallCredentialsPlugin(accessTokenCreds)
+        .build();
+    GrpcService grpcService = GrpcService.newBuilder().setGoogleGrpc(googleGrpc).build();
+
+    GrpcServiceConfig config = parse(grpcService, dummyBootstrapInfo(), dummyServerInfo());
+    CallCredentials creds = config.googleGrpc().callCredentials().get();
+    RecordingMetadataApplier applier = new RecordingMetadataApplier();
+
+    creds.applyRequestMetadata(new FakeRequestInfo(SecurityLevel.NONE), Runnable::run, applier);
+
+    assertThat(applier.applied).isFalse();
+    assertThat(applier.appliedHeaders).isNull();
+    assertThat(applier.failed).isTrue();
+    assertThat(applier.failedStatus.getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(applier.failedStatus.getDescription()).contains("NONE");
+  }
+
+  @Test
+  public void accessTokenCallCredentials_integritySecurityLevel_failsUnauthenticated()
+      throws Exception {
+    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
+    Any accessTokenCreds =
+        Any.pack(AccessTokenCredentials.newBuilder().setToken("test_token").build());
+    GrpcService.GoogleGrpc googleGrpc = GrpcService.GoogleGrpc.newBuilder()
+        .setTargetUri("test_uri")
+        .addChannelCredentialsPlugin(insecureCreds)
+        .addCallCredentialsPlugin(accessTokenCreds)
+        .build();
+    GrpcService grpcService = GrpcService.newBuilder().setGoogleGrpc(googleGrpc).build();
+
+    GrpcServiceConfig config = parse(grpcService, dummyBootstrapInfo(), dummyServerInfo());
+    CallCredentials creds = config.googleGrpc().callCredentials().get();
+    RecordingMetadataApplier applier = new RecordingMetadataApplier();
+
+    creds.applyRequestMetadata(
+        new FakeRequestInfo(SecurityLevel.INTEGRITY), Runnable::run, applier);
+
+    assertThat(applier.applied).isFalse();
+    assertThat(applier.appliedHeaders).isNull();
+    assertThat(applier.failed).isTrue();
+    assertThat(applier.failedStatus.getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(applier.failedStatus.getDescription()).contains("INTEGRITY");
+  }
+
+  @Test
+  public void accessTokenCallCredentials_equalsAndHashCode() throws Exception {
+    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
+    GrpcService serviceA = GrpcService.newBuilder()
+        .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+            .setTargetUri("test_uri")
+            .addChannelCredentialsPlugin(insecureCreds)
+            .addCallCredentialsPlugin(
+                Any.pack(AccessTokenCredentials.newBuilder().setToken("token-a").build())))
+        .build();
+    GrpcService serviceB = GrpcService.newBuilder()
+        .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+            .setTargetUri("test_uri")
+            .addChannelCredentialsPlugin(insecureCreds)
+            .addCallCredentialsPlugin(
+                Any.pack(AccessTokenCredentials.newBuilder().setToken("token-b").build())))
+        .build();
+    new EqualsTester()
+        .addEqualityGroup(
+            parse(serviceA, dummyBootstrapInfo(), dummyServerInfo())
+                .googleGrpc().callCredentials().get(),
+            parse(serviceA, dummyBootstrapInfo(), dummyServerInfo())
+                .googleGrpc().callCredentials().get())
+        .addEqualityGroup(
+            parse(serviceB, dummyBootstrapInfo(), dummyServerInfo())
+                .googleGrpc().callCredentials().get())
+        .testEquals();
+  }
+
+  @Test
+  public void accessTokenCallCredentials_toString_redactsToken() throws Exception {
+    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
+    String secretToken = "super-secret-token";
+    GrpcService grpcService = GrpcService.newBuilder()
+        .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+            .setTargetUri("test_uri")
+            .addChannelCredentialsPlugin(insecureCreds)
+            .addCallCredentialsPlugin(
+                Any.pack(AccessTokenCredentials.newBuilder().setToken(secretToken).build())))
+        .build();
+
+    CallCredentials creds = parse(grpcService, dummyBootstrapInfo(), dummyServerInfo())
+        .googleGrpc().callCredentials().get();
+
+    assertThat(creds.toString()).isEqualTo("AccessTokenCallCredentials{<redacted>}");
+    assertThat(creds.toString()).doesNotContain(secretToken);
+  }
+
   static class RecordingMetadataApplier extends CallCredentials.MetadataApplier {
     boolean applied = false;
     boolean failed = false;
     Metadata appliedHeaders = null;
+    Status failedStatus = null;
 
     @Override
     public void apply(Metadata headers) {
+      checkState(!applied && !failed, "MetadataApplier already invoked");
       applied = true;
       appliedHeaders = headers;
     }
 
     @Override
     public void fail(Status status) {
+      checkState(!applied && !failed, "MetadataApplier already invoked");
       failed = true;
+      failedStatus = status;
     }
   }
 
@@ -714,81 +1062,4 @@ public class GrpcServiceConfigParserTest {
       return Attributes.EMPTY;
     }
   }
-
-
-  @Test
-  public void securityAwareCredentials_secureConnection_appliesToken() throws Exception {
-    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
-    Any accessTokenCreds =
-        Any.pack(AccessTokenCredentials.newBuilder().setToken("test_token").build());
-    GrpcService.GoogleGrpc googleGrpc = GrpcService.GoogleGrpc.newBuilder()
-        .setTargetUri("test_uri")
-        .addChannelCredentialsPlugin(insecureCreds)
-        .addCallCredentialsPlugin(accessTokenCreds)
-        .build();
-    GrpcService grpcService = GrpcService.newBuilder().setGoogleGrpc(googleGrpc).build();
-
-    GrpcServiceConfig config = parse(grpcService,
-        dummyBootstrapInfo(),
-            dummyServerInfo());
-
-    CallCredentials creds = config.googleGrpc().callCredentials().get();
-    RecordingMetadataApplier applier = new RecordingMetadataApplier();
-    CountDownLatch latch = new CountDownLatch(1);
-
-    creds.applyRequestMetadata(
-        new FakeRequestInfo(SecurityLevel.PRIVACY_AND_INTEGRITY),
-        Runnable::run, // Use direct executor to avoid async issues in test
-        new CallCredentials.MetadataApplier() {
-          @Override
-          public void apply(Metadata headers) {
-            applier.apply(headers);
-            latch.countDown();
-          }
-
-          @Override
-          public void fail(Status status) {
-            applier.fail(status);
-            latch.countDown();
-          }
-        });
-
-    latch.await(5, TimeUnit.SECONDS);
-    assertThat(applier.applied).isTrue();
-    assertThat(applier.appliedHeaders.get(
-        Metadata.Key.of("Authorization", Metadata.ASCII_STRING_MARSHALLER)))
-        .isEqualTo("Bearer test_token");
-  }
-
-  @Test
-  public void securityAwareCredentials_insecureConnection_appliesEmptyMetadata() throws Exception {
-    Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
-    Any accessTokenCreds =
-        Any.pack(AccessTokenCredentials.newBuilder().setToken("test_token").build());
-    GrpcService.GoogleGrpc googleGrpc = GrpcService.GoogleGrpc.newBuilder()
-        .setTargetUri("test_uri")
-        .addChannelCredentialsPlugin(insecureCreds)
-        .addCallCredentialsPlugin(accessTokenCreds)
-        .build();
-    GrpcService grpcService = GrpcService.newBuilder().setGoogleGrpc(googleGrpc).build();
-
-    GrpcServiceConfig config = parse(grpcService,
-        dummyBootstrapInfo(),
-            dummyServerInfo());
-
-    CallCredentials creds = config.googleGrpc().callCredentials().get();
-    RecordingMetadataApplier applier = new RecordingMetadataApplier();
-
-    creds.applyRequestMetadata(
-        new FakeRequestInfo(SecurityLevel.NONE),
-        Runnable::run,
-        applier);
-
-    assertThat(applier.applied).isTrue();
-    assertThat(applier.appliedHeaders.get(
-        Metadata.Key.of("Authorization", Metadata.ASCII_STRING_MARSHALLER)))
-        .isNull();
-  }
-
-
 }
