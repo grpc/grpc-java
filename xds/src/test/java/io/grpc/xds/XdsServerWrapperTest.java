@@ -2400,12 +2400,21 @@ public class XdsServerWrapperTest {
     String typeB = "type.googleapis.com/grpc.test.OverrideB";
     RecordingFilterProvider providerA = new RecordingFilterProvider(typeA);
     RecordingFilterProvider providerB = new RecordingFilterProvider(typeB);
+    RbacFilter.Provider rbacProvider = new RbacFilter.Provider();
     FilterRegistry registry = FilterRegistry.newRegistry().register(
-        providerA, providerB, ROUTER_FILTER_PROVIDER);
+        providerA, providerB, rbacProvider, ROUTER_FILTER_PROVIDER);
     RecordingFilterConfig unregistered = new RecordingFilterConfig("type.googleapis.com/unknown");
     assertThat(registry.findOverride(
-        new NamedFilterConfig("f", unregistered), null, ImmutableMap.of("f", unregistered)))
+        new NamedFilterConfig("f", unregistered), ImmutableMap.of(),
+        ImmutableMap.of("f", unregistered)))
         .isNull();
+    // Multi-typeUrl provider (base RBAC + override RBACPerRoute share the same Filter.Provider).
+    RecordingFilterConfig rbacBase = new RecordingFilterConfig(rbacProvider.typeUrls()[0]);
+    RecordingFilterConfig rbacOverride = new RecordingFilterConfig(rbacProvider.typeUrls()[1]);
+    assertThat(registry.findOverride(
+        new NamedFilterConfig("rbac", rbacBase), ImmutableMap.of("rbac", rbacOverride),
+        ImmutableMap.of()))
+        .isSameInstanceAs(rbacOverride);
 
     NamedFilterConfig routerCfg =
         new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
@@ -2543,7 +2552,7 @@ public class XdsServerWrapperTest {
     active.put("second", second);
     active.put("kept", kept);
 
-    Filter.closeUnused(active, Collections.singleton("kept"));
+    FilterRegistry.closeUnused(active, Collections.singleton("kept"));
     assertThat(active.keySet()).containsExactly("kept");
     assertThat(first.closedCount.get()).isEqualTo(1);
     assertThat(second.closedCount.get()).isEqualTo(1);

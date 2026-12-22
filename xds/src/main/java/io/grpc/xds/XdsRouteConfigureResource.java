@@ -232,9 +232,9 @@ class XdsRouteConfigureResource extends XdsResourceType<RdsUpdate> {
         isOptional = filterConfig.getIsOptional();
         anyConfig = filterConfig.getConfig();
       }
-      Filter.UnpackedFilterConfig unpacked;
+      FilterUtils.UnpackedFilterConfig unpacked;
       try {
-        unpacked = Filter.unpackTypedStruct(anyConfig);
+        unpacked = FilterUtils.unpackTypedStruct(anyConfig);
       } catch (InvalidProtocolBufferException e) {
         return StructOrError.fromError(
             "FilterConfig [" + name + "] contains invalid proto: " + e);
