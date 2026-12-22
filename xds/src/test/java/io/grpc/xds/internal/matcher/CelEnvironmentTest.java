@@ -341,6 +341,31 @@ public final class CelEnvironmentTest {
   }
 
   @Test
+  public void headersWrapper_nullHost_omittedFromContainsKeySetAndSize() {
+    Metadata metadata = new Metadata();
+    metadata.put(Metadata.Key.of("x-custom", Metadata.ASCII_STRING_MARSHALLER), "v");
+    metadata.put(Metadata.Key.of("host", Metadata.ASCII_STRING_MARSHALLER), "ignored");
+    MatchContext context = MatchContext.newBuilder()
+        .setMetadata(metadata)
+        .setPath("/p")
+        .setMethod("POST")
+        .build();
+
+    HeadersWrapper headers = new HeadersWrapper(context);
+    assertThat(headers.get("host")).isNull();
+    assertThat(headers.get(":authority")).isNull();
+    assertThat(headers.containsKey("host")).isFalse();
+    assertThat(headers.containsKey(":authority")).isFalse();
+    assertThat(headers.containsKey(":path")).isTrue();
+    assertThat(headers.containsKey(":method")).isTrue();
+    assertThat(headers.containsKey("x-custom")).isTrue();
+    assertThat(headers.get("content-type")).isNull();
+    assertThat(headers.containsKey("content-type")).isFalse();
+    assertThat(headers.keySet()).containsExactly("x-custom", ":path", ":method");
+    assertThat(headers.size()).isEqualTo(3);
+  }
+
+  @Test
   public void celEnvironment_accessAllFields() {
     Metadata metadata = new Metadata();
     metadata.put(Metadata.Key.of("x-request-id", Metadata.ASCII_STRING_MARSHALLER), "id-value");
