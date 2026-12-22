@@ -202,7 +202,7 @@ final class ExtAuthzFilter implements Filter {
   @Nullable
   @Override
   public ClientInterceptor buildClientInterceptor(FilterConfig config,
-      @Nullable FilterConfig overrideConfig, ScheduledExecutorService scheduler) {
+      @Nullable FilterConfig overrideConfig, ClientBuildContext context) {
     if (overrideConfig != null) {
       return null;
     }
@@ -221,7 +221,7 @@ final class ExtAuthzFilter implements Filter {
         new CheckRequestBuilder(extAuthzConfig),
         new CheckResponseHandler(
             new HeaderMutationFilter(extAuthzConfig.decoderHeaderMutationRules())),
-        scheduler);
+        context.scheduler());
   }
 
   @Override

@@ -20,6 +20,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.common.annotations.VisibleForTesting;
 import io.grpc.MetricRecorder;
+import io.grpc.internal.GrpcUtil;
 import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.Filter.NamedFilterConfig;
@@ -49,6 +50,9 @@ final class FilterRegistry {
               new GcpAuthenticationFilter.Provider(),
               new ExternalProcessorFilter.Provider(),
               new ExtAuthzFilter.Provider());
+      if (GrpcUtil.getFlag("GRPC_EXPERIMENTAL_XDS_COMPOSITE_FILTER", false)) {
+        instance.register(new CompositeFilter.Provider());
+      }
     }
     return instance;
   }

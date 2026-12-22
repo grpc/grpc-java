@@ -50,6 +50,7 @@ import io.grpc.internal.ObjectPool;
 import io.grpc.xds.EnvoyServerProtoData.FilterChain;
 import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.NamedFilterConfig;
+import io.grpc.xds.Filter.ServerBuildContext;
 import io.grpc.xds.FilterChainMatchingProtocolNegotiators.FilterChainMatchingHandler.FilterChainSelector;
 import io.grpc.xds.ThreadSafeRandom.ThreadSafeRandomImpl;
 import io.grpc.xds.VirtualHost.Route;
@@ -657,6 +658,7 @@ final class XdsServerWrapper extends Server {
 
       Function<NamedFilterConfig, Filter> filterLookup =
           retainTopLevelFilters(filterConfigs, chainFilters, usedFilters);
+      ServerBuildContext buildContext = new ServerBuildContext(filterLookup);
       ImmutableMap.Builder<Route, ServerInterceptor> perRouteInterceptors =
           new ImmutableMap.Builder<>();
 
@@ -674,7 +676,7 @@ final class XdsServerWrapper extends Server {
             FilterConfig overrideConfig = filterRegistry.findOverride(namedFilter,
                 route.filterConfigOverrides(), virtualHost.filterConfigOverrides());
             ServerInterceptor interceptor = filterLookup.apply(namedFilter)
-                .buildServerInterceptor(namedFilter.filterConfig, overrideConfig);
+                .buildServerInterceptor(namedFilter.filterConfig, overrideConfig, buildContext);
 
             if (interceptor != null) {
               interceptors.add(interceptor);

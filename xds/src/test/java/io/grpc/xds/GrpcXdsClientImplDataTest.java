@@ -18,6 +18,14 @@ package io.grpc.xds;
 
 import static com.google.common.truth.Truth.assertThat;
 import static io.envoyproxy.envoy.config.route.v3.RouteAction.ClusterSpecifierCase.CLUSTER_SPECIFIER_PLUGIN;
+import static io.grpc.xds.CompositeFilterTestHelpers.COMPOSITE_FLAG;
+import static io.grpc.xds.CompositeFilterTestHelpers.compositeAnyRunning;
+import static io.grpc.xds.CompositeFilterTestHelpers.execute;
+import static io.grpc.xds.CompositeFilterTestHelpers.perRouteAnyRunning;
+import static io.grpc.xds.CompositeFilterTestHelpers.skip;
+import static io.grpc.xds.CompositeFilterTestHelpers.supportedDelegateKeys;
+import static io.grpc.xds.CompositeFilterTestHelpers.typeOnlyAny;
+import static io.grpc.xds.CompositeFilterTestHelpers.withSystemProperty;
 import static io.grpc.xds.XdsEndpointResource.GRPC_EXPERIMENTAL_XDS_DUALSTACK_ENDPOINTS;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
@@ -86,6 +94,7 @@ import io.envoyproxy.envoy.config.route.v3.RouteAction.MaxStreamDuration;
 import io.envoyproxy.envoy.config.route.v3.RouteConfiguration;
 import io.envoyproxy.envoy.config.route.v3.WeightedCluster;
 import io.envoyproxy.envoy.extensions.filters.common.fault.v3.FaultDelay;
+import io.envoyproxy.envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute;
 import io.envoyproxy.envoy.extensions.filters.http.fault.v3.FaultAbort;
 import io.envoyproxy.envoy.extensions.filters.http.fault.v3.HTTPFault;
 import io.envoyproxy.envoy.extensions.filters.http.gcp_authn.v3.Audience;
@@ -125,6 +134,8 @@ import io.grpc.lookup.v1.RouteLookupConfig;
 import io.grpc.util.GracefulSwitchLoadBalancer;
 import io.grpc.xds.ClusterSpecifierPlugin.NamedPluginConfig;
 import io.grpc.xds.ClusterSpecifierPlugin.PluginConfig;
+import io.grpc.xds.CompositeFilter.CompositeFilterConfig;
+import io.grpc.xds.CompositeFilterTestHelpers.PropertyScope;
 import io.grpc.xds.Endpoints.LbEndpoint;
 import io.grpc.xds.Endpoints.LocalityLbEndpoints;
 import io.grpc.xds.Filter.FilterConfig;
@@ -1719,6 +1730,165 @@ public class GrpcXdsClientImplDataTest {
         .getErrorDetail()).isEqualTo(
             "HttpFilter [unsupported.filter]"
                 + "(type.googleapis.com/google.protobuf.StringValue) is required but unsupported");
+  }
+
+  private static HttpFilter compositeLdsFilter(boolean isOptional, Any typedConfig) {
+    return HttpFilter.newBuilder()
+        .setName("composite").setIsOptional(isOptional).setTypedConfig(typedConfig).build();
+  }
+
+  private static Any wrappedOverride(boolean isOptional, Any config) {
+    return Any.pack(io.envoyproxy.envoy.config.route.v3.FilterConfig.newBuilder()
+        .setIsOptional(isOptional).setConfig(config).build());
+  }
+
+  @Test
+  public void parseCompositeFilter_flagDisabled_optionalSkippedAndRequiredNacked() {
+    ByteString corrupt = ByteString.copyFrom(new byte[] {(byte) 0x80});
+    Any corruptTop = Any.newBuilder()
+        .setTypeUrl(CompositeFilter.TYPE_URL_EXTENSION_WITH_MATCHER).setValue(corrupt).build();
+    Any corruptOverride = Any.newBuilder()
+        .setTypeUrl(CompositeFilter.TYPE_URL_EXTENSION_WITH_MATCHER_PER_ROUTE)
+        .setValue(corrupt).build();
+    try (PropertyScope compOff = withSystemProperty(COMPOSITE_FLAG, null);
+        PropertyScope extAuthzOff =
+            withSystemProperty("GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_CLIENT", null)) {
+      FilterRegistry defaultRegistry = FilterRegistry.getDefaultRegistry();
+      assertThat(defaultRegistry.get(CompositeFilter.TYPE_URL_EXTENSION_WITH_MATCHER)).isNull();
+      assertThat(defaultRegistry.get(CompositeFilter.TYPE_URL_EXTENSION_WITH_MATCHER_PER_ROUTE))
+          .isNull();
+      for (boolean isForClient : Arrays.asList(true, false)) {
+        assertThat(XdsListenerResource.parseHttpFilter(
+            compositeLdsFilter(true, corruptTop), defaultRegistry, isForClient,
+            getXdsResourceTypeArgs(true))).isNull();
+        assertThat(XdsListenerResource.parseHttpFilter(
+            compositeLdsFilter(false, corruptTop), defaultRegistry, isForClient,
+            getXdsResourceTypeArgs(true)).getErrorDetail())
+            .isEqualTo("HttpFilter [composite]("
+                + CompositeFilter.TYPE_URL_EXTENSION_WITH_MATCHER
+                + ") is required but unsupported for " + (isForClient ? "client" : "server"));
+      }
+      assertThat(XdsRouteConfigureResource.parseOverrideFilterConfigs(
+          ImmutableMap.of("composite", wrappedOverride(true, corruptOverride)),
+          defaultRegistry, getXdsResourceTypeArgs(true)).getStruct()).isEmpty();
+      String expectedRdsError = "HttpFilter [composite]("
+          + CompositeFilter.TYPE_URL_EXTENSION_WITH_MATCHER_PER_ROUTE
+          + ") is required but unsupported";
+      for (Any required : Arrays.asList(
+          perRouteAnyRunning(skip()), wrappedOverride(false, perRouteAnyRunning(skip())))) {
+        assertThat(XdsRouteConfigureResource.parseOverrideFilterConfigs(
+            ImmutableMap.of("composite", required),
+            defaultRegistry, getXdsResourceTypeArgs(true)).getErrorDetail())
+            .isEqualTo(expectedRdsError);
+      }
+      // Required ExtAuthzPerRoute still ACKs when experimental flags are off (1.85/1.86 behavior).
+      StructOrError<Map<String, FilterConfig>> extAuthzOverride =
+          XdsRouteConfigureResource.parseOverrideFilterConfigs(
+              ImmutableMap.of("ext_authz", Any.pack(ExtAuthzPerRoute.getDefaultInstance())),
+              defaultRegistry, getXdsResourceTypeArgs(true));
+      assertThat(extAuthzOverride.getErrorDetail()).isNull();
+      assertThat(extAuthzOverride.getStruct()).containsKey("ext_authz");
+    }
+  }
+
+  @Test
+  public void parseCompositeFilter_flagEnabled_isOptionalStillNacksInvalidInnerConfig() {
+    Any badFault = Any.pack(HTTPFault.newBuilder()
+        .setAbort(FaultAbort.getDefaultInstance()).build());
+    String expected = "Invalid filter config for HttpFilter [composite]: "
+        + "Failed to create matcher: Failed to parse child filter [bad_fault]: "
+        + "HttpFault contains invalid FaultAbort: Unknown error type case: ERRORTYPE_NOT_SET";
+    try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, "true")) {
+      FilterRegistry defaultRegistry = FilterRegistry.getDefaultRegistry();
+      for (boolean isForClient : Arrays.asList(true, false)) {
+        assertThat(XdsListenerResource.parseHttpFilter(
+            compositeLdsFilter(true, compositeAnyRunning(execute("bad_fault", badFault))),
+            defaultRegistry, isForClient, getXdsResourceTypeArgs(true)).getErrorDetail())
+            .isEqualTo(expected);
+      }
+      assertThat(XdsRouteConfigureResource.parseOverrideFilterConfigs(
+          ImmutableMap.of("composite",
+              wrappedOverride(true, perRouteAnyRunning(execute("bad_fault", badFault)))),
+          defaultRegistry, getXdsResourceTypeArgs(true)).getErrorDetail()).isEqualTo(expected);
+    }
+  }
+
+  @Test
+  public void parseCompositeFilter_typedStructOuter_nacked() {
+    String expected = "Invalid filter config for HttpFilter [composite]: Invalid message type: "
+        + Struct.class.getName();
+    FilterRegistry localRegistry = FilterRegistry.newRegistry()
+        .register(new CompositeFilter.Provider());
+    for (boolean isUdpa : Arrays.asList(true, false)) {
+      Any wrappedTop = wrapTypedStruct(isUdpa, CompositeFilter.TYPE_URL_EXTENSION_WITH_MATCHER);
+      assertThat(XdsListenerResource.parseHttpFilter(
+          compositeLdsFilter(false, wrappedTop), localRegistry, true,
+          getXdsResourceTypeArgs(true)).getErrorDetail()).isEqualTo(expected);
+      Any wrappedOv =
+          wrapTypedStruct(isUdpa, CompositeFilter.TYPE_URL_EXTENSION_WITH_MATCHER_PER_ROUTE);
+      assertThat(XdsRouteConfigureResource.parseOverrideFilterConfigs(
+          ImmutableMap.of("composite", wrappedOv), localRegistry, getXdsResourceTypeArgs(true))
+          .getErrorDetail()).isEqualTo(expected);
+    }
+  }
+
+  @Test
+  public void parseCompositeFilter_terminalPosition_nacked() {
+    FilterRegistry localRegistry = FilterRegistry.newRegistry()
+        .register(new CompositeFilter.Provider());
+    HttpConnectionManager hcm = HttpConnectionManager.newBuilder()
+        .addHttpFilters(compositeLdsFilter(false, compositeAnyRunning(skip())))
+        .build();
+    for (boolean isForClient : Arrays.asList(true, false)) {
+      ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+          XdsListenerResource.parseHttpConnectionManager(
+              hcm, localRegistry, isForClient, getXdsResourceTypeArgs(true)));
+      assertThat(e).hasMessageThat()
+          .isEqualTo("The last HttpFilter must be a terminal filter: composite");
+    }
+  }
+
+  private static Any wrapTypedStruct(boolean isUdpa, String typeUrl) {
+    return isUdpa
+        ? Any.pack(TypedStruct.newBuilder().setTypeUrl(typeUrl).build())
+        : Any.pack(com.github.xds.type.v3.TypedStruct.newBuilder().setTypeUrl(typeUrl).build());
+  }
+
+  @Test
+  public void parseCompositeFilter_usesProvidedFilterRegistry() {
+    String customTypeUrl = "type.googleapis.com/grpc.test.CustomCompositeChild";
+    FilterRegistry customRegistry = FilterRegistry.newRegistry()
+        .register(new CompositeFilter.Provider(), new StatefulFilter.Provider(customTypeUrl));
+    Any customChild = typeOnlyAny(customTypeUrl);
+    Any faultChild = Any.pack(HTTPFault.getDefaultInstance());
+    String expectedMissing = "Invalid filter config for HttpFilter [composite]: "
+        + "Failed to create matcher: Action filter not found: " + FaultFilter.TYPE_URL;
+    try (PropertyScope unused = withSystemProperty(COMPOSITE_FLAG, "true")) {
+      StructOrError<FilterConfig> topLevel = XdsListenerResource.parseHttpFilter(
+          compositeLdsFilter(false, compositeAnyRunning(execute("custom", customChild))),
+          customRegistry, true, getXdsResourceTypeArgs(true));
+      assertThat(topLevel.getErrorDetail()).isNull();
+      assertThat(supportedDelegateKeys((CompositeFilterConfig) topLevel.getStruct(), false))
+          .containsExactly("custom_" + customTypeUrl);
+
+      StructOrError<Map<String, FilterConfig>> override =
+          XdsRouteConfigureResource.parseOverrideFilterConfigs(
+              ImmutableMap.of("composite", perRouteAnyRunning(execute("custom", customChild))),
+              customRegistry, getXdsResourceTypeArgs(true));
+      assertThat(override.getErrorDetail()).isNull();
+      assertThat(supportedDelegateKeys(
+          (CompositeFilterConfig) override.getStruct().get("composite"), false))
+          .containsExactly("custom_" + customTypeUrl);
+
+      assertThat(XdsListenerResource.parseHttpFilter(
+          compositeLdsFilter(false, compositeAnyRunning(execute("fault", faultChild))),
+          customRegistry, true, getXdsResourceTypeArgs(true)).getErrorDetail())
+          .isEqualTo(expectedMissing);
+      assertThat(XdsRouteConfigureResource.parseOverrideFilterConfigs(
+          ImmutableMap.of("composite", perRouteAnyRunning(execute("fault", faultChild))),
+          customRegistry, getXdsResourceTypeArgs(true)).getErrorDetail())
+          .isEqualTo(expectedMissing);
+    }
   }
 
   @Test

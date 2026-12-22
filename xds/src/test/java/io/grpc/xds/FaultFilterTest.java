@@ -115,6 +115,7 @@ public class FaultFilterTest {
             .build())
         .serverInfo(ServerInfo.create(
             "test_target", Collections.emptyMap(), false, true, false, false))
+        .filterRegistry(FilterRegistry.getDefaultRegistry())
         .build();
   }
 }

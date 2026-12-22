@@ -74,6 +74,7 @@ import io.grpc.testing.GrpcCleanupRule;
 import io.grpc.util.MutableHandlerRegistry;
 import io.grpc.xds.ExternalProcessorFilter.ExternalProcessorFilterConfig;
 import io.grpc.xds.ExternalProcessorFilter.ExternalProcessorFilterOverrideConfig;
+import io.grpc.xds.Filter.ClientBuildContext;
 import io.grpc.xds.client.Bootstrapper;
 import io.grpc.xds.client.EnvoyProtoData.Node;
 import io.grpc.xds.internal.grpcservice.CachedChannelManager;
@@ -264,6 +265,7 @@ public class ExternalProcessorClientInterceptorTest {
     filterContext = Filter.FilterConfigParseContext.builder()
         .bootstrapInfo(bootstrapInfo)
         .serverInfo(serverInfo)
+        .filterRegistry(FilterRegistry.getDefaultRegistry())
         .build();
 
     grpcCleanup.register(InProcessServerBuilder.forName(dataPlaneServerName)
@@ -329,7 +331,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     ExternalProcessorFilter filter = new ExternalProcessorFilter(FAKE_CONTEXT);
     ExternalProcessorClientInterceptor interceptor = (ExternalProcessorClientInterceptor)
-        filter.buildClientInterceptor(parentConfig, overrideConfig, scheduler);
+        filter.buildClientInterceptor(
+            parentConfig, overrideConfig, ClientBuildContext.forTesting(scheduler));
 
     assertThat(interceptor.getFilterConfig().getExternalProcessor().getGrpcService()
         .getGoogleGrpc().getTargetUri()).isEqualTo("in-process:///override");
@@ -376,7 +379,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     ExternalProcessorFilter filter = new ExternalProcessorFilter(FAKE_CONTEXT);
     ExternalProcessorClientInterceptor interceptor = (ExternalProcessorClientInterceptor)
-        filter.buildClientInterceptor(parentConfig, overrideConfig, scheduler);
+        filter.buildClientInterceptor(
+            parentConfig, overrideConfig, ClientBuildContext.forTesting(scheduler));
 
     assertThat(interceptor.getFilterConfig().getFailureModeAllow()).isTrue();
   }
@@ -418,7 +422,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     ExternalProcessorFilter filter = new ExternalProcessorFilter(FAKE_CONTEXT);
     ExternalProcessorClientInterceptor interceptor = (ExternalProcessorClientInterceptor)
-        filter.buildClientInterceptor(parentConfig, overrideConfig, scheduler);
+        filter.buildClientInterceptor(
+            parentConfig, overrideConfig, ClientBuildContext.forTesting(scheduler));
     ExternalProcessor mergedProto = interceptor.getFilterConfig().getExternalProcessor();
 
     assertThat(mergedProto.getRequestAttributesList()).containsExactly("attr3");
@@ -457,7 +462,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     ExternalProcessorFilter filter = new ExternalProcessorFilter(FAKE_CONTEXT);
     ExternalProcessorClientInterceptor interceptor = (ExternalProcessorClientInterceptor)
-        filter.buildClientInterceptor(parentConfig, overrideConfig, scheduler);
+        filter.buildClientInterceptor(
+            parentConfig, overrideConfig, ClientBuildContext.forTesting(scheduler));
 
     ProcessingMode mergedMode = 
         interceptor.getFilterConfig().getExternalProcessor().getProcessingMode();
@@ -504,7 +510,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     ExternalProcessorFilter filter = new ExternalProcessorFilter(FAKE_CONTEXT);
     ExternalProcessorClientInterceptor interceptor = (ExternalProcessorClientInterceptor)
-        filter.buildClientInterceptor(parentConfig, overrideConfig, scheduler);
+        filter.buildClientInterceptor(
+            parentConfig, overrideConfig, ClientBuildContext.forTesting(scheduler));
 
     ExternalProcessorFilterConfig mergedConfig = interceptor.getFilterConfig();
     assertThat(mergedConfig.getFailureModeAllow()).isTrue();
@@ -539,7 +546,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     ExternalProcessorFilter filter = new ExternalProcessorFilter(FAKE_CONTEXT);
     ExternalProcessorClientInterceptor interceptor = (ExternalProcessorClientInterceptor)
-        filter.buildClientInterceptor(parentConfig, overrideConfig, scheduler);
+        filter.buildClientInterceptor(
+            parentConfig, overrideConfig, ClientBuildContext.forTesting(scheduler));
 
     ExternalProcessorFilterConfig mergedConfig = interceptor.getFilterConfig();
     assertThat(mergedConfig.getFailureModeAllow()).isTrue();
@@ -570,7 +578,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     ExternalProcessorFilter filter = new ExternalProcessorFilter(FAKE_CONTEXT);
     ExternalProcessorClientInterceptor interceptor = (ExternalProcessorClientInterceptor)
-        filter.buildClientInterceptor(parentConfig, overrideConfig, scheduler);
+        filter.buildClientInterceptor(
+            parentConfig, overrideConfig, ClientBuildContext.forTesting(scheduler));
 
     assertThat(interceptor.getFilterConfig().getDisableImmediateResponse()).isTrue();
   }
@@ -602,7 +611,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     ExternalProcessorFilter filter = new ExternalProcessorFilter(FAKE_CONTEXT);
     ExternalProcessorClientInterceptor interceptor = (ExternalProcessorClientInterceptor)
-        filter.buildClientInterceptor(parentConfig, overrideConfig, scheduler);
+        filter.buildClientInterceptor(
+            parentConfig, overrideConfig, ClientBuildContext.forTesting(scheduler));
 
     assertThat(interceptor.getFilterConfig().getMutationRulesConfig().get().disallowAll())
         .isTrue();
@@ -630,7 +640,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     ExternalProcessorFilter filter = new ExternalProcessorFilter(FAKE_CONTEXT);
     ExternalProcessorClientInterceptor interceptor = (ExternalProcessorClientInterceptor)
-        filter.buildClientInterceptor(parentConfig, overrideConfig, scheduler);
+        filter.buildClientInterceptor(
+            parentConfig, overrideConfig, ClientBuildContext.forTesting(scheduler));
 
     assertThat(interceptor.getFilterConfig().getDeferredCloseTimeoutNanos())
         .isEqualTo(TimeUnit.SECONDS.toNanos(10));
@@ -10116,7 +10127,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     ExternalProcessorClientInterceptor interceptor =
         (ExternalProcessorClientInterceptor)
-            filter.buildClientInterceptor(filterConfig, null, scheduler);
+            filter.buildClientInterceptor(
+                filterConfig, null, ClientBuildContext.forTesting(scheduler));
 
     MutableHandlerRegistry dataPlaneRegistry = new MutableHandlerRegistry();
     dataPlaneRegistry.addService(ServerServiceDefinition.builder("test.TestService")
@@ -10289,7 +10301,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     ExternalProcessorClientInterceptor interceptor =
         (ExternalProcessorClientInterceptor)
-            filter.buildClientInterceptor(filterConfig, null, scheduler);
+            filter.buildClientInterceptor(
+                filterConfig, null, ClientBuildContext.forTesting(scheduler));
 
     MutableHandlerRegistry dataPlaneRegistry = new MutableHandlerRegistry();
     dataPlaneRegistry.addService(ServerServiceDefinition.builder("test.TestService")

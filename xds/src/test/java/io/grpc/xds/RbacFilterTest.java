@@ -54,6 +54,7 @@ import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import io.grpc.testing.TestMethodDescriptors;
 import io.grpc.xds.Filter.FilterConfig;
+import io.grpc.xds.Filter.ServerBuildContext;
 import io.grpc.xds.client.Bootstrapper.BootstrapInfo;
 import io.grpc.xds.client.Bootstrapper.ServerInfo;
 import io.grpc.xds.client.EnvoyProtoData.Node;
@@ -265,7 +266,7 @@ public class RbacFilterTest {
     AuthConfig authconfig = AuthConfig.create(Collections.singletonList(policyMatcher),
             GrpcAuthorizationEngine.Action.ALLOW);
     FILTER_PROVIDER.newInstance(Filter.FilterContext.create(name, new io.grpc.MetricRecorder() {}))
-        .buildServerInterceptor(RbacConfig.create(authconfig), null)
+        .buildServerInterceptor(RbacConfig.create(authconfig), null, ServerBuildContext.empty())
             .interceptCall(mockServerCall, new Metadata(), mockHandler);
     verify(mockHandler, never()).startCall(eq(mockServerCall), any(Metadata.class));
     ArgumentCaptor<Status> captor = ArgumentCaptor.forClass(Status.class);
@@ -278,7 +279,7 @@ public class RbacFilterTest {
     authconfig = AuthConfig.create(Collections.singletonList(policyMatcher),
             GrpcAuthorizationEngine.Action.DENY);
     FILTER_PROVIDER.newInstance(Filter.FilterContext.create(name, new io.grpc.MetricRecorder() {}))
-        .buildServerInterceptor(RbacConfig.create(authconfig), null)
+        .buildServerInterceptor(RbacConfig.create(authconfig), null, ServerBuildContext.empty())
             .interceptCall(mockServerCall, new Metadata(), mockHandler);
     verify(mockHandler).startCall(eq(mockServerCall), any(Metadata.class));
   }
@@ -332,7 +333,7 @@ public class RbacFilterTest {
     ServerInterceptor interceptor =
         FILTER_PROVIDER.newInstance(
             Filter.FilterContext.create(name, new io.grpc.MetricRecorder() {}))
-            .buildServerInterceptor(original, override);
+            .buildServerInterceptor(original, override, ServerBuildContext.empty());
     assertThat(interceptor).isNull();
 
     policyMatcher = PolicyMatcher.create("policy-matcher-override",
@@ -343,7 +344,7 @@ public class RbacFilterTest {
     override = RbacConfig.create(authconfig);
 
     FILTER_PROVIDER.newInstance(Filter.FilterContext.create(name, new io.grpc.MetricRecorder() {}))
-        .buildServerInterceptor(original, override)
+        .buildServerInterceptor(original, override, ServerBuildContext.empty())
             .interceptCall(mockServerCall, new Metadata(), mockHandler);
     verify(mockHandler).startCall(eq(mockServerCall), any(Metadata.class));
     verify(mockServerCall).getAttributes();
@@ -484,6 +485,7 @@ public class RbacFilterTest {
             .build())
         .serverInfo(ServerInfo.create(
             "test_target", Collections.emptyMap(), false, true, false, false))
+        .filterRegistry(FilterRegistry.getDefaultRegistry())
         .build();
   }
 }

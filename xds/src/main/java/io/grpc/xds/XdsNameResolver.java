@@ -51,6 +51,7 @@ import io.grpc.SynchronizationContext;
 import io.grpc.internal.GrpcUtil;
 import io.grpc.internal.ObjectPool;
 import io.grpc.xds.ClusterSpecifierPlugin.PluginConfig;
+import io.grpc.xds.Filter.ClientBuildContext;
 import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.NamedFilterConfig;
 import io.grpc.xds.RouteLookupServiceClusterSpecifierPlugin.RlsPluginConfig;
@@ -858,21 +859,16 @@ final class XdsNameResolver extends NameResolver {
       boolean anyFilterRequiresResponsePayload = false;
       ImmutableList.Builder<ClientInterceptor> filterInterceptors = ImmutableList.builder();
       for (NamedFilterConfig namedFilter : filterConfigs) {
-        FilterConfig config = namedFilter.filterConfig;
         FilterConfig overrideConfig = filterRegistry.findOverride(namedFilter,
             weightOverrides, route.filterConfigOverrides(), virtualHost.filterConfigOverrides());
-        Filter filter = filterLookup.apply(namedFilter);
-        ClientInterceptor interceptor =
-            filter.buildClientInterceptor(config, overrideConfig, scheduler);
+        ClientBuildContext buildContext = new ClientBuildContext(scheduler, filterLookup);
+        ClientInterceptor interceptor = filterLookup.apply(namedFilter)
+            .buildClientInterceptor(namedFilter.filterConfig, overrideConfig, buildContext);
 
         if (interceptor != null) {
           filterInterceptors.add(interceptor);
-          if (filter.requiresRequestPayloadAccess(config, overrideConfig)) {
-            anyFilterRequiresRequestPayload = true;
-          }
-          if (filter.requiresResponsePayloadAccess(config, overrideConfig)) {
-            anyFilterRequiresResponsePayload = true;
-          }
+          anyFilterRequiresRequestPayload |= buildContext.requiresRequestPayloadAccess();
+          anyFilterRequiresResponsePayload |= buildContext.requiresResponsePayloadAccess();
         }
       }
 

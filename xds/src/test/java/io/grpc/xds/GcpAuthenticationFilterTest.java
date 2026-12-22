@@ -53,9 +53,11 @@ import io.grpc.ClientInterceptor;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusOr;
+import io.grpc.internal.FakeClock;
 import io.grpc.testing.TestMethodDescriptors;
 import io.grpc.xds.Endpoints.LbEndpoint;
 import io.grpc.xds.Endpoints.LocalityLbEndpoints;
+import io.grpc.xds.Filter.ClientBuildContext;
 import io.grpc.xds.GcpAuthenticationFilter.AudienceMetadataParser.AudienceWrapper;
 import io.grpc.xds.GcpAuthenticationFilter.FailingClientCall;
 import io.grpc.xds.GcpAuthenticationFilter.GcpAuthenticationConfig;
@@ -89,6 +91,7 @@ public class GcpAuthenticationFilterTest {
   private static final EdsUpdate edsUpdate = getEdsUpdate();
   private static final RdsUpdate rdsUpdate = getRdsUpdate();
   private static final CdsUpdate cdsUpdate = getCdsUpdate();
+  private final FakeClock fakeClock = new FakeClock();
 
   @Before
   public void setUp() {
@@ -161,7 +164,8 @@ public class GcpAuthenticationFilterTest {
         .withOption(XDS_CONFIG_CALL_OPTION_KEY, defaultXdsConfig);
     GcpAuthenticationConfig config = new GcpAuthenticationConfig(10);
     GcpAuthenticationFilter filter = new GcpAuthenticationFilter("FILTER_INSTANCE_NAME", 10);
-    ClientInterceptor interceptor = filter.buildClientInterceptor(config, null, null);
+    ClientInterceptor interceptor = filter.buildClientInterceptor(
+        config, null, ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     MethodDescriptor<Void, Void> methodDescriptor = TestMethodDescriptors.voidMethod();
     Channel mockChannel = Mockito.mock(Channel.class);
     ArgumentCaptor<CallOptions> callOptionsCaptor = ArgumentCaptor.forClass(CallOptions.class);
@@ -190,7 +194,8 @@ public class GcpAuthenticationFilterTest {
         .withOption(XDS_CONFIG_CALL_OPTION_KEY, defaultXdsConfig);
     GcpAuthenticationConfig config = new GcpAuthenticationConfig(10);
     GcpAuthenticationFilter filter = new GcpAuthenticationFilter("FILTER_INSTANCE_NAME", 10);
-    ClientInterceptor interceptor = filter.buildClientInterceptor(config, null, null);
+    ClientInterceptor interceptor = filter.buildClientInterceptor(
+        config, null, ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     MethodDescriptor<Void, Void> methodDescriptor = TestMethodDescriptors.voidMethod();
     Channel mockChannel = Mockito.mock(Channel.class);
     ArgumentCaptor<CallOptions> callOptionsCaptor = ArgumentCaptor.forClass(CallOptions.class);
@@ -211,7 +216,8 @@ public class GcpAuthenticationFilterTest {
   public void testClientInterceptor_withoutClusterSelectionKey() throws Exception {
     GcpAuthenticationConfig config = new GcpAuthenticationConfig(10);
     GcpAuthenticationFilter filter = new GcpAuthenticationFilter("FILTER_INSTANCE_NAME", 10);
-    ClientInterceptor interceptor = filter.buildClientInterceptor(config, null, null);
+    ClientInterceptor interceptor = filter.buildClientInterceptor(
+        config, null, ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     MethodDescriptor<Void, Void> methodDescriptor = TestMethodDescriptors.voidMethod();
     Channel mockChannel = mock(Channel.class);
     CallOptions callOptionsWithXds = CallOptions.DEFAULT;
@@ -242,7 +248,8 @@ public class GcpAuthenticationFilterTest {
 
     GcpAuthenticationConfig config = new GcpAuthenticationConfig(10);
     GcpAuthenticationFilter filter = new GcpAuthenticationFilter("FILTER_INSTANCE_NAME", 10);
-    ClientInterceptor interceptor = filter.buildClientInterceptor(config, null, null);
+    ClientInterceptor interceptor = filter.buildClientInterceptor(
+        config, null, ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     MethodDescriptor<Void, Void> methodDescriptor = TestMethodDescriptors.voidMethod();
     interceptor.interceptCall(methodDescriptor, callOptionsWithXds, mockChannel);
 
@@ -253,7 +260,8 @@ public class GcpAuthenticationFilterTest {
   public void testClientInterceptor_xdsConfigDoesNotExist() throws Exception {
     GcpAuthenticationConfig config = new GcpAuthenticationConfig(10);
     GcpAuthenticationFilter filter = new GcpAuthenticationFilter("FILTER_INSTANCE_NAME", 10);
-    ClientInterceptor interceptor = filter.buildClientInterceptor(config, null, null);
+    ClientInterceptor interceptor = filter.buildClientInterceptor(
+        config, null, ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     MethodDescriptor<Void, Void> methodDescriptor = TestMethodDescriptors.voidMethod();
     Channel mockChannel = mock(Channel.class);
     CallOptions callOptionsWithXds = CallOptions.DEFAULT
@@ -283,7 +291,8 @@ public class GcpAuthenticationFilterTest {
         .withOption(XDS_CONFIG_CALL_OPTION_KEY, defaultXdsConfig);
     GcpAuthenticationConfig config = new GcpAuthenticationConfig(10);
     GcpAuthenticationFilter filter = new GcpAuthenticationFilter("FILTER_INSTANCE_NAME", 10);
-    ClientInterceptor interceptor = filter.buildClientInterceptor(config, null, null);
+    ClientInterceptor interceptor = filter.buildClientInterceptor(
+        config, null, ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     MethodDescriptor<Void, Void> methodDescriptor = TestMethodDescriptors.voidMethod();
     Channel mockChannel = mock(Channel.class);
 
@@ -309,7 +318,8 @@ public class GcpAuthenticationFilterTest {
         .withOption(XDS_CONFIG_CALL_OPTION_KEY, defaultXdsConfig);
     GcpAuthenticationConfig config = new GcpAuthenticationConfig(10);
     GcpAuthenticationFilter filter = new GcpAuthenticationFilter("FILTER_INSTANCE_NAME", 10);
-    ClientInterceptor interceptor = filter.buildClientInterceptor(config, null, null);
+    ClientInterceptor interceptor = filter.buildClientInterceptor(
+        config, null, ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     MethodDescriptor<Void, Void> methodDescriptor = TestMethodDescriptors.voidMethod();
     Channel mockChannel = mock(Channel.class);
 
@@ -337,7 +347,8 @@ public class GcpAuthenticationFilterTest {
         .withOption(XDS_CONFIG_CALL_OPTION_KEY, defaultXdsConfig);
     GcpAuthenticationConfig config = new GcpAuthenticationConfig(10);
     GcpAuthenticationFilter filter = new GcpAuthenticationFilter("FILTER_INSTANCE_NAME", 10);
-    ClientInterceptor interceptor = filter.buildClientInterceptor(config, null, null);
+    ClientInterceptor interceptor = filter.buildClientInterceptor(
+        config, null, ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     MethodDescriptor<Void, Void> methodDescriptor = TestMethodDescriptors.voidMethod();
     Channel mockChannel = Mockito.mock(Channel.class);
 
@@ -362,8 +373,10 @@ public class GcpAuthenticationFilterTest {
         .withOption(CLUSTER_SELECTION_KEY, "cluster:cluster0")
         .withOption(XDS_CONFIG_CALL_OPTION_KEY, defaultXdsConfig);
     GcpAuthenticationFilter filter = new GcpAuthenticationFilter("FILTER_INSTANCE_NAME", 2);
-    ClientInterceptor interceptor1
-        = filter.buildClientInterceptor(new GcpAuthenticationConfig(2), null, null);
+    ClientInterceptor interceptor1 = filter.buildClientInterceptor(
+        new GcpAuthenticationConfig(2),
+        null,
+        ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     MethodDescriptor<Void, Void> methodDescriptor = TestMethodDescriptors.voidMethod();
     Channel mockChannel = Mockito.mock(Channel.class);
     ArgumentCaptor<CallOptions> callOptionsCaptor = ArgumentCaptor.forClass(CallOptions.class);
@@ -372,8 +385,10 @@ public class GcpAuthenticationFilterTest {
     verify(mockChannel).newCall(eq(methodDescriptor), callOptionsCaptor.capture());
     CallOptions capturedOptions1 = callOptionsCaptor.getAllValues().get(0);
     assertNotNull(capturedOptions1.getCredentials());
-    ClientInterceptor interceptor2
-        = filter.buildClientInterceptor(new GcpAuthenticationConfig(1), null, null);
+    ClientInterceptor interceptor2 = filter.buildClientInterceptor(
+        new GcpAuthenticationConfig(1),
+        null,
+        ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     interceptor2.interceptCall(methodDescriptor, callOptionsWithXds, mockChannel);
     verify(mockChannel, times(2))
         .newCall(eq(methodDescriptor), callOptionsCaptor.capture());
@@ -398,16 +413,20 @@ public class GcpAuthenticationFilterTest {
     GcpAuthenticationFilter filter = new GcpAuthenticationFilter("FILTER_INSTANCE_NAME", 2);
     MethodDescriptor<Void, Void> methodDescriptor = TestMethodDescriptors.voidMethod();
 
-    ClientInterceptor interceptor1 =
-        filter.buildClientInterceptor(new GcpAuthenticationConfig(2), null, null);
+    ClientInterceptor interceptor1 = filter.buildClientInterceptor(
+        new GcpAuthenticationConfig(2),
+        null,
+        ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     Channel mockChannel1 = Mockito.mock(Channel.class);
     ArgumentCaptor<CallOptions> captor = ArgumentCaptor.forClass(CallOptions.class);
     interceptor1.interceptCall(methodDescriptor, callOptionsWithXds, mockChannel1);
     verify(mockChannel1).newCall(eq(methodDescriptor), captor.capture());
     CallOptions options1 = captor.getValue();
     // This will recreate the cache with max size of 1 and copy the credential for audience1.
-    ClientInterceptor interceptor2 =
-        filter.buildClientInterceptor(new GcpAuthenticationConfig(1), null, null);
+    ClientInterceptor interceptor2 = filter.buildClientInterceptor(
+        new GcpAuthenticationConfig(1),
+        null,
+        ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     Channel mockChannel2 = Mockito.mock(Channel.class);
     interceptor2.interceptCall(methodDescriptor, callOptionsWithXds, mockChannel2);
     verify(mockChannel2).newCall(eq(methodDescriptor), captor.capture());
@@ -427,8 +446,10 @@ public class GcpAuthenticationFilterTest {
         .withOption(XDS_CONFIG_CALL_OPTION_KEY, defaultXdsConfig);
 
     // This will evict the credential for audience1 and add new credential for audience2
-    ClientInterceptor interceptor3 =
-        filter.buildClientInterceptor(new GcpAuthenticationConfig(1), null, null);
+    ClientInterceptor interceptor3 = filter.buildClientInterceptor(
+        new GcpAuthenticationConfig(1),
+        null,
+        ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     Channel mockChannel3 = Mockito.mock(Channel.class);
     interceptor3.interceptCall(methodDescriptor, callOptionsWithXds, mockChannel3);
     verify(mockChannel3).newCall(eq(methodDescriptor), captor.capture());
@@ -448,8 +469,10 @@ public class GcpAuthenticationFilterTest {
         .withOption(XDS_CONFIG_CALL_OPTION_KEY, defaultXdsConfig);
 
     // This will create new credential for audience1 because it has been evicted
-    ClientInterceptor interceptor4 =
-        filter.buildClientInterceptor(new GcpAuthenticationConfig(1), null, null);
+    ClientInterceptor interceptor4 = filter.buildClientInterceptor(
+        new GcpAuthenticationConfig(1),
+        null,
+        ClientBuildContext.forTesting(fakeClock.getScheduledExecutorService()));
     Channel mockChannel4 = Mockito.mock(Channel.class);
     interceptor4.interceptCall(methodDescriptor, callOptionsWithXds, mockChannel4);
     verify(mockChannel4).newCall(eq(methodDescriptor), captor.capture());
@@ -526,6 +549,7 @@ public class GcpAuthenticationFilterTest {
             .build())
         .serverInfo(ServerInfo.create(
             "test_target", Collections.emptyMap(), false, true, false, false))
+        .filterRegistry(FilterRegistry.getDefaultRegistry())
         .build();
   }
 }

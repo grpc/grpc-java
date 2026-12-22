@@ -198,9 +198,9 @@ final class FaultFilter implements Filter {
   @Nullable
   @Override
   public ClientInterceptor buildClientInterceptor(
-      FilterConfig config, @Nullable FilterConfig overrideConfig,
-      final ScheduledExecutorService scheduler) {
+      FilterConfig config, @Nullable FilterConfig overrideConfig, ClientBuildContext context) {
     checkNotNull(config, "config");
+    final ScheduledExecutorService scheduler = context.scheduler();
     if (overrideConfig != null) {
       config = overrideConfig;
     }

@@ -178,7 +178,7 @@ final class RbacFilter implements Filter {
   @Nullable
   @Override
   public ServerInterceptor buildServerInterceptor(FilterConfig config,
-                                                  @Nullable FilterConfig overrideConfig) {
+      @Nullable FilterConfig overrideConfig, ServerBuildContext context) {
     checkNotNull(config, "config");
     if (overrideConfig != null) {
       config = overrideConfig;

@@ -76,6 +76,7 @@ envoy/config/trace/v3/zipkin.proto
 envoy/data/accesslog/v3/accesslog.proto
 envoy/extensions/clusters/aggregate/v3/cluster.proto
 envoy/extensions/filters/common/fault/v3/fault.proto
+envoy/extensions/filters/common/matcher/action/v3/skip_action.proto
 envoy/extensions/filters/http/ext_authz/v3/ext_authz.proto
 envoy/extensions/filters/http/ext_proc/v3/ext_proc.proto
 envoy/extensions/filters/http/ext_proc/v3/processing_mode.proto

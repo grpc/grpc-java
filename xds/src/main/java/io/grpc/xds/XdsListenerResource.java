@@ -572,7 +572,7 @@ class XdsListenerResource extends XdsResourceType<LdsUpdate> {
   }
 
   // hard-coded: currently router config is the only terminal filter.
-  private static boolean isTerminalFilter(Filter.FilterConfig filterConfig) {
+  static boolean isTerminalFilter(Filter.FilterConfig filterConfig) {
     return RouterFilter.ROUTER_CONFIG.equals(filterConfig);
   }
 
@@ -611,6 +611,7 @@ class XdsListenerResource extends XdsResourceType<LdsUpdate> {
     Filter.FilterConfigParseContext filterContext = Filter.FilterConfigParseContext.builder()
         .bootstrapInfo(args.getBootstrapInfo())
         .serverInfo(args.getServerInfo())
+        .filterRegistry(filterRegistry)
         .build();
     ConfigOrError<? extends FilterConfig> filterConfig =
         provider.parseFilterConfig(rawConfig, filterContext);
