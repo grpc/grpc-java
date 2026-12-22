@@ -18,6 +18,7 @@ package io.grpc.xds.internal;
 
 import static com.google.common.truth.Truth.assertThat;
 
+import com.google.common.net.InetAddresses;
 import com.google.re2j.Pattern;
 import io.grpc.xds.internal.Matchers.CidrMatcher;
 import io.grpc.xds.internal.Matchers.HeaderMatcher;
@@ -50,6 +51,43 @@ public class MatcherTest {
   }
 
   @Test
+  public void ipMatcher_ipv4_prefixLenZero() {
+    CidrMatcher allIpv4 = CidrMatcher.create(InetAddresses.forString("0.0.0.0"), 0);
+    assertThat(allIpv4.matches(InetAddresses.forString("0.0.0.0"))).isTrue();
+    assertThat(allIpv4.matches(InetAddresses.forString("127.255.255.255"))).isTrue();
+    assertThat(allIpv4.matches(InetAddresses.forString("128.0.0.0"))).isTrue();
+    assertThat(allIpv4.matches(InetAddresses.forString("172.30.1.49"))).isTrue();
+    assertThat(allIpv4.matches(InetAddresses.forString("255.255.255.255"))).isTrue();
+    assertThat(allIpv4.matches(InetAddresses.forString("::1"))).isFalse();
+
+    // Non-zero prefix with MSB=1 and /0 must still match lower-half IPv4 addresses.
+    CidrMatcher upperPrefixZero = CidrMatcher.create(InetAddresses.forString("192.168.1.1"), 0);
+    assertThat(upperPrefixZero.matches(InetAddresses.forString("10.0.0.1"))).isTrue();
+    assertThat(upperPrefixZero.matches(InetAddresses.forString("172.30.1.49"))).isTrue();
+  }
+
+  @Test
+  public void ipMatcher_ipv4_boundaries() {
+    CidrMatcher lowerHalf = CidrMatcher.create(InetAddresses.forString("0.0.0.0"), 1);
+    assertThat(lowerHalf.matches(InetAddresses.forString("127.255.255.255"))).isTrue();
+    assertThat(lowerHalf.matches(InetAddresses.forString("128.0.0.0"))).isFalse();
+
+    CidrMatcher upperHalf = CidrMatcher.create(InetAddresses.forString("128.0.0.0"), 1);
+    assertThat(upperHalf.matches(InetAddresses.forString("127.255.255.255"))).isFalse();
+    assertThat(upperHalf.matches(InetAddresses.forString("128.0.0.0"))).isTrue();
+    assertThat(upperHalf.matches(InetAddresses.forString("255.255.255.255"))).isTrue();
+
+    CidrMatcher slash31 = CidrMatcher.create(InetAddresses.forString("192.168.1.2"), 31);
+    assertThat(slash31.matches(InetAddresses.forString("192.168.1.2"))).isTrue();
+    assertThat(slash31.matches(InetAddresses.forString("192.168.1.3"))).isTrue();
+    assertThat(slash31.matches(InetAddresses.forString("192.168.1.1"))).isFalse();
+
+    CidrMatcher slash32 = CidrMatcher.create(InetAddresses.forString("172.30.1.49"), 32);
+    assertThat(slash32.matches(InetAddresses.forString("172.30.1.49"))).isTrue();
+    assertThat(slash32.matches(InetAddresses.forString("172.30.1.48"))).isFalse();
+  }
+
+  @Test
   public void ipMatcher_ipv6() throws Exception {
     CidrMatcher matcher = CidrMatcher.create(InetAddress.getByName("2012:00fe:d808::"), 36);
     assertThat(matcher.matches(InetAddress.getByName("0.0.0.0"))).isFalse();
@@ -58,6 +96,22 @@ public class MatcherTest {
     assertThat(matcher.matches(InetAddress.getByName("2012:00fe:da81:0909:0008:4018:e930:b019")))
         .isTrue();
     assertThat(matcher.matches(InetAddress.getByName("2013:00fe:d000::0"))).isFalse();
+  }
+
+  @Test
+  public void ipMatcher_ipv6_prefixLenZero() {
+    CidrMatcher allIpv6 = CidrMatcher.create(InetAddresses.forString("::"), 0);
+    assertThat(allIpv6.matches(InetAddresses.forString("::"))).isTrue();
+    assertThat(allIpv6.matches(InetAddresses.forString("7fff::1"))).isTrue();
+    assertThat(allIpv6.matches(InetAddresses.forString("8000::"))).isTrue();
+    assertThat(allIpv6.matches(InetAddresses.forString("fc00::1"))).isTrue();
+    assertThat(allIpv6.matches(InetAddresses.forString("fe80::1"))).isTrue();
+    assertThat(allIpv6.matches(InetAddresses.forString("ffff::1"))).isTrue();
+    assertThat(allIpv6.matches(InetAddresses.forString("10.0.0.1"))).isFalse();
+
+    CidrMatcher upperPrefixZero = CidrMatcher.create(InetAddresses.forString("fe80::1"), 0);
+    assertThat(upperPrefixZero.matches(InetAddresses.forString("::1"))).isTrue();
+    assertThat(upperPrefixZero.matches(InetAddresses.forString("fe80::2"))).isTrue();
   }
 
   @Test

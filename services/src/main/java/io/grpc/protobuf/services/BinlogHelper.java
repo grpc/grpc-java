@@ -59,6 +59,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -812,9 +813,10 @@ final class BinlogHelper {
   }
 
   private static final Set<String> NEVER_INCLUDED_METADATA = new HashSet<>(
-      Collections.singletonList(
+      Arrays.asList(
           // grpc-status-details-bin is already logged in a field of the binlog proto
-          STATUS_DETAILS_KEY.name()));
+          STATUS_DETAILS_KEY.name(),
+          "authorization"));
   private static final Set<String> ALWAYS_INCLUDED_METADATA = new HashSet<>(
       Collections.singletonList(
           "grpc-trace-bin"));
