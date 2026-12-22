@@ -26,7 +26,6 @@ import com.google.protobuf.Any;
 import io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput;
 import io.grpc.Metadata;
 import java.util.Map;
-import java.util.function.Function;
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -34,12 +33,14 @@ import org.junit.runners.JUnit4;
 
 @RunWith(JUnit4.class)
 public class MatcherTreeTest {
+  private static final UnifiedMatcher.ActionParser<TypedExtensionConfig> IDENTITY_PARSER =
+      action -> action;
 
   @Test
   public void matcherTree_missingInput_throws() {
     Matcher.MatcherTree proto = Matcher.MatcherTree.newBuilder().build();
     try {
-      new MatcherTree<>(proto, null, Function.identity());
+      new MatcherTree<>(proto, null, IDENTITY_PARSER);
       Assert.fail("Should have thrown IllegalArgumentException");
     } catch (IllegalArgumentException e) {
       assertThat(e).hasMessageThat().contains("MatcherTree must have input");
@@ -54,7 +55,7 @@ public class MatcherTreeTest {
                 .getDefaultInstance())))
         .build();
     try {
-      new MatcherTree<>(proto, null, Function.identity());
+      new MatcherTree<>(proto, null, IDENTITY_PARSER);
       Assert.fail("Should have thrown IllegalArgumentException");
     } catch (IllegalArgumentException e) {
       assertThat(e).hasMessageThat()
@@ -71,7 +72,7 @@ public class MatcherTreeTest {
         .setExactMatchMap(Matcher.MatcherTree.MatchMap.getDefaultInstance())
         .build();
     try {
-      new MatcherTree<>(proto, null, Function.identity());
+      new MatcherTree<>(proto, null, IDENTITY_PARSER);
       Assert.fail("Should have thrown IllegalArgumentException");
     } catch (IllegalArgumentException e) {
       assertThat(e).hasMessageThat()
@@ -94,7 +95,7 @@ public class MatcherTreeTest {
     MatcherTree<TypedExtensionConfig> tree = new MatcherTree<>(proto,
         Matcher.OnMatch.newBuilder()
             .setAction(TypedExtensionConfig.newBuilder().setName("fallback")).build(),
-        Function.identity());
+        IDENTITY_PARSER);
 
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(new Metadata())
@@ -121,7 +122,7 @@ public class MatcherTreeTest {
         .setAction(TypedExtensionConfig.newBuilder().setName("fallback"))
         .build();
     MatcherTree<TypedExtensionConfig> tree =
-        new MatcherTree<>(proto, onNoMatch, Function.identity());
+        new MatcherTree<>(proto, onNoMatch, IDENTITY_PARSER);
 
     Metadata metadata = new Metadata();
     metadata.put(Metadata.Key.of("foo", Metadata.ASCII_STRING_MARSHALLER), "other");
@@ -161,7 +162,7 @@ public class MatcherTreeTest {
         .build();
 
     MatcherTree<TypedExtensionConfig> tree =
-        new MatcherTree<>(proto, onNoMatch, Function.identity());
+        new MatcherTree<>(proto, onNoMatch, IDENTITY_PARSER);
 
     Metadata metadata = new Metadata();
     metadata.put(Metadata.Key.of("path", Metadata.ASCII_STRING_MARSHALLER),
@@ -439,7 +440,7 @@ public class MatcherTreeTest {
     Matcher.OnMatch onNoMatch = Matcher.OnMatch.newBuilder()
         .setAction(TypedExtensionConfig.newBuilder().setName("actionB")).build();
     MatcherTree<TypedExtensionConfig> tree =
-        new MatcherTree<>(proto, onNoMatch, Function.identity());
+        new MatcherTree<>(proto, onNoMatch, IDENTITY_PARSER);
 
     Metadata metadata = new Metadata();
     metadata.put(

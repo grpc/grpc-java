@@ -20,7 +20,6 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.github.xds.core.v3.TypedExtensionConfig;
 import com.github.xds.type.matcher.v3.Matcher;
-import java.util.function.Function;
 import javax.annotation.Nullable;
 
 /**
@@ -43,6 +42,14 @@ public abstract class UnifiedMatcher<A> {
     return provider.getInput(config);
   }
 
+  /** Parses a leaf matcher action proto into a compiled action {@code A}. */
+  public interface ActionParser<A> {
+    /**
+     * Parses {@code action} into a non-null {@code A}, or throws {@link IllegalArgumentException}.
+     */
+    A parse(TypedExtensionConfig action);
+  }
+
   /**
    * Parses a proto Matcher into a UnifiedMatcher, transforming each leaf action with
    * {@code actionParser}. Empty matchers lacking both {@code matcher_list} and
@@ -54,7 +61,7 @@ public abstract class UnifiedMatcher<A> {
    *     actions; must not return null)
    */
   public static <A> UnifiedMatcher<A> fromProto(
-      Matcher proto, boolean allowKeepMatching, Function<TypedExtensionConfig, A> actionParser) {
+      Matcher proto, boolean allowKeepMatching, ActionParser<A> actionParser) {
     checkNotNull(proto, "proto");
     checkNotNull(actionParser, "actionParser");
     validateMatcher(proto, 0, allowKeepMatching, /* allowEmpty= */ false);
@@ -68,11 +75,11 @@ public abstract class UnifiedMatcher<A> {
   static UnifiedMatcher<TypedExtensionConfig> fromProto(Matcher proto) {
     checkNotNull(proto, "proto");
     validateMatcher(proto, 0, /* allowKeepMatching= */ true, /* allowEmpty= */ true);
-    return fromProtoInternal(proto, Function.identity());
+    return fromProtoInternal(proto, action -> action);
   }
 
   static <A> UnifiedMatcher<A> fromProtoInternal(
-      Matcher proto, Function<TypedExtensionConfig, A> actionParser) {
+      Matcher proto, ActionParser<A> actionParser) {
     Matcher.OnMatch onNoMatch = proto.hasOnNoMatch() ? proto.getOnNoMatch() : null;
     if (proto.hasMatcherList()) {
       return new MatcherList<>(proto.getMatcherList(), onNoMatch, actionParser);
@@ -128,7 +135,7 @@ public abstract class UnifiedMatcher<A> {
     private final OnMatch<A> onNoMatch;
     
     NoOpMatcher(@Nullable Matcher.OnMatch onNoMatchProto,
-        Function<TypedExtensionConfig, A> actionParser) {
+        ActionParser<A> actionParser) {
       if (onNoMatchProto != null) {
         this.onNoMatch = new OnMatch<>(onNoMatchProto, actionParser);
       } else {
