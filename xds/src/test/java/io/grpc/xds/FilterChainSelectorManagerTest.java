@@ -19,7 +19,6 @@ package io.grpc.xds;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
 import io.grpc.ServerInterceptor;
 import io.grpc.xds.EnvoyServerProtoData.FilterChain;
 import io.grpc.xds.FilterChainMatchingProtocolNegotiators.FilterChainMatchingHandler.FilterChainSelector;
@@ -36,7 +35,7 @@ public final class FilterChainSelectorManagerTest {
   private FilterChainSelectorManager manager = new FilterChainSelectorManager();
   private AtomicReference<ServerRoutingConfig> noopConfig = new AtomicReference<>(
       ServerRoutingConfig.create(ImmutableList.<VirtualHost>of(),
-      ImmutableMap.<VirtualHost.Route, ServerInterceptor>of()));
+          ImmutableList.<ImmutableList<ServerInterceptor>>of()));
   private FilterChainSelector selector1 = new FilterChainSelector(
             Collections.<FilterChain,AtomicReference<ServerRoutingConfig>>emptyMap(),
       null, new AtomicReference<ServerRoutingConfig>());

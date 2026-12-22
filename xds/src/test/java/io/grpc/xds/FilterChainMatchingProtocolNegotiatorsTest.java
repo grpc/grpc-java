@@ -104,7 +104,7 @@ public class FilterChainMatchingProtocolNegotiatorsTest {
   private static final int PORT = 7000;
   private final AtomicReference<ServerRoutingConfig> noopConfig = new AtomicReference<>(
       ServerRoutingConfig.create(ImmutableList.<VirtualHost>of(),
-          ImmutableMap.<Route, ServerInterceptor>of()));
+          ImmutableList.<ImmutableList<ServerInterceptor>>of()));
   final SettableFuture<SslContextProviderSupplier> sslSet = SettableFuture.create();
   final SettableFuture<AtomicReference<ServerRoutingConfig>> routingSettable =
       SettableFuture.create();
@@ -290,8 +290,8 @@ public class FilterChainMatchingProtocolNegotiatorsTest {
                     tlsContextForDefaultFilterChain, tlsContextManager);
 
     ServerRoutingConfig routingConfig = ServerRoutingConfig.create(
-                ImmutableList.of(createVirtualHost("virtual")),
-        ImmutableMap.<Route, ServerInterceptor>of());
+        ImmutableList.of(createVirtualHost("virtual")),
+        ImmutableList.of(ImmutableList.<ServerInterceptor>of()));
     selectorManager.updateSelector(new FilterChainSelector(
             ImmutableMap.of(filterChainWithDestPort,
                 new AtomicReference<ServerRoutingConfig>(routingConfig)),
@@ -1376,7 +1376,7 @@ public class FilterChainMatchingProtocolNegotiatorsTest {
   private static AtomicReference<ServerRoutingConfig> randomConfig(String domain) {
     return new AtomicReference<>(
         ServerRoutingConfig.create(ImmutableList.of(createVirtualHost(domain)),
-        ImmutableMap.<Route, ServerInterceptor>of())
+            ImmutableList.of(ImmutableList.<ServerInterceptor>of()))
     );
   }
 

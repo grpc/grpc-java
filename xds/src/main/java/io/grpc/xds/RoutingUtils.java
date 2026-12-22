@@ -38,10 +38,10 @@ final class RoutingUtils {
   }
 
   /**
-   * Returns the {@link VirtualHost} with the best match domain for the given hostname.
+   * Returns the index of the {@link VirtualHost} with the best match domain for the given
+   * hostname, or {@code -1} if none matches.
    */
-  @Nullable
-  static VirtualHost findVirtualHostForHostName(List<VirtualHost> virtualHosts, String hostName) {
+  static int findVirtualHostIndexForHostName(List<VirtualHost> virtualHosts, String hostName) {
     // Domain search order:
     //  1. Exact domain names: ``www.foo.com``.
     //  2. Suffix domain wildcards: ``*.foo.com`` or ``*-bar.foo.com``.
@@ -53,14 +53,15 @@ final class RoutingUtils {
     //  on ``*`` and a domain must be unique across all virtual hosts.
     int matchingLen = -1; // longest length of wildcard pattern that matches host name
     boolean exactMatchFound = false;  // true if a virtual host with exactly matched domain found
-    VirtualHost targetVirtualHost = null;  // target VirtualHost with longest matched domain
-    for (VirtualHost vHost : virtualHosts) {
+    int targetIndex = -1;  // index of target VirtualHost with longest matched domain
+    for (int i = 0; i < virtualHosts.size(); i++) {
+      VirtualHost vHost = virtualHosts.get(i);
       for (String domain : vHost.domains()) {
         boolean selected = false;
         if (matchHostName(hostName, domain)) { // matching
           if (!domain.contains("*")) { // exact matching
             exactMatchFound = true;
-            targetVirtualHost = vHost;
+            targetIndex = i;
             break;
           } else if (domain.length() > matchingLen) { // longer matching pattern
             selected = true;
@@ -70,14 +71,23 @@ final class RoutingUtils {
         }
         if (selected) {
           matchingLen = domain.length();
-          targetVirtualHost = vHost;
+          targetIndex = i;
         }
       }
       if (exactMatchFound) {
         break;
       }
     }
-    return targetVirtualHost;
+    return targetIndex;
+  }
+
+  /**
+   * Returns the {@link VirtualHost} with the best match domain for the given hostname.
+   */
+  @Nullable
+  static VirtualHost findVirtualHostForHostName(List<VirtualHost> virtualHosts, String hostName) {
+    int index = findVirtualHostIndexForHostName(virtualHosts, hostName);
+    return index == -1 ? null : virtualHosts.get(index);
   }
 
   /**

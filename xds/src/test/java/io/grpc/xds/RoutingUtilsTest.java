@@ -89,6 +89,27 @@ public class RoutingUtilsTest {
   }
 
   @Test
+  public void findVirtualHostIndexForHostName() {
+    List<Route> routes = Collections.emptyList();
+    VirtualHost vHost0 = VirtualHost.create("vhost0",
+        Collections.singletonList("*.googleapis.com"), routes, ImmutableMap.of());
+    VirtualHost vHost1 = VirtualHost.create("vhost1",
+        Collections.singletonList("a.googleapis.com"), routes, ImmutableMap.of());
+    VirtualHost vHost2 = VirtualHost.create("vhost2",
+        Collections.singletonList("b.googleapis.*"), routes, ImmutableMap.of());
+    List<VirtualHost> virtualHosts = Arrays.asList(vHost0, vHost1, vHost2);
+
+    assertThat(RoutingUtils.findVirtualHostIndexForHostName(virtualHosts, "a.googleapis.com"))
+        .isEqualTo(1);
+    assertThat(RoutingUtils.findVirtualHostIndexForHostName(virtualHosts, "c.googleapis.com"))
+        .isEqualTo(0);
+    assertThat(RoutingUtils.findVirtualHostIndexForHostName(virtualHosts, "b.googleapis.org"))
+        .isEqualTo(2);
+    assertThat(RoutingUtils.findVirtualHostIndexForHostName(virtualHosts, "unmatched.example.com"))
+        .isEqualTo(-1);
+  }
+
+  @Test
   public void routeMatching_pathOnly() {
     Metadata headers = new Metadata();
     ThreadSafeRandom random = mock(ThreadSafeRandom.class);
