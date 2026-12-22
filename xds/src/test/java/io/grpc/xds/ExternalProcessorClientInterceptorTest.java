@@ -8827,10 +8827,12 @@ public class ExternalProcessorClientInterceptorTest {
 
     // Wait for drain to be processed
     assertThat(filterSentDrainLatch.await(5, TimeUnit.SECONDS)).isTrue();
-    assertThat(proxyCall.isReady()).isTrue();
 
-    // Verify the data plane call has started
+    // Verify the data plane call has started. The drain_complete message reaches the ext_proc
+    // server before the data plane call is activated, so isReady() is only checked after the
+    // data plane call has started.
     assertThat(dataPlaneCallStartedLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(proxyCall.isReady()).isTrue();
     StreamObserver<String> dataPlaneResponseObserver = dataPlaneResponseObserverRef.get();
     assertThat(dataPlaneResponseObserver).isNotNull();
 
