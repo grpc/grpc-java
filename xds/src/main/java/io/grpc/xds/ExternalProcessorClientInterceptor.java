@@ -1479,7 +1479,10 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     private void handleImmediateResponse(
         ImmediateResponse immediate, DataPlaneListener<RespT> listener)
         throws HeaderMutationDisallowedException {
-      Status status = Status.fromCodeValue(immediate.getGrpcStatus().getStatus());
+      // Per gRFC A93, an unset grpc_status means UNKNOWN.
+      Status status = immediate.hasGrpcStatus()
+          ? Status.fromCodeValue(immediate.getGrpcStatus().getStatus())
+          : Status.UNKNOWN;
       if (!immediate.getDetails().isEmpty()) {
         status = status.withDescription(immediate.getDetails());
       }
