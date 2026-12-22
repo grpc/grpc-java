@@ -222,6 +222,31 @@ public class CachingRlsLbClientTest {
     return responseSettableFuture.get(5, TimeUnit.SECONDS);
   }
 
+  /**
+   * Waits until the RLS channel reaches {@code expectedState}. The channel state listener
+   * notifies on every state change, so a single {@code wait()} can wake up for an
+   * intermediate state (e.g. CONNECTING on the way to READY); loop until the expected
+   * state is observed or the deadline passes. The deadline is generous because recovery
+   * waits out the channel reconnect backoff, which can take well over a second on a
+   * loaded CI machine.
+   */
+  private static void waitForChannelState(
+      Runnable channelStateListener, ConnectivityState[] rlsChannelState,
+      ConnectivityState expectedState) throws InterruptedException {
+    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    synchronized (channelStateListener) {
+      while (rlsChannelState[0] != expectedState) {
+        long remainingMillis =
+            TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+        if (remainingMillis <= 0) {
+          break;
+        }
+        channelStateListener.wait(remainingMillis);
+      }
+    }
+    assertThat(rlsChannelState[0]).isEqualTo(expectedState);
+  }
+
   @Test
   public void get_noError_lifeCycle() throws Exception {
     setUpRlsLbClient();
@@ -850,7 +875,8 @@ public class CachingRlsLbClientTest {
         RlsProtoData.RouteLookupRequestKey.create(ImmutableMap.of(
             "server", "bigtable.googleapis.com", "service-key", "foo2", "method-key", "bar"));
     assertThat(getInSyncContext(otherKey).isPending()).isTrue();
-    assertThat(rlsChannelState[0]).isEqualTo(ConnectivityState.TRANSIENT_FAILURE);
+    waitForChannelState(
+        channelStateListener, rlsChannelState, ConnectivityState.TRANSIENT_FAILURE);
 
     // Control plane recovers: the stale entry's backoff timer is canceled, so the next
     // get retries the refresh immediately instead of waiting out the backoff.
@@ -859,17 +885,22 @@ public class CachingRlsLbClientTest {
             routeLookupRequestKey,
             RouteLookupResponse.create(ImmutableList.of("target"), "header2")));
     fakeHelper.createServerAndRegister("service1");
-    synchronized (channelStateListener) {
-      channelStateListener.wait(2000);
-    }
-    assertThat(rlsChannelState[0]).isEqualTo(ConnectivityState.READY);
+    waitForChannelState(channelStateListener, rlsChannelState, ConnectivityState.READY);
 
-    resp = getInSyncContext(routeLookupRequestKey);
-    assertThat(resp.hasData()).isTrue();
-    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    // The recovery handler cancels the backoff asynchronously, so poll until the retried
+    // refresh lands instead of assuming it has already run. Each iteration advances the
+    // fake clock only by the server latency, so the total fake time stays well within
+    // the 10s backoff period and cannot expire it naturally.
+    for (int i = 0; i < 100; i++) {
+      resp = getInSyncContext(routeLookupRequestKey);
+      assertThat(resp.hasData()).isTrue();
+      if ("header2".equals(resp.getHeaderData())) {
+        break;
+      }
+      fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+      Thread.sleep(50);
+    }
     assertThat(rlsServerImpl.numRequests).isGreaterThan(numRequests);
-    resp = getInSyncContext(routeLookupRequestKey);
-    assertThat(resp.hasData()).isTrue();
     assertThat(resp.getHeaderData()).isEqualTo("header2");
   }
 
@@ -907,7 +938,8 @@ public class CachingRlsLbClientTest {
     // Rls channel will go to TRANSIENT_FAILURE (connection back-off).
     CachedRouteLookupResponse resp = getInSyncContext(routeLookupRequestKey);
     assertThat(resp.isPending()).isTrue();
-    assertThat(rlsChannelState[0]).isEqualTo(ConnectivityState.TRANSIENT_FAILURE);
+    waitForChannelState(
+        channelStateListener, rlsChannelState, ConnectivityState.TRANSIENT_FAILURE);
     // Throttle the next rpc call.
     fakeThrottler.nextResult = true;
     fakeBackoffProvider.nextPolicy = createBackoffPolicy(10, TimeUnit.MILLISECONDS);
@@ -928,10 +960,7 @@ public class CachingRlsLbClientTest {
 
     fakeHelper.createServerAndRegister("service1");
     // Wait for Rls control plane channel back-off expiry and its moving to READY
-    synchronized (channelStateListener) {
-      channelStateListener.wait(2000);
-    }
-    assertThat(rlsChannelState[0]).isEqualTo(ConnectivityState.READY);
+    waitForChannelState(channelStateListener, rlsChannelState, ConnectivityState.READY);
     final ObjectPool<? extends Executor> defaultExecutorPool =
         SharedResourcePool.forResource(GrpcUtil.SHARED_CHANNEL_EXECUTOR);
     AtomicBoolean isSuccess = new AtomicBoolean(false);
