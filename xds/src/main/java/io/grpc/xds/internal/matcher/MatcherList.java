@@ -16,11 +16,9 @@
 
 package io.grpc.xds.internal.matcher;
 
-import com.github.xds.core.v3.TypedExtensionConfig;
 import com.github.xds.type.matcher.v3.Matcher;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.Function;
 import javax.annotation.Nullable;
 
 final class MatcherList<A> extends UnifiedMatcher<A> {
@@ -29,7 +27,7 @@ final class MatcherList<A> extends UnifiedMatcher<A> {
   private final OnMatch<A> onNoMatch;
 
   MatcherList(Matcher.MatcherList proto, @Nullable Matcher.OnMatch onNoMatchProto,
-      Function<TypedExtensionConfig, A> actionParser) {
+      ActionParser<A> actionParser) {
     if (proto.getMatchersCount() == 0) {
       throw new IllegalArgumentException("MatcherList must contain at least one FieldMatcher");
     }
@@ -72,8 +70,8 @@ final class MatcherList<A> extends UnifiedMatcher<A> {
     private final PredicateEvaluator predicate;
     private final OnMatch<A> onMatch;
     
-    FieldMatcher(Matcher.MatcherList.FieldMatcher proto, 
-        Function<TypedExtensionConfig, A> actionParser) {
+    FieldMatcher(Matcher.MatcherList.FieldMatcher proto,
+        ActionParser<A> actionParser) {
       this.predicate = PredicateEvaluator.fromProto(proto.getPredicate());
       this.onMatch = new OnMatch<>(proto.getOnMatch(), actionParser);
     }

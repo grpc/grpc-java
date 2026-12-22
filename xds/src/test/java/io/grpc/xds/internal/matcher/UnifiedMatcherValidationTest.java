@@ -31,7 +31,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -58,7 +57,7 @@ public class UnifiedMatcherValidationTest {
         .setOnNoMatch(action("top-fallback", false))
         .build();
     List<String> visited = new ArrayList<>();
-    Function<TypedExtensionConfig, String> recorder = a -> {
+    UnifiedMatcher.ActionParser<String> recorder = a -> {
       visited.add(a.getName());
       return "parsed:" + a.getName();
     };

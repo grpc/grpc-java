@@ -16,14 +16,12 @@
 
 package io.grpc.xds.internal.matcher;
 
-import com.github.xds.core.v3.TypedExtensionConfig;
 import com.github.xds.type.matcher.v3.Matcher;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Function;
 import javax.annotation.Nullable;
 
 final class MatcherTree<A> extends UnifiedMatcher<A> {
@@ -38,7 +36,7 @@ final class MatcherTree<A> extends UnifiedMatcher<A> {
   private final OnMatch<A> onNoMatch;
   
   MatcherTree(Matcher.MatcherTree proto, @Nullable Matcher.OnMatch onNoMatchProto,
-      Function<TypedExtensionConfig, A> actionParser) {
+      ActionParser<A> actionParser) {
     if (!proto.hasInput()) {
       throw new IllegalArgumentException("MatcherTree must have input");
     }
