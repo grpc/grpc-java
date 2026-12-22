@@ -184,6 +184,7 @@ public class ConfigSelectingClientCallTest {
         MoreExecutors.directExecutor(),
         method,
         CallOptions.DEFAULT);
+    final AtomicReference<Status> closeStatus = new AtomicReference<>();
     final AtomicReference<Attributes> attributesInOnClose = new AtomicReference<>();
     // Interceptors such as OpenTelemetry's call getAttributes() from onClose(). With a direct
     // executor onClose() runs before start() returns, so the call must already be usable.
@@ -192,14 +193,12 @@ public class ConfigSelectingClientCallTest {
       public void onClose(Status status, Metadata trailers) {
         attributesInOnClose.set(configSelectingClientCall.getAttributes());
         configSelectingClientCall.request(1);
-        callListener.onClose(status, trailers);
+        closeStatus.set(status);
       }
     };
     configSelectingClientCall.start(listener, new Metadata());
 
-    ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
-    verify(callListener).onClose(statusCaptor.capture(), any(Metadata.class));
-    assertThat(statusCaptor.getValue().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(closeStatus.get().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
     assertThat(attributesInOnClose.get()).isEqualTo(Attributes.EMPTY);
   }
 
