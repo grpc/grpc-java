@@ -233,6 +233,12 @@ final class ServletServerStream extends AbstractServerStream {
     // be ignored. The lock also serializes response mutations between those threads.
     @GuardedBy("this")
     private boolean trailersWritten;
+    // Set once writeHeaders() has written the headers to the response. writeTrailers() checks this
+    // instead of its headersSent argument, which AbstractServerStream sets before calling
+    // writeHeaders() and reads without holding this lock. If cancel() closes the stream on a
+    // container thread in between, headersSent is already true but writeHeaders() will be ignored.
+    @GuardedBy("this")
+    private boolean headersWritten;
 
     @Override
     public synchronized void writeHeaders(Metadata headers, boolean flush) {
@@ -242,6 +248,7 @@ final class ServletServerStream extends AbstractServerStream {
       }
       writeHeadersToServletResponse(headers);
       resp.setTrailerFields(trailerSupplier);
+      headersWritten = true;
       try {
         writer.flush();
       } catch (IOException e) {
@@ -291,10 +298,10 @@ final class ServletServerStream extends AbstractServerStream {
       if (logger.isLoggable(FINE)) {
         logger.log(
             FINE,
-            "[{0}] writeTrailers: {1}, headersSent = {2}, status = {3}",
-            new Object[] {logId, trailers, headersSent, status});
+            "[{0}] writeTrailers: {1}, headersWritten = {2}, status = {3}",
+            new Object[] {logId, trailers, headersWritten, status});
       }
-      if (!headersSent) {
+      if (!headersWritten) {
         // Don't send a Trailers-Only response (status in the response headers). Some containers,
         // like Tomcat, don't set END_STREAM on that HEADERS frame and instead terminate the stream
         // with an empty DATA frame, which the client treats as a protocol error, discarding the

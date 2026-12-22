@@ -343,7 +343,10 @@ class OkHttpClientStream extends AbstractClientStream {
 
     @GuardedBy("lock")
     private void onEndOfStream() {
-      if (!isOutboundClosed() || outboundFlowState.hasPendingData()) {
+      // outboundFlowState is null if the stream was never started (e.g., it was still pending
+      // when it was aborted).
+      if (!isOutboundClosed()
+          || (outboundFlowState != null && outboundFlowState.hasPendingData())) {
         // If server's end-of-stream is received before client sends end-of-stream, we just send a
         // reset to server to fully close the server side stream.
         transport.finishStream(id(),null, PROCESSED, false, ErrorCode.CANCEL, null);

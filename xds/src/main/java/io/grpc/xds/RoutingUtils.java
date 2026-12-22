@@ -172,7 +172,8 @@ final class RoutingUtils {
   }
 
   @Nullable
-  private static String getHeaderValue(Metadata headers, String headerName) {
+  static String getHeaderValue(Metadata headers, String headerName) {
+    headerName = headerName.toLowerCase(Locale.ROOT);
     if (headerName.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
       return null;
     }

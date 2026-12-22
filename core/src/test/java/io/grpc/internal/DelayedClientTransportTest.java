@@ -976,6 +976,88 @@ public class DelayedClientTransportTest {
     assertEquals(1, fakeTracer.delayEndedCount);
   }
 
+  @Test
+  public void newStream_pickerThrowsRuntimeException() {
+    RuntimeException cause = new RuntimeException("boom");
+    SubchannelPicker picker = mock(SubchannelPicker.class);
+    when(picker.pickSubchannel(any(PickSubchannelArgs.class))).thenThrow(cause);
+    delayedTransport.reprocess(picker);
+
+    ClientStream stream = delayedTransport.newStream(method, headers, callOptions, tracers);
+    assertEquals(0, delayedTransport.getPendingStreamsCount());
+    assertTrue(stream instanceof FailingClientStream);
+    stream.start(streamListener);
+    verify(streamListener).closed(
+        statusCaptor.capture(), eq(RpcProgress.DROPPED), any(Metadata.class));
+    assertEquals(Status.Code.INTERNAL, statusCaptor.getValue().getCode());
+    assertSame(cause, statusCaptor.getValue().getCause());
+  }
+
+  @Test
+  public void newStream_waitForReady_pickerThrowsRuntimeException() {
+    RuntimeException cause = new RuntimeException("boom");
+    SubchannelPicker picker = mock(SubchannelPicker.class);
+    when(picker.pickSubchannel(any(PickSubchannelArgs.class))).thenThrow(cause);
+    delayedTransport.reprocess(picker);
+
+    ClientStream stream = delayedTransport.newStream(
+        method, headers, callOptions.withWaitForReady(), tracers);
+    assertEquals(0, delayedTransport.getPendingStreamsCount());
+    assertTrue(stream instanceof FailingClientStream);
+    stream.start(streamListener);
+    verify(streamListener).closed(
+        statusCaptor.capture(), eq(RpcProgress.DROPPED), any(Metadata.class));
+    assertEquals(Status.Code.INTERNAL, statusCaptor.getValue().getCode());
+    assertSame(cause, statusCaptor.getValue().getCause());
+  }
+
+  @Test
+  public void reprocess_pickerThrowsRuntimeException() {
+    FakeStreamTracer fakeTracer = new FakeStreamTracer();
+    ClientStream stream1 = delayedTransport.newStream(
+        method, headers, callOptions, new ClientStreamTracer[] {fakeTracer});
+    ClientStreamListener listener1 = mock(ClientStreamListener.class);
+    stream1.start(listener1);
+
+    ClientStream stream2 = delayedTransport.newStream(
+        method, headers, callOptions.withWaitForReady(), tracers);
+    ClientStreamListener listener2 = mock(ClientStreamListener.class);
+    stream2.start(listener2);
+
+    DelayedStream stream3 = (DelayedStream) delayedTransport.newStream(
+        method, headers, callOptions, tracers);
+    ClientStreamListener listener3 = mock(ClientStreamListener.class);
+    stream3.start(listener3);
+
+    RuntimeException cause1 = new RuntimeException("boom1");
+    RuntimeException cause2 = new RuntimeException("boom2");
+    SubchannelPicker picker = mock(SubchannelPicker.class);
+    when(picker.pickSubchannel(any(PickSubchannelArgs.class)))
+        .thenThrow(cause1)
+        .thenThrow(cause2)
+        .thenReturn(PickResult.withSubchannel(mockSubchannel));
+
+    delayedTransport.reprocess(picker);
+
+    assertEquals(0, delayedTransport.getPendingStreamsCount());
+    verify(transportListener).transportInUse(false);
+    assertEquals(1, fakeTracer.delayEndedCount);
+    assertEquals(3, fakeExecutor.runDueTasks());
+
+    verify(listener1).closed(
+        statusCaptor.capture(), eq(RpcProgress.DROPPED), any(Metadata.class));
+    assertEquals(Status.Code.INTERNAL, statusCaptor.getValue().getCode());
+    assertSame(cause1, statusCaptor.getValue().getCause());
+
+    verify(listener2).closed(
+        statusCaptor.capture(), eq(RpcProgress.DROPPED), any(Metadata.class));
+    assertEquals(Status.Code.INTERNAL, statusCaptor.getValue().getCode());
+    assertSame(cause2, statusCaptor.getValue().getCause());
+
+    assertSame(mockRealStream, stream3.getRealStream());
+    verify(mockRealStream).start(any(ClientStreamListener.class));
+  }
+
   private static TransportProvider newTransportProvider(final ClientTransport transport) {
     return new TransportProvider() {
       @Override

@@ -74,6 +74,9 @@ public final class Matchers {
     // Whether the matching semantics is inverted. E.g., present && !inverted -> !present
     public abstract boolean inverted();
 
+    // Whether an absent header should be evaluated as an empty string before matching/inversion.
+    public abstract boolean treatMissingHeaderAsEmpty();
+
     /** The request header value should exactly match the specified value. */
     public static HeaderMatcher forExactValue(String name, String exactValue, boolean inverted) {
       checkNotNull(name, "name");
@@ -135,6 +138,16 @@ public final class Matchers {
         name, null, null, null, null, null, null, null, stringMatcher, inverted);
     }
 
+    /** Returns a copy with {@link #treatMissingHeaderAsEmpty()} set to the given value. */
+    public HeaderMatcher withTreatMissingHeaderAsEmpty(boolean treatMissingHeaderAsEmpty) {
+      if (treatMissingHeaderAsEmpty == treatMissingHeaderAsEmpty()) {
+        return this;
+      }
+      return new AutoValue_Matchers_HeaderMatcher(
+          name(), exactValue(), safeRegEx(), range(), present(), prefix(), suffix(), contains(),
+          stringMatcher(), inverted(), treatMissingHeaderAsEmpty);
+    }
+
     private static HeaderMatcher create(String name, @Nullable String exactValue,
         @Nullable Pattern safeRegEx, @Nullable Range range,
         @Nullable Boolean present, @Nullable String prefix,
@@ -142,13 +155,16 @@ public final class Matchers {
         @Nullable StringMatcher stringMatcher, boolean inverted) {
       checkNotNull(name, "name");
       return new AutoValue_Matchers_HeaderMatcher(name, exactValue, safeRegEx, range, present,
-          prefix, suffix, contains, stringMatcher, inverted);
+          prefix, suffix, contains, stringMatcher, inverted, false);
     }
 
     /** Returns the matching result. */
     public boolean matches(@Nullable String value) {
       if (value == null) {
-        return present() != null && present() == inverted();
+        if (!treatMissingHeaderAsEmpty()) {
+          return present() != null && present() == inverted();
+        }
+        value = "";
       }
       boolean baseMatch;
       if (exactValue() != null) {
@@ -319,8 +335,8 @@ public final class Matchers {
       if (addr.length != cidr.length) {
         return false;
       }
-      BigInteger cidrInt = new BigInteger(cidr);
-      BigInteger addrInt = new BigInteger(addr);
+      BigInteger cidrInt = new BigInteger(1, cidr);
+      BigInteger addrInt = new BigInteger(1, addr);
 
       int shiftAmount = 8 * cidr.length - prefixLen();
 

@@ -227,5 +227,21 @@ public class RoutingUtilsTest {
         null);
     assertThat(RoutingUtils.matchRoute(routeMatch9, "/FooService/barMethod", headers, random))
         .isFalse();
+
+    RouteMatch routeMatch10 = RouteMatch.create(
+        pathMatcher,
+        Collections.singletonList(
+            HeaderMatcher.forExactValue("Content-Type", "application/grpc", false)),
+        null);
+    assertThat(RoutingUtils.matchRoute(
+        routeMatch10, "/FooService/barMethod", new Metadata(), random)).isTrue();
+
+    headers.put(Metadata.Key.of("custom-bin", Metadata.BINARY_BYTE_MARSHALLER), new byte[] {1, 2});
+    RouteMatch routeMatch11 = RouteMatch.create(
+        pathMatcher,
+        Collections.singletonList(HeaderMatcher.forPresent("Custom-BIN", true, false)),
+        null);
+    assertThat(RoutingUtils.matchRoute(routeMatch11, "/FooService/barMethod", headers, random))
+        .isFalse();
   }
 }

@@ -44,11 +44,11 @@ This section is only necessary if you are making changes to the code
 generation. Most users only need to use `skipCodegen=true` as discussed above.
 
 ### Build Protobuf
-The codegen plugin is C++ code and requires protobuf 22.5 or later.
+The codegen plugin is C++ code and requires protobuf 36.2 or later.
 
 For Linux, Mac and MinGW:
 ```
-$ PROTOBUF_VERSION=22.5
+$ PROTOBUF_VERSION=36.2
 $ curl -LO https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOBUF_VERSION/protobuf-all-$PROTOBUF_VERSION.tar.gz
 $ tar xzf protobuf-all-$PROTOBUF_VERSION.tar.gz
 $ cd protobuf-$PROTOBUF_VERSION
