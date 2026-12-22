@@ -16,9 +16,17 @@
 
 package io.grpc.xds;
 
+import static com.google.common.base.Preconditions.checkNotNull;
+
 import com.google.common.annotations.VisibleForTesting;
+import io.grpc.MetricRecorder;
+import io.grpc.xds.Filter.FilterConfig;
+import io.grpc.xds.Filter.FilterContext;
+import io.grpc.xds.Filter.NamedFilterConfig;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 
 /**
@@ -68,5 +76,48 @@ final class FilterRegistry {
   @Nullable
   Filter.Provider get(String typeUrl) {
     return supportedFilters.get(typeUrl);
+  }
+
+  /**
+   * Returns a lookup that reuses instances in {@code activeFilters}, adds missing ones, and
+   * records each requested filter's key in {@code usedKeys}.
+   */
+  Function<NamedFilterConfig, Filter> filterLookup(
+      Map<String, Filter> activeFilters, Set<String> usedKeys, MetricRecorder metricRecorder) {
+    return config -> {
+      String key = config.filterStateKey();
+      usedKeys.add(key);
+      return activeFilters.computeIfAbsent(key, k -> {
+        String typeUrl = config.filterConfig.typeUrl();
+        Filter.Provider provider = checkNotNull(get(typeUrl), "provider %s", typeUrl);
+        return checkNotNull(
+            provider.newInstance(FilterContext.create(config.name, metricRecorder)),
+            "filter %s", key);
+      });
+    };
+  }
+
+  /**
+   * Returns the most specific override for {@code filter}. Overrides configured for another filter
+   * provider are ignored because LDS and RDS updates are not atomic.
+   */
+  @SafeVarargs
+  @Nullable
+  final FilterConfig findOverride(
+      NamedFilterConfig filter, Map<String, FilterConfig>... overridesMostSpecificFirst) {
+    Filter.Provider provider = get(filter.filterConfig.typeUrl());
+    if (provider == null) {
+      return null;
+    }
+    for (Map<String, FilterConfig> overrides : overridesMostSpecificFirst) {
+      if (overrides == null) {
+        continue;
+      }
+      FilterConfig override = overrides.get(filter.name);
+      if (override != null && get(override.typeUrl()) == provider) {
+        return override;
+      }
+    }
+    return null;
   }
 }
