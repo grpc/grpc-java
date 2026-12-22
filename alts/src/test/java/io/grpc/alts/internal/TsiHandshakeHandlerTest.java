@@ -20,6 +20,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -130,12 +131,17 @@ public class TsiHandshakeHandlerTest {
     // Queue a waiter to observe when this handshake returns the permit.
     ChannelFuture next = semaphore.acquire(ctx);
     assertThat(next.isDone()).isFalse();
+    doAnswer(invocation -> {
+      assertThat(next.isDone()).isFalse();
+      return null;
+    }).when(stub).close();
 
     // The peer never replies. Only one second remains because queuing counts toward the timeout.
     channel.advanceTimeBy(1, SECONDS);
     channel.runScheduledPendingTasks();
 
     assertHandshakeTimedOut();
+    verify(stub).close();
     // Closing the channel hands the only permit to the waiter. A further acquire must wait.
     assertThat(next.isSuccess()).isTrue();
     // The next waiter holds the only permit, so another acquire must remain pending.
@@ -361,11 +367,44 @@ public class TsiHandshakeHandlerTest {
     Status status = Status.fromThrowable(failure);
     assertThat(status.getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
     assertThat(channel.isOpen()).isFalse();
+    verify(logger).log(
+        ChannelLogLevel.WARNING,
+        "ALTS handshake: too many bytes received while waiting for permit");
     verify(stub, never()).send(any());
 
     semaphore.release();
     assertThat(next.isSuccess()).isTrue();
     assertThat(semaphore.acquire(ctx).isDone()).isFalse();
+  }
+
+  @Test
+  public void clientBytesReceivedWhileQueuedWaitsForPermitAndSendsClientInitFirst()
+      throws Exception {
+    byte[] peerFrame = MockAltsHandshakerResp.getOutFrame().toByteArray();
+    when(stub.send(any())).thenReturn(MockAltsHandshakerResp.getOkResponse(0),
+        MockAltsHandshakerResp.getFinishedResponse(peerFrame.length));
+    when(validator.validatePeerObject(any())).thenReturn(
+        new HandshakeValidator.SecurityDetails(SecurityLevel.PRIVACY_AND_INTEGRITY, null));
+    assertThat(semaphore.acquire(ctx).isSuccess()).isTrue();
+
+    startHandshake();
+    // A misbehaving peer speaking before the client acquires a permit must not bypass the queue.
+    channel.writeInbound(Unpooled.wrappedBuffer(peerFrame));
+    verify(stub, never()).send(any());
+    assertThat(channel.outboundMessages()).isEmpty();
+
+    semaphore.release();
+    channel.runPendingTasks();
+
+    ArgumentCaptor<HandshakerReq> reqCaptor = ArgumentCaptor.forClass(HandshakerReq.class);
+    verify(stub, times(2)).send(reqCaptor.capture());
+    assertThat(reqCaptor.getAllValues().get(0).hasClientStart()).isTrue();
+    assertThat(reqCaptor.getAllValues().get(1).hasNext()).isTrue();
+    assertThat(reqCaptor.getAllValues().get(1).getNext().getInBytes().toByteArray())
+        .isEqualTo(peerFrame);
+    // One frame from startClientHandshake() and one from the finished next() response.
+    assertThat(channel.outboundMessages()).hasSize(2);
+    assertThat(channel.pipeline().get(TsiFrameHandler.class)).isNotNull();
   }
 
   private void assertHandshakeTimedOut() {

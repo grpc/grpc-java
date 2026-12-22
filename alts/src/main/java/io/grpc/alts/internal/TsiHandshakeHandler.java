@@ -85,7 +85,9 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
   }
 
   private static final int HANDSHAKE_FRAME_SIZE = 1024;
-  // ALTS whitepaper: max frame length is 1 MiB + 4 length bytes.
+  // Generous upper bound: before our first reply a well-behaved peer sends only its first
+  // handshake message, far smaller than an ALTS frame (1 MiB + 4 per the whitepaper).
+  // TODO(lwge): Lower this cap once a tighter maximum ClientInit size is guaranteed.
   @VisibleForTesting
   static final int MAX_BYTES_BUFFERED_WHILE_QUEUED = 1024 * 1024 + 4;
 
@@ -143,6 +145,9 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
     if (!ensurePermit(ctx)) {
       if (in.readableBytes() > MAX_BYTES_BUFFERED_WHILE_QUEUED) {
         in.skipBytes(in.readableBytes());
+        negotiationLogger.log(
+            ChannelLogLevel.WARNING,
+            "ALTS handshake: too many bytes received while waiting for permit");
         ctx.fireExceptionCaught(Status.RESOURCE_EXHAUSTED
             .withDescription("ALTS handshake: too many bytes received while waiting for permit")
             .asException());
@@ -250,6 +255,7 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
         sendHandshake(ctx);
       }
       if (!ctx.isRemoved() && internalBuffer().isReadable()) {
+        // Re-runs ByteToMessageDecoder's decode loop over the buffered bytes.
         channelRead(ctx, Unpooled.EMPTY_BUFFER);
       }
     } catch (Exception ex) {
@@ -304,11 +310,14 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
     if (pendingAcquire != null) {
       semaphore.cancelAcquire(pendingAcquire);
     }
-    if (semaphoreAcquired) {
-      semaphoreRelease();
-      semaphoreAcquired = false;
+    try {
+      handshaker.close();
+    } finally {
+      if (semaphoreAcquired) {
+        semaphoreRelease();
+        semaphoreAcquired = false;
+      }
     }
-    handshaker.close();
   }
 
   private ChannelFuture semaphoreAcquire(ChannelHandlerContext ctx) {
