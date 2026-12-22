@@ -1157,9 +1157,11 @@ final class ManagedChannelImpl extends ManagedChannel implements
       InternalConfigSelector.Result result = configSelector.selectConfig(args);
       Status status = result.getStatus();
       if (!status.isOk()) {
+        // Set the delegate before scheduling onClose(), since the listener may use the call
+        // (e.g. getAttributes()) while start() is still running.
+        delegate = (ClientCall<ReqT, RespT>) NOOP_CALL;
         executeCloseObserverInContext(observer,
             GrpcUtil.replaceInappropriateControlPlaneStatus(status));
-        delegate = (ClientCall<ReqT, RespT>) NOOP_CALL;
         return;
       }
       ClientInterceptor interceptor = result.getInterceptor();
