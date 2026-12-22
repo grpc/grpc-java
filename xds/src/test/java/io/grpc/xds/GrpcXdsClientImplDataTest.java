@@ -128,9 +128,11 @@ import io.grpc.xds.ClusterSpecifierPlugin.NamedPluginConfig;
 import io.grpc.xds.ClusterSpecifierPlugin.PluginConfig;
 import io.grpc.xds.Endpoints.LbEndpoint;
 import io.grpc.xds.Endpoints.LocalityLbEndpoints;
+import io.grpc.xds.Filter.DisabledFilterConfig;
 import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.FilterConfigParseContext;
 import io.grpc.xds.Filter.FilterContext;
+import io.grpc.xds.Filter.NamedFilterConfig;
 import io.grpc.xds.GcpAuthenticationFilter.AudienceMetadataParser.AudienceWrapper;
 import io.grpc.xds.MetadataRegistry.MetadataValueParser;
 import io.grpc.xds.RouteLookupServiceClusterSpecifierPlugin.RlsPluginConfig;
@@ -178,6 +180,7 @@ public class GrpcXdsClientImplDataTest {
 
   private final FilterRegistry filterRegistry = FilterRegistry.getDefaultRegistry();
   private boolean originalEnableRouteLookup;
+  private boolean originalEnableFilterDisabledField;
   private boolean originalEnableLeastRequest;
   private boolean originalEnableUseSystemRootCerts;
   private boolean originalEnableEndpointFallback;
@@ -185,6 +188,7 @@ public class GrpcXdsClientImplDataTest {
   @Before
   public void setUp() {
     originalEnableRouteLookup = XdsRouteConfigureResource.enableRouteLookup;
+    originalEnableFilterDisabledField = XdsRouteConfigureResource.enableFilterDisabledField;
     originalEnableLeastRequest = XdsClusterResource.enableLeastRequest;
     originalEnableUseSystemRootCerts = XdsClusterResource.enableSystemRootCerts;
     originalEnableEndpointFallback = BootstrapperImpl.enableEndpointFallback;
@@ -193,6 +197,7 @@ public class GrpcXdsClientImplDataTest {
   @After
   public void tearDown() {
     XdsRouteConfigureResource.enableRouteLookup = originalEnableRouteLookup;
+    XdsRouteConfigureResource.enableFilterDisabledField = originalEnableFilterDisabledField;
     XdsClusterResource.enableLeastRequest = originalEnableLeastRequest;
     XdsClusterResource.enableSystemRootCerts = originalEnableUseSystemRootCerts;
     BootstrapperImpl.enableEndpointFallback = originalEnableEndpointFallback;
@@ -1720,6 +1725,67 @@ public class GrpcXdsClientImplDataTest {
         .getErrorDetail()).isEqualTo(
             "HttpFilter [unsupported.filter]"
                 + "(type.googleapis.com/google.protobuf.StringValue) is required but unsupported");
+  }
+
+  @Test
+  public void parseOverrideFilterConfigs_disabled() {
+    filterRegistry.register(FAULT_FILTER_PROVIDER);
+    Any fault = Any.pack(HTTPFault.getDefaultInstance());
+    // The config may be unset when the filter is disabled.
+    Map<String, Any> configOverrides = ImmutableMap.of(
+        "disabled",
+        Any.pack(io.envoyproxy.envoy.config.route.v3.FilterConfig.newBuilder()
+            .setDisabled(true).build()),
+        "enabled",
+        Any.pack(io.envoyproxy.envoy.config.route.v3.FilterConfig.newBuilder()
+            .setDisabled(false).setConfig(fault).build()));
+    XdsRouteConfigureResource.enableFilterDisabledField = true;
+    Map<String, FilterConfig> parsedConfigs =
+        XdsRouteConfigureResource.parseOverrideFilterConfigs(configOverrides, filterRegistry,
+            getXdsResourceTypeArgs(true)).getStruct();
+    assertThat(parsedConfigs).hasSize(2);
+    assertThat(parsedConfigs.get("disabled")).isEqualTo(DisabledFilterConfig.INSTANCE);
+    assertThat(parsedConfigs.get("enabled")).isInstanceOf(FaultConfig.class);
+  }
+
+  @Test
+  public void parseOverrideFilterConfigs_disabledIgnoredWithoutFlag() {
+    filterRegistry.register(FAULT_FILTER_PROVIDER);
+    Map<String, Any> configOverrides = ImmutableMap.of(
+        "envoy.fault",
+        Any.pack(io.envoyproxy.envoy.config.route.v3.FilterConfig.newBuilder()
+            .setDisabled(true).setConfig(Any.pack(HTTPFault.getDefaultInstance())).build()));
+    XdsRouteConfigureResource.enableFilterDisabledField = false;
+    Map<String, FilterConfig> parsedConfigs =
+        XdsRouteConfigureResource.parseOverrideFilterConfigs(configOverrides, filterRegistry,
+            getXdsResourceTypeArgs(true)).getStruct();
+    assertThat(parsedConfigs.get("envoy.fault")).isInstanceOf(FaultConfig.class);
+  }
+
+  @Test
+  public void parseHttpConnectionManager_disabledFilter() throws ResourceInvalidException {
+    filterRegistry.register(FAULT_FILTER_PROVIDER);
+    filterRegistry.register(ROUTER_FILTER_PROVIDER);
+    HttpConnectionManager hcm = HttpConnectionManager.newBuilder()
+        .setRds(Rds.newBuilder()
+            .setRouteConfigName("route-config")
+            .setConfigSource(
+                ConfigSource.newBuilder().setAds(AggregatedConfigSource.getDefaultInstance())))
+        .addHttpFilters(HttpFilter.newBuilder().setName("envoy.fault").setDisabled(true)
+            .setTypedConfig(Any.pack(HTTPFault.getDefaultInstance())))
+        .addHttpFilters(HttpFilter.newBuilder().setName("terminal")
+            .setTypedConfig(Any.pack(Router.getDefaultInstance())))
+        .build();
+    XdsRouteConfigureResource.enableFilterDisabledField = false;
+    List<NamedFilterConfig> configs = XdsListenerResource.parseHttpConnectionManager(
+        hcm, filterRegistry, true, getXdsResourceTypeArgs(true)).httpFilterConfigs();
+    assertThat(configs.get(0).disabled).isFalse();
+
+    XdsRouteConfigureResource.enableFilterDisabledField = true;
+    configs = XdsListenerResource.parseHttpConnectionManager(
+        hcm, filterRegistry, true, getXdsResourceTypeArgs(true)).httpFilterConfigs();
+    assertThat(configs.get(0).disabled).isTrue();
+    assertThat(configs.get(1).disabled).isFalse();
   }
 
   @Test

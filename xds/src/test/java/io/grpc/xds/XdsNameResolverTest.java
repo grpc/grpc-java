@@ -2530,6 +2530,52 @@ public class XdsNameResolverTest {
   }
 
   @Test
+  public void resolved_disabledFilter_mostSpecificOverrideWins() {
+    resolver.start(mockListener);
+    FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
+    when(mockRandom.nextInt(1000_000)).thenReturn(500_000); // 50%
+    FaultConfig fault = FaultConfig.create(
+        null,
+        FaultAbort.forStatus(Status.UNKNOWN, FaultConfig.FractionalPercent.perMillion(1000_000)),
+        null);
+    FilterConfig disabled = Filter.DisabledFilterConfig.INSTANCE;
+    NamedFilterConfig enabledFilter = new NamedFilterConfig(FAULT_FILTER_INSTANCE_NAME, fault);
+    NamedFilterConfig disabledFilter =
+        new NamedFilterConfig(FAULT_FILTER_INSTANCE_NAME, fault, true);
+
+    // Disabled in the virtual host, in the route, and in the weighted cluster.
+    xdsClient.deliverLdsUpdateWithFaultInjection(cluster1, enabledFilter, disabled, null, null);
+    assertThat(isFaultInjected(1)).isFalse();
+    xdsClient.deliverLdsUpdateWithFaultInjection(cluster1, enabledFilter, fault, disabled, null);
+    assertThat(isFaultInjected(2)).isFalse();
+    xdsClient.deliverLdsUpdateWithFaultInjection(cluster1, enabledFilter, fault, fault, disabled);
+    assertThat(isFaultInjected(3)).isFalse();
+    // Enabled again by a more specific override.
+    xdsClient.deliverLdsUpdateWithFaultInjection(cluster1, enabledFilter, disabled, fault, null);
+    assertThat(isFaultInjected(4)).isTrue();
+    // Disabled in the HTTP connection manager, with and without an override that enables it.
+    xdsClient.deliverLdsUpdateWithFaultInjection(cluster1, disabledFilter, null, null, null);
+    assertThat(isFaultInjected(5)).isFalse();
+    xdsClient.deliverLdsUpdateWithFaultInjection(cluster1, disabledFilter, null, fault, null);
+    assertThat(isFaultInjected(6)).isTrue();
+  }
+
+  private boolean isFaultInjected(int numUpdates) {
+    verify(mockListener, times(numUpdates)).onResult2(resolutionResultCaptor.capture());
+    InternalConfigSelector configSelector = resolutionResultCaptor.getValue().getAttributes()
+        .get(InternalConfigSelector.KEY);
+    ClientCall.Listener<Void> observer = startNewCall(TestMethodDescriptors.voidMethod(),
+        configSelector, Collections.emptyMap(), CallOptions.DEFAULT);
+    if (testCall != null) {
+      verifyRpcSucceeded(observer);
+      return false;
+    }
+    verifyRpcFailed(
+        observer, Status.UNKNOWN.withDescription("RPC terminated due to fault injection"));
+    return true;
+  }
+
+  @Test
   public void resolved_faultConfigOverrideInLdsAndInRdsUpdate() {
     resolver.start(mockListener);
     FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
@@ -2808,14 +2854,25 @@ public class XdsNameResolverTest {
     void deliverLdsUpdateWithFaultInjection(
         final String cluster,
         FaultConfig httpFilterFaultConfig,
-        final FaultConfig virtualHostFaultConfig,
-        final FaultConfig routeFaultConfig,
-        final FaultConfig weightedClusterFaultConfig) {
+        final FilterConfig virtualHostFaultConfig,
+        final FilterConfig routeFaultConfig,
+        final FilterConfig weightedClusterFaultConfig) {
       if (httpFilterFaultConfig == null) {
         httpFilterFaultConfig = FaultConfig.create(null, null, null);
       }
+      deliverLdsUpdateWithFaultInjection(
+          cluster, new NamedFilterConfig(FAULT_FILTER_INSTANCE_NAME, httpFilterFaultConfig),
+          virtualHostFaultConfig, routeFaultConfig, weightedClusterFaultConfig);
+    }
+
+    void deliverLdsUpdateWithFaultInjection(
+        final String cluster,
+        NamedFilterConfig httpFilterFaultConfig,
+        final FilterConfig virtualHostFaultConfig,
+        final FilterConfig routeFaultConfig,
+        final FilterConfig weightedClusterFaultConfig) {
       List<NamedFilterConfig> filterChain = ImmutableList.of(
-          new NamedFilterConfig(FAULT_FILTER_INSTANCE_NAME, httpFilterFaultConfig),
+          httpFilterFaultConfig,
           new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG));
       ImmutableMap<String, FilterConfig> overrideConfig = weightedClusterFaultConfig == null
           ? ImmutableMap.of()

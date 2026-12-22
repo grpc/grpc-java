@@ -710,6 +710,9 @@ final class XdsServerWrapper extends Server {
             String name = namedFilter.name;
             FilterConfig config = namedFilter.filterConfig;
             FilterConfig overrideConfig = perRouteOverrides.get(name);
+            if (namedFilter.isDisabled(overrideConfig)) {
+              continue;
+            }
             String filterKey = namedFilter.filterStateKey();
 
             Filter filter = chainFilters.get(filterKey);
