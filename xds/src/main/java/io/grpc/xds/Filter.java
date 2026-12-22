@@ -17,17 +17,36 @@
 package io.grpc.xds;
 
 
+import com.github.udpa.udpa.type.v1.TypedStruct;
 import com.google.auto.value.AutoValue;
 import com.google.common.base.MoreObjects;
+import com.google.common.collect.ImmutableList;
+import com.google.protobuf.Any;
+import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
 import io.grpc.ClientInterceptor;
+import io.grpc.ClientInterceptors;
+import io.grpc.InternalServerInterceptors;
+import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
 import io.grpc.MetricRecorder;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.xds.client.Bootstrapper.BootstrapInfo;
 import io.grpc.xds.client.Bootstrapper.ServerInfo;
 import java.io.Closeable;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import javax.annotation.Nullable;
 
 /**
@@ -43,6 +62,52 @@ interface Filter extends Closeable {
   /** Represents an opaque data structure holding configuration for a filter. */
   interface FilterConfig {
     String typeUrl();
+  }
+
+  /** Result of unwrapping a UDPA or xDS {@code TypedStruct} envelope, if present. */
+  final class UnpackedFilterConfig {
+    final String typeUrl;
+    final Message rawConfig;
+
+    UnpackedFilterConfig(String typeUrl, Message rawConfig) {
+      this.typeUrl = typeUrl;
+      this.rawConfig = rawConfig;
+    }
+  }
+
+  /**
+   * Unwraps a {@code udpa.type.v1.TypedStruct} or {@code xds.type.v3.TypedStruct} {@link Any} into
+   * its inner type URL and {@link com.google.protobuf.Struct} value; returns {@code any} as-is
+   * otherwise.
+   */
+  static UnpackedFilterConfig unpackTypedStruct(Any any) throws InvalidProtocolBufferException {
+    String typeUrl = any.getTypeUrl();
+    if ("type.googleapis.com/udpa.type.v1.TypedStruct".equals(typeUrl)) {
+      TypedStruct typedStruct = any.unpack(TypedStruct.class);
+      return new UnpackedFilterConfig(typedStruct.getTypeUrl(), typedStruct.getValue());
+    }
+    if ("type.googleapis.com/xds.type.v3.TypedStruct".equals(typeUrl)) {
+      com.github.xds.type.v3.TypedStruct typedStruct =
+          any.unpack(com.github.xds.type.v3.TypedStruct.class);
+      return new UnpackedFilterConfig(typedStruct.getTypeUrl(), typedStruct.getValue());
+    }
+    return new UnpackedFilterConfig(typeUrl, any);
+  }
+
+  /**
+   * Removes and closes all filters in {@code activeFilters} whose key is not in {@code usedKeys}.
+   */
+  static void closeUnused(Map<String, Filter> activeFilters, Set<String> usedKeys) {
+    Map<String, Filter> unused = new HashMap<>(activeFilters);
+    unused.keySet().removeAll(usedKeys);
+    activeFilters.keySet().retainAll(usedKeys);
+    for (Filter filter : unused.values()) {
+      try {
+        filter.close();
+      } catch (RuntimeException e) {
+        Logger.getLogger(Filter.class.getName()).log(Level.WARNING, "Failed to close filter", e);
+      }
+    }
   }
 
   /**
@@ -107,6 +172,61 @@ interface Filter extends Closeable {
      */
     ConfigOrError<? extends FilterConfig> parseFilterConfigOverride(
         Message rawProtoMessage, FilterConfigParseContext context);
+  }
+
+  ClientInterceptor NOOP_CLIENT_INTERCEPTOR = new ClientInterceptor() {
+    @Override
+    public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+        MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
+      return next.newCall(method, callOptions);
+    }
+  };
+
+  ServerInterceptor NOOP_SERVER_INTERCEPTOR = new ServerInterceptor() {
+    @Override
+    public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+        ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+      return next.startCall(call, headers);
+    }
+  };
+
+  /** Combines client interceptors into a single interceptor executing them in list order. */
+  static ClientInterceptor combineClientInterceptors(List<ClientInterceptor> interceptors) {
+    if (interceptors.isEmpty()) {
+      return NOOP_CLIENT_INTERCEPTOR;
+    }
+    if (interceptors.size() == 1) {
+      return interceptors.get(0);
+    }
+    final ImmutableList<ClientInterceptor> chain = ImmutableList.copyOf(interceptors);
+    return new ClientInterceptor() {
+      @Override
+      public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+          MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
+        return ClientInterceptors.interceptForward(next, chain).newCall(method, callOptions);
+      }
+    };
+  }
+
+  /** Combines server interceptors into a single interceptor executing them in list order. */
+  static ServerInterceptor combineServerInterceptors(List<ServerInterceptor> interceptors) {
+    if (interceptors.isEmpty()) {
+      return NOOP_SERVER_INTERCEPTOR;
+    }
+    if (interceptors.size() == 1) {
+      return interceptors.get(0);
+    }
+    final ImmutableList<ServerInterceptor> chain = ImmutableList.copyOf(interceptors);
+    return new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+          ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        for (int i = chain.size() - 1; i >= 0; i--) {
+          next = InternalServerInterceptors.interceptCallHandlerCreate(chain.get(i), next);
+        }
+        return next.startCall(call, headers);
+      }
+    };
   }
 
   /** Uses the FilterConfigs produced above to produce an HTTP filter interceptor for clients. */
