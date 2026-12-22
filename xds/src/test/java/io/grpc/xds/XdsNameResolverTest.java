@@ -3802,16 +3802,35 @@ public class XdsNameResolverTest {
   public void filterOverride_typeMismatch_bothDirectionsFallbackAndNullProvider() {
     String typeA = "type.googleapis.com/grpc.test.ClientOverrideA";
     TestFilterProvider providerA = new TestFilterProvider(typeA, true, false);
+    RbacFilter.Provider rbacProvider = new RbacFilter.Provider();
     FilterRegistry registry = FilterRegistry.newRegistry().register(
-        new CompositeFilter.Provider(), FAULT_FILTER_PROVIDER, providerA, ROUTER_FILTER_PROVIDER);
+        new CompositeFilter.Provider(), FAULT_FILTER_PROVIDER, providerA, rbacProvider,
+        ROUTER_FILTER_PROVIDER);
     TestFilterConfig unregistered = new TestFilterConfig("type.googleapis.com/unknown", "u");
     assertThat(registry.findOverride(
-        new NamedFilterConfig("f", unregistered), null, ImmutableMap.of("f", unregistered)))
+        new NamedFilterConfig("f", unregistered), null, ImmutableMap.of(),
+        ImmutableMap.of("f", unregistered)))
         .isNull();
 
     TestFilterConfig baseA = new TestFilterConfig(typeA, "baseA");
     TestFilterConfig ovAVh = new TestFilterConfig(typeA, "ovA-vh");
     TestFilterConfig ovARoute = new TestFilterConfig(typeA, "ovA-route");
+    // Registered filter with null weightOverrides falls back to route, then virtual host.
+    assertThat(registry.findOverride(
+        new NamedFilterConfig("f", baseA), null, ImmutableMap.of("f", ovARoute),
+        ImmutableMap.of("f", ovAVh)))
+        .isSameInstanceAs(ovARoute);
+    assertThat(registry.findOverride(
+        new NamedFilterConfig("f", baseA), null, ImmutableMap.of(),
+        ImmutableMap.of("f", ovAVh)))
+        .isSameInstanceAs(ovAVh);
+    // Multi-typeUrl provider (base RBAC + override RBACPerRoute share the same Filter.Provider).
+    TestFilterConfig rbacBase = new TestFilterConfig(rbacProvider.typeUrls()[0], "rbac-base");
+    TestFilterConfig rbacOverride = new TestFilterConfig(rbacProvider.typeUrls()[1], "rbac-ov");
+    assertThat(registry.findOverride(
+        new NamedFilterConfig("rbac", rbacBase), null, ImmutableMap.of("rbac", rbacOverride),
+        ImmutableMap.of()))
+        .isSameInstanceAs(rbacOverride);
     FaultConfig faultAbortCfg = FaultConfig.create(null,
         FaultAbort.forStatus(Status.INTERNAL, FaultConfig.FractionalPercent.perMillion(1_000_000)),
         null);

@@ -662,7 +662,7 @@ final class CompositeFilterTestHelpers {
   static List<String> supportedDelegateKeys(CompositeFilterConfig config, boolean isServer) {
     List<String> keys = new ArrayList<>();
     for (FilterDelegate delegate : config.delegates) {
-      if (delegate.unsupportedError(isServer) == null) {
+      if ((isServer ? delegate.serverUnsupportedError : delegate.clientUnsupportedError) == null) {
         for (NamedFilterConfig named : delegate.configs) {
           keys.add(named.filterStateKey());
         }

@@ -588,9 +588,9 @@ class XdsListenerResource extends XdsResourceType<LdsUpdate> {
       return isOptional ? null : StructOrError.fromError(
           "HttpFilter [" + filterName + "] is not optional and has no typed config");
     }
-    Filter.UnpackedFilterConfig unpacked;
+    FilterUtils.UnpackedFilterConfig unpacked;
     try {
-      unpacked = Filter.unpackTypedStruct(httpFilter.getTypedConfig());
+      unpacked = FilterUtils.unpackTypedStruct(httpFilter.getTypedConfig());
     } catch (InvalidProtocolBufferException e) {
       return StructOrError.fromError(
           "HttpFilter [" + filterName + "] contains invalid proto: " + e);

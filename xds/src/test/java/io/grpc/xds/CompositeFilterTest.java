@@ -133,6 +133,7 @@ import io.grpc.xds.Filter.FilterConfigParseContext;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.Filter.NamedFilterConfig;
 import io.grpc.xds.Filter.ServerBuildContext;
+import io.grpc.xds.FilterRegistry.FilterLookup;
 import io.grpc.xds.GcpAuthenticationFilter.AudienceMetadataParser.AudienceWrapper;
 import io.grpc.xds.XdsClusterResource.CdsUpdate;
 import io.grpc.xds.XdsConfig.XdsClusterConfig;
@@ -152,7 +153,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -161,7 +161,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Function;
 import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Rule;
@@ -185,12 +184,12 @@ public class CompositeFilterTest {
 
   private final FakeClock fakeClock = new FakeClock();
   private final CompositeFilter.Provider provider = new CompositeFilter.Provider();
-  private final List<Filter> createdFilters = new ArrayList<>();
+  private final List<Map<String, Filter>> activeFilterMaps = new ArrayList<>();
 
   @After
   public void tearDown() {
-    for (Filter filter : createdFilters) {
-      filter.close();
+    for (Map<String, Filter> activeFilters : activeFilterMaps) {
+      FilterRegistry.closeAll(activeFilters);
     }
   }
 
@@ -672,7 +671,7 @@ public class CompositeFilterTest {
     String instanceName = "gcp_authn_instance";
     FilterRegistry reg = registryWith(new GcpAuthenticationFilter.Provider());
     Map<String, Filter> activeFilters = new HashMap<>();
-    Function<NamedFilterConfig, Filter> lookup = lazyLookup(reg, activeFilters);
+    FilterLookup lookup = filterLookup(reg, activeFilters);
 
     CompositeFilterConfig cfgSize2 = parseComposite(reg, compositeAnyRunning(
         execute(instanceName, gcpAuthnConfig(2))));
@@ -877,11 +876,12 @@ public class CompositeFilterTest {
           child("fault", faultAbort(Status.Code.ABORTED)))));
       assertPayloadFlags(reg, nullOnlyCfg, null, false, false);
       assertThat(nullChild.buildCalls.get()).isEqualTo(1);
-      assertThat(new ClientBuildContext(fakeClock.getScheduledExecutorService(),
-          lazyLookup(reg, new HashMap<>())).buildNestedInterceptorChain(ImmutableList.of(missing)))
-          .isSameInstanceAs(Filter.NOOP_CLIENT_INTERCEPTOR);
+      assertThat(new ClientBuildContext(
+          fakeClock.getScheduledExecutorService(), filterLookup(reg, new HashMap<>()))
+          .buildNestedInterceptorChain(ImmutableList.of(missing)))
+          .isSameInstanceAs(FilterUtils.NOOP_CLIENT_INTERCEPTOR);
       assertThat(ServerBuildContext.empty().buildNestedInterceptorChain(ImmutableList.of()))
-          .isSameInstanceAs(Filter.NOOP_SERVER_INTERCEPTOR);
+          .isSameInstanceAs(FilterUtils.NOOP_SERVER_INTERCEPTOR);
       ManagedChannel base = startInProcess(new EchoService());
       assertThat(unaryStatus(ClientInterceptors.intercept(base, buildClient(reg, nullOnlyCfg)),
           new Metadata())).isEqualTo(Status.OK);
@@ -894,7 +894,7 @@ public class CompositeFilterTest {
   private void assertPayloadFlags(FilterRegistry reg, CompositeFilterConfig base,
       @Nullable CompositeFilterConfig override, boolean expectedReq, boolean expectedResp) {
     ClientBuildContext ctx = new ClientBuildContext(
-        fakeClock.getScheduledExecutorService(), lazyLookup(reg, new HashMap<>()));
+        fakeClock.getScheduledExecutorService(), filterLookup(reg, new HashMap<>()));
     assertThat(CompositeFilter.INSTANCE.buildClientInterceptor(base, override, ctx)).isNotNull();
     assertThat(ctx.requiresRequestPayloadAccess()).isEqualTo(expectedReq);
     assertThat(ctx.requiresResponsePayloadAccess()).isEqualTo(expectedResp);
@@ -1344,12 +1344,12 @@ public class CompositeFilterTest {
               execute("sf", typeOnlyAny(StatefulFilter.DEFAULT_TYPE_URL))),
           headerMatcher("x-branch", "ext-proc", execute("ep", epBoth)))));
       ClientBuildContext ctx = new ClientBuildContext(
-          fakeClock.getScheduledExecutorService(), lazyLookup(reg, new HashMap<>()));
+          fakeClock.getScheduledExecutorService(), filterLookup(reg, new HashMap<>()));
       ClientInterceptor compInt = CompositeFilter.INSTANCE.buildClientInterceptor(cfg, null, ctx);
       assertThat(ctx.requiresRequestPayloadAccess()).isTrue();
       assertThat(ctx.requiresResponsePayloadAccess()).isTrue();
 
-      ClientInterceptor chain = Filter.combineClientInterceptors(ImmutableList.of(
+      ClientInterceptor chain = FilterUtils.combineClientInterceptors(ImmutableList.of(
           new XdsNameResolver.RawMessageClientInterceptor(true, true), compInt));
       Channel intercepted = ClientInterceptors.intercept(startInProcess(new EchoService()), chain);
       for (String branch : Arrays.asList("skip", "sampled-zero", "stateful")) {
@@ -1391,7 +1391,7 @@ public class CompositeFilterTest {
       CompositeFilterConfig comp2 = parseComposite(reg, compositeAnyRunning(
           execute("second", tagAny)));
 
-      Function<NamedFilterConfig, Filter> lookup = lazyLookup(reg, new HashMap<>());
+      FilterLookup lookup = filterLookup(reg, new HashMap<>());
       ClientBuildContext ctx1 = new ClientBuildContext(fakeClock.getScheduledExecutorService(),
           lookup);
       ClientBuildContext ctx2 = new ClientBuildContext(fakeClock.getScheduledExecutorService(),
@@ -1404,7 +1404,7 @@ public class CompositeFilterTest {
       assertThat(ctx2.requiresResponsePayloadAccess()).isFalse();
 
       Channel intercepted = ClientInterceptors.intercept(startInProcess(new EchoService()),
-          Filter.combineClientInterceptors(ImmutableList.of(c1, c2)));
+          FilterUtils.combineClientInterceptors(ImmutableList.of(c1, c2)));
       assertThat(unaryStatus(intercepted, headers("x-run", "tag"))).isEqualTo(Status.OK);
       assertThat(order).containsExactly("first", "second").inOrder();
     }
@@ -1427,29 +1427,20 @@ public class CompositeFilterTest {
     return reg;
   }
 
-  private Function<NamedFilterConfig, Filter> lazyLookup(
-      FilterRegistry reg, Map<String, Filter> active) {
-    Function<NamedFilterConfig, Filter> lookup =
-        reg.filterLookup(active, new HashSet<>(), NOOP_METRICS);
-    return cfg -> {
-      boolean existed = active.containsKey(cfg.filterStateKey());
-      Filter filter = lookup.apply(cfg);
-      if (!existed) {
-        createdFilters.add(filter);
-      }
-      return filter;
-    };
+  private FilterLookup filterLookup(FilterRegistry reg, Map<String, Filter> active) {
+    activeFilterMaps.add(active);
+    return reg.newFilterLookup(active, NOOP_METRICS);
   }
 
   private ClientInterceptor buildClient(FilterRegistry reg, CompositeFilterConfig cfg) {
     return CompositeFilter.INSTANCE.buildClientInterceptor(cfg, null,
         new ClientBuildContext(
-            fakeClock.getScheduledExecutorService(), lazyLookup(reg, new HashMap<>())));
+            fakeClock.getScheduledExecutorService(), filterLookup(reg, new HashMap<>())));
   }
 
   private ServerInterceptor buildServer(FilterRegistry reg, CompositeFilterConfig cfg) {
     return CompositeFilter.INSTANCE.buildServerInterceptor(
-        cfg, null, new ServerBuildContext(lazyLookup(reg, new HashMap<>())));
+        cfg, null, new ServerBuildContext(filterLookup(reg, new HashMap<>())));
   }
 
   private ManagedChannel startInProcess(

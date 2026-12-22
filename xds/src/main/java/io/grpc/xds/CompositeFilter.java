@@ -52,12 +52,11 @@ import io.grpc.xds.internal.matcher.MatchResult;
 import io.grpc.xds.internal.matcher.UnifiedMatcher;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.IdentityHashMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Executor;
-import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.annotation.Nullable;
@@ -121,9 +120,10 @@ final class CompositeFilter implements Filter {
         return ConfigOrError.fromError(
             "ExtensionWithMatcher.extension_config must contain a Composite proto");
       }
-      Filter.UnpackedFilterConfig extensionConfig;
+      FilterUtils.UnpackedFilterConfig extensionConfig;
       try {
-        extensionConfig = Filter.unpackTypedStruct(proto.getExtensionConfig().getTypedConfig());
+        extensionConfig = FilterUtils.unpackTypedStruct(
+            proto.getExtensionConfig().getTypedConfig());
       } catch (InvalidProtocolBufferException e) {
         return ConfigOrError.fromError(
             "Invalid ExtensionWithMatcher.extension_config proto: " + e);
@@ -251,9 +251,9 @@ final class CompositeFilter implements Filter {
           throw new IllegalArgumentException(
               "Nested filter [" + childFilterConfig.getName() + "] has no typed_config");
         }
-        Filter.UnpackedFilterConfig unpacked;
+        FilterUtils.UnpackedFilterConfig unpacked;
         try {
-          unpacked = Filter.unpackTypedStruct(childFilterConfig.getTypedConfig());
+          unpacked = FilterUtils.unpackTypedStruct(childFilterConfig.getTypedConfig());
         } catch (InvalidProtocolBufferException e) {
           throw new IllegalArgumentException("Failed to unpack TypedStruct", e);
         }
@@ -300,7 +300,7 @@ final class CompositeFilter implements Filter {
     // Compare matcherProto + trustedXdsServer instead of deep delegate equality because some nested
     // configs (e.g., ExternalProcessorFilterConfig) lack equals(), while nested GrpcService configs
     // can parse differently depending on serverInfo().isTrustedXdsServer().
-    final boolean trustedXdsServer;
+    private final boolean trustedXdsServer;
 
     CompositeFilterConfig(
         @Nullable UnifiedMatcher<FilterDelegate> matcher,
@@ -377,11 +377,6 @@ final class CompositeFilter implements Filter {
       this.random = random;
     }
 
-    @Nullable
-    Status unsupportedError(boolean isServer) {
-      return isServer ? serverUnsupportedError : clientUnsupportedError;
-    }
-
     private static int calculateRatePerMillion(@Nullable FractionalPercent samplePercent) {
       if (samplePercent == null) {
         return 1_000_000;
@@ -421,8 +416,15 @@ final class CompositeFilter implements Filter {
     }
 
     final Map<FilterDelegate, StatusOr<ClientInterceptor>> resolvedInterceptors =
-        buildResolvedInterceptors(
-            effective, /* isServer= */ false, context::buildNestedInterceptorChain);
+        new HashMap<>(effective.delegates.size() + 1);
+    resolvedInterceptors.put(
+        FilterDelegate.SKIP, StatusOr.fromValue(FilterUtils.NOOP_CLIENT_INTERCEPTOR));
+    for (FilterDelegate delegate : effective.delegates) {
+      StatusOr<ClientInterceptor> entry = delegate.clientUnsupportedError != null
+          ? StatusOr.fromStatus(delegate.clientUnsupportedError)
+          : StatusOr.fromValue(context.buildNestedInterceptorChain(delegate.configs));
+      resolvedInterceptors.put(delegate, entry);
+    }
 
     return new ClientInterceptor() {
       @Override
@@ -446,8 +448,15 @@ final class CompositeFilter implements Filter {
     }
 
     final Map<FilterDelegate, StatusOr<ServerInterceptor>> resolvedInterceptors =
-        buildResolvedInterceptors(
-            effective, /* isServer= */ true, context::buildNestedInterceptorChain);
+        new HashMap<>(effective.delegates.size() + 1);
+    resolvedInterceptors.put(
+        FilterDelegate.SKIP, StatusOr.fromValue(FilterUtils.NOOP_SERVER_INTERCEPTOR));
+    for (FilterDelegate delegate : effective.delegates) {
+      StatusOr<ServerInterceptor> entry = delegate.serverUnsupportedError != null
+          ? StatusOr.fromStatus(delegate.serverUnsupportedError)
+          : StatusOr.fromValue(context.buildNestedInterceptorChain(delegate.configs));
+      resolvedInterceptors.put(delegate, entry);
+    }
 
     return new ServerInterceptor() {
       @Override
@@ -466,22 +475,6 @@ final class CompositeFilter implements Filter {
         return selected.getValue().interceptCall(call, headers, next);
       }
     };
-  }
-
-  private static <I> Map<FilterDelegate, StatusOr<I>> buildResolvedInterceptors(
-      CompositeFilterConfig effective,
-      boolean isServer,
-      Function<List<NamedFilterConfig>, I> buildChain) {
-    IdentityHashMap<FilterDelegate, StatusOr<I>> resolved =
-        new IdentityHashMap<>(effective.delegates.size() + 1);
-    resolved.put(FilterDelegate.SKIP, StatusOr.fromValue(buildChain.apply(ImmutableList.of())));
-    for (FilterDelegate delegate : effective.delegates) {
-      Status unsupportedError = delegate.unsupportedError(isServer);
-      resolved.put(delegate, unsupportedError != null
-          ? StatusOr.fromStatus(unsupportedError)
-          : StatusOr.fromValue(buildChain.apply(delegate.configs)));
-    }
-    return Collections.unmodifiableMap(resolved);
   }
 
   private static <I> StatusOr<I> selectInterceptor(

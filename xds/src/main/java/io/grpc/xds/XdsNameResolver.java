@@ -54,6 +54,7 @@ import io.grpc.xds.ClusterSpecifierPlugin.PluginConfig;
 import io.grpc.xds.Filter.ClientBuildContext;
 import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.NamedFilterConfig;
+import io.grpc.xds.FilterRegistry.FilterLookup;
 import io.grpc.xds.RouteLookupServiceClusterSpecifierPlugin.RlsPluginConfig;
 import io.grpc.xds.ThreadSafeRandom.ThreadSafeRandomImpl;
 import io.grpc.xds.VirtualHost.Route;
@@ -86,7 +87,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Function;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
@@ -530,7 +530,7 @@ final class XdsNameResolver extends NameResolver {
       return
           Result.newBuilder()
               .setConfig(config)
-              .setInterceptor(Filter.combineClientInterceptors(
+              .setInterceptor(FilterUtils.combineClientInterceptors(
                   ImmutableList.of(new ClusterSelectionInterceptor(), filters)))
               .build();
     }
@@ -645,7 +645,7 @@ final class XdsNameResolver extends NameResolver {
 
       stopped = true;
       xdsDependencyManager.shutdown();
-      Filter.closeUnused(activeFilters, Collections.emptySet());
+      FilterRegistry.closeAll(activeFilters);
     }
 
     @Override
@@ -658,7 +658,7 @@ final class XdsNameResolver extends NameResolver {
       lastConfigOrStatus = updateOrStatus;
       if (!updateOrStatus.hasValue()) {
         cleanUpRoutes(updateOrStatus.getStatus());
-        Filter.closeUnused(activeFilters, Collections.emptySet());
+        FilterRegistry.closeAll(activeFilters);
         return;
       }
 
@@ -667,8 +667,9 @@ final class XdsNameResolver extends NameResolver {
       HttpConnectionManager httpConnectionManager = update.getListener().httpConnectionManager();
       if (httpConnectionManager == null) {
         logger.log(XdsLogLevel.INFO, "API Listener: httpConnectionManager does not exist.");
-        cleanUpRoutes(updateOrStatus.getStatus());
-        Filter.closeUnused(activeFilters, Collections.emptySet());
+        cleanUpRoutes(Status.UNAVAILABLE.withDescription(
+            "API Listener: httpConnectionManager does not exist."));
+        FilterRegistry.closeAll(activeFilters);
         return;
       }
 
@@ -676,17 +677,12 @@ final class XdsNameResolver extends NameResolver {
       ImmutableList<NamedFilterConfig> filterConfigs = httpConnectionManager.httpFilterConfigs();
       long streamDurationNano = httpConnectionManager.httpMaxStreamDurationNano();
 
-      Set<String> usedFilters = new HashSet<>();
-      Function<NamedFilterConfig, Filter> filterLookup = filterRegistry.filterLookup(
-          activeFilters, usedFilters, nameResolverArgs.getMetricRecorder());
-      if (filterConfigs != null) {
-        for (NamedFilterConfig namedFilter : filterConfigs) {
-          Filter unused = filterLookup.apply(namedFilter);
-        }
-      }
+      FilterLookup filterLookup =
+          filterRegistry.newFilterLookup(activeFilters, nameResolverArgs.getMetricRecorder());
+      filterLookup.retainAll(filterConfigs);
       updateRoutes(update, virtualHost, streamDurationNano, filterConfigs, filterLookup);
       if (!stopped) {
-        Filter.closeUnused(activeFilters, usedFilters);
+        filterLookup.closeUnused();
       }
     }
 
@@ -695,7 +691,7 @@ final class XdsNameResolver extends NameResolver {
         @Nullable VirtualHost virtualHost,
         long httpMaxStreamDurationNano,
         @Nullable List<NamedFilterConfig> filterConfigs,
-        Function<NamedFilterConfig, Filter> filterLookup) {
+        FilterLookup filterLookup) {
       List<Route> routes = virtualHost.routes();
       ImmutableList.Builder<RouteData> routesData = ImmutableList.builder();
 
@@ -830,13 +826,13 @@ final class XdsNameResolver extends NameResolver {
         VirtualHost virtualHost,
         Route route,
         @Nullable ClusterWeight weightedCluster,
-        Function<NamedFilterConfig, Filter> filterLookup) {
+        FilterLookup filterLookup) {
       if (filterConfigs == null) {
-        return Filter.NOOP_CLIENT_INTERCEPTOR;
+        return FilterUtils.NOOP_CLIENT_INTERCEPTOR;
       }
 
-      Map<String, FilterConfig> weightOverrides = weightedCluster == null
-          ? ImmutableMap.of() : weightedCluster.filterConfigOverrides();
+      Map<String, FilterConfig> weightOverrides =
+          weightedCluster == null ? null : weightedCluster.filterConfigOverrides();
       boolean anyFilterRequiresRequestPayload = false;
       boolean anyFilterRequiresResponsePayload = false;
       ImmutableList.Builder<ClientInterceptor> filterInterceptors = ImmutableList.builder();
@@ -844,7 +840,7 @@ final class XdsNameResolver extends NameResolver {
         FilterConfig overrideConfig = filterRegistry.findOverride(namedFilter,
             weightOverrides, route.filterConfigOverrides(), virtualHost.filterConfigOverrides());
         ClientBuildContext buildContext = new ClientBuildContext(scheduler, filterLookup);
-        ClientInterceptor interceptor = filterLookup.apply(namedFilter)
+        ClientInterceptor interceptor = filterLookup.getOrCreate(namedFilter)
             .buildClientInterceptor(namedFilter.filterConfig, overrideConfig, buildContext);
 
         if (interceptor != null) {
@@ -860,7 +856,7 @@ final class XdsNameResolver extends NameResolver {
             anyFilterRequiresRequestPayload, anyFilterRequiresResponsePayload));
       }
       withRawMessage.addAll(filterInterceptors.build());
-      return Filter.combineClientInterceptors(withRawMessage.build());
+      return FilterUtils.combineClientInterceptors(withRawMessage.build());
     }
 
     private void cleanUpRoutes(Status error) {

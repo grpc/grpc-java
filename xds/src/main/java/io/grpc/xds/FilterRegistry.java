@@ -24,10 +24,16 @@ import io.grpc.internal.GrpcUtil;
 import io.grpc.xds.Filter.FilterConfig;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.Filter.NamedFilterConfig;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import javax.annotation.Nullable;
 
 /**
@@ -35,6 +41,7 @@ import javax.annotation.Nullable;
  * by any of the {@link Filter.Provider#typeUrls() type URLs}.
  */
 final class FilterRegistry {
+  private static final Logger logger = Logger.getLogger(FilterRegistry.class.getName());
   private static FilterRegistry instance;
 
   private final Map<String, Filter.Provider> supportedFilters = new HashMap<>();
@@ -82,46 +89,134 @@ final class FilterRegistry {
     return supportedFilters.get(typeUrl);
   }
 
-  /**
-   * Returns a lookup that reuses instances in {@code activeFilters}, adds missing ones, and
-   * records each requested filter's key in {@code usedKeys}.
-   */
-  Function<NamedFilterConfig, Filter> filterLookup(
-      Map<String, Filter> activeFilters, Set<String> usedKeys, MetricRecorder metricRecorder) {
-    return config -> {
-      String key = config.filterStateKey();
-      usedKeys.add(key);
-      return activeFilters.computeIfAbsent(key, k -> {
-        String typeUrl = config.filterConfig.typeUrl();
-        Filter.Provider provider = checkNotNull(get(typeUrl), "provider %s", typeUrl);
-        return checkNotNull(
-            provider.newInstance(FilterContext.create(config.name, metricRecorder)),
-            "filter %s", key);
-      });
-    };
+  FilterLookup newFilterLookup(Map<String, Filter> activeFilters, MetricRecorder metricRecorder) {
+    return new FilterLookup(this, activeFilters, metricRecorder);
   }
 
   /**
-   * Returns the most specific override for {@code filter}. Overrides configured for another filter
-   * provider are ignored because LDS and RDS updates are not atomic.
+   * Reuses filter instances in {@code activeFilters}, creates missing ones, tracks used keys for a
+   * single reconciliation pass, and closes unused filters when {@link #closeUnused()} is called.
    */
-  @SafeVarargs
+  static final class FilterLookup {
+    private final FilterRegistry registry;
+    private final Map<String, Filter> activeFilters;
+    private final MetricRecorder metricRecorder;
+    private final Set<String> usedKeys = new HashSet<>();
+
+    private FilterLookup(
+        FilterRegistry registry, Map<String, Filter> activeFilters, MetricRecorder metricRecorder) {
+      this.registry = checkNotNull(registry, "registry");
+      this.activeFilters = checkNotNull(activeFilters, "activeFilters");
+      this.metricRecorder = checkNotNull(metricRecorder, "metricRecorder");
+    }
+
+    Filter getOrCreate(NamedFilterConfig config) {
+      String key = config.filterStateKey();
+      usedKeys.add(key);
+      Filter filter = activeFilters.get(key);
+      if (filter == null) {
+        String typeUrl = config.filterConfig.typeUrl();
+        Filter.Provider provider = checkNotNull(registry.get(typeUrl), "provider %s", typeUrl);
+        filter = checkNotNull(
+            provider.newInstance(FilterContext.create(config.name, metricRecorder)),
+            "filter %s", key);
+        activeFilters.put(key, filter);
+      }
+      return filter;
+    }
+
+    void retainAll(@Nullable List<NamedFilterConfig> configs) {
+      if (configs == null) {
+        return;
+      }
+      for (NamedFilterConfig config : configs) {
+        getOrCreate(config);
+      }
+    }
+
+    void closeUnused() {
+      FilterRegistry.closeUnused(activeFilters, usedKeys);
+    }
+  }
+
+  /** Removes and closes all filters in {@code activeFilters}. */
+  static void closeAll(Map<String, Filter> activeFilters) {
+    closeUnused(activeFilters, Collections.emptySet());
+  }
+
+  /**
+   * Removes and closes all filters in {@code activeFilters} whose key is not in {@code usedKeys}.
+   */
+  static void closeUnused(Map<String, Filter> activeFilters, Set<String> usedKeys) {
+    List<Filter> toClose = null;
+    Iterator<Map.Entry<String, Filter>> it = activeFilters.entrySet().iterator();
+    while (it.hasNext()) {
+      Map.Entry<String, Filter> entry = it.next();
+      if (!usedKeys.contains(entry.getKey())) {
+        if (toClose == null) {
+          toClose = new ArrayList<>();
+        }
+        toClose.add(entry.getValue());
+        it.remove();
+      }
+    }
+    if (toClose == null) {
+      return;
+    }
+    for (Filter filter : toClose) {
+      try {
+        filter.close();
+      } catch (RuntimeException e) {
+        logger.log(Level.WARNING, "Failed to close filter", e);
+      }
+    }
+  }
+
+  /**
+   * Returns the most specific override for {@code filter} (route over virtual host). Overrides
+   * configured for another filter provider are ignored because LDS and RDS updates are not atomic.
+   */
   @Nullable
-  final FilterConfig findOverride(
-      NamedFilterConfig filter, Map<String, FilterConfig>... overridesMostSpecificFirst) {
+  FilterConfig findOverride(
+      NamedFilterConfig filter,
+      Map<String, FilterConfig> routeOverrides,
+      Map<String, FilterConfig> virtualHostOverrides) {
+    return findOverride(filter, null, routeOverrides, virtualHostOverrides);
+  }
+
+  /**
+   * Returns the most specific override for {@code filter} (weighted cluster, then route, then
+   * virtual host). Overrides configured for another filter provider are ignored because LDS and
+   * RDS updates are not atomic.
+   */
+  @Nullable
+  FilterConfig findOverride(
+      NamedFilterConfig filter,
+      @Nullable Map<String, FilterConfig> weightOverrides,
+      Map<String, FilterConfig> routeOverrides,
+      Map<String, FilterConfig> virtualHostOverrides) {
     Filter.Provider provider = get(filter.filterConfig.typeUrl());
     if (provider == null) {
       return null;
     }
-    for (Map<String, FilterConfig> overrides : overridesMostSpecificFirst) {
-      if (overrides == null) {
-        continue;
-      }
-      FilterConfig override = overrides.get(filter.name);
-      if (override != null && get(override.typeUrl()) == provider) {
-        return override;
-      }
+    FilterConfig override = compatibleOverride(weightOverrides, filter.name, provider);
+    if (override != null) {
+      return override;
     }
-    return null;
+    override = compatibleOverride(routeOverrides, filter.name, provider);
+    if (override != null) {
+      return override;
+    }
+    return compatibleOverride(virtualHostOverrides, filter.name, provider);
+  }
+
+  @Nullable
+  private FilterConfig compatibleOverride(
+      @Nullable Map<String, FilterConfig> overrides, String filterName, Filter.Provider provider) {
+    if (overrides == null) {
+      return null;
+    }
+    FilterConfig override = overrides.get(filterName);
+    return (override != null && get(override.typeUrl()) == provider) ? override : null;
   }
 }
