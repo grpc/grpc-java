@@ -131,6 +131,8 @@ final class Hpack {
     private final BufferedSource source;
 
     private final int headerTableSizeSetting;
+    private final long headerListSizeLimit;
+    private long headerListSize;
     private int maxDynamicTableByteCount;
     // Visible for testing.
     io.grpc.okhttp.internal.framed.Header[] dynamicTable = new io.grpc.okhttp.internal.framed.Header[8];
@@ -145,9 +147,15 @@ final class Hpack {
 
     // Visible for testing.
     Reader(int headerTableSizeSetting, int maxDynamicTableByteCount, Source source) {
+      this(headerTableSizeSetting, maxDynamicTableByteCount, source, Long.MAX_VALUE);
+    }
+
+    Reader(int headerTableSizeSetting, int maxDynamicTableByteCount, Source source,
+        long headerListSizeLimit) {
       this.headerTableSizeSetting = headerTableSizeSetting;
       this.maxDynamicTableByteCount = maxDynamicTableByteCount;
       this.source = Okio.buffer(source);
+      this.headerListSizeLimit = headerListSizeLimit;
     }
 
     int maxDynamicTableByteCount() {
@@ -225,19 +233,29 @@ final class Hpack {
     public List<io.grpc.okhttp.internal.framed.Header> getAndResetHeaderList() {
       List<io.grpc.okhttp.internal.framed.Header> result = new ArrayList<>(headerList);
       headerList.clear();
+      headerListSize = 0;
       return result;
+    }
+
+    private void addHeader(io.grpc.okhttp.internal.framed.Header entry) throws IOException {
+      if (entry.hpackSize > headerListSizeLimit - headerListSize) {
+        throw new IOException(
+            "Header list size exceeded max allowed size (" + headerListSizeLimit + ")");
+      }
+      headerListSize += entry.hpackSize;
+      headerList.add(entry);
     }
 
     private void readIndexedHeader(int index) throws IOException {
       if (isStaticHeader(index)) {
         io.grpc.okhttp.internal.framed.Header staticEntry = STATIC_HEADER_TABLE[index];
-        headerList.add(staticEntry);
+        addHeader(staticEntry);
       } else {
         int dynamicTableIndex = dynamicTableIndex(index - STATIC_HEADER_TABLE.length);
         if (dynamicTableIndex < 0 || dynamicTableIndex > dynamicTable.length - 1) {
           throw new IOException("Header index too large " + (index + 1));
         }
-        headerList.add(dynamicTable[dynamicTableIndex]);
+        addHeader(dynamicTable[dynamicTableIndex]);
       }
     }
 
@@ -249,13 +267,13 @@ final class Hpack {
     private void readLiteralHeaderWithoutIndexingIndexedName(int index) throws IOException {
       ByteString name = getName(index);
       ByteString value = readByteString();
-      headerList.add(new io.grpc.okhttp.internal.framed.Header(name, value));
+      addHeader(new io.grpc.okhttp.internal.framed.Header(name, value));
     }
 
     private void readLiteralHeaderWithoutIndexingNewName() throws IOException {
       ByteString name = checkLowercase(readByteString());
       ByteString value = readByteString();
-      headerList.add(new io.grpc.okhttp.internal.framed.Header(name, value));
+      addHeader(new io.grpc.okhttp.internal.framed.Header(name, value));
     }
 
     private void readLiteralHeaderWithIncrementalIndexingIndexedName(int nameIndex)
@@ -288,8 +306,9 @@ final class Hpack {
     }
 
     /** index == -1 when new. */
-    private void insertIntoDynamicTable(int index, io.grpc.okhttp.internal.framed.Header entry) {
-      headerList.add(entry);
+    private void insertIntoDynamicTable(int index, io.grpc.okhttp.internal.framed.Header entry)
+        throws IOException {
+      addHeader(entry);
 
       int delta = entry.hpackSize;
       if (index != -1) { // Index -1 == new header.
