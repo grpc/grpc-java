@@ -48,7 +48,6 @@ import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Stopwatch;
-import com.google.common.base.Strings;
 import com.google.common.base.Supplier;
 import com.google.common.base.Throwables;
 import com.google.common.base.Ticker;
@@ -664,7 +663,7 @@ public class OkHttpClientTransportTest {
     stream.halfClose();
     assertContainStream(3);
 
-    String largeValue = Strings.repeat("a", 20000);
+    String largeValue = repeatedAscii('a', 20000);
     serverFrameWriter.synReply(false, 3, responseHeadersWithValue(20000));
     // Verify the encoded header block spanned HEADERS + CONTINUATION (> 16 KiB frame payload).
     assertThat(serverOut.size()).isGreaterThan(16384L + 9);
@@ -2636,7 +2635,7 @@ public class OkHttpClientTransportTest {
   private List<Header> responseHeadersWithValue(int valueLength) {
     return ImmutableList.<Header>builder()
         .addAll(grpcResponseHeaders())
-        .add(new Header("custom", Strings.repeat("a", valueLength)))
+        .add(new Header("custom", repeatedAscii('a', valueLength)))
         .build();
   }
 
@@ -2660,6 +2659,12 @@ public class OkHttpClientTransportTest {
     byte[] bytes = new byte[count];
     Arrays.fill(bytes, (byte) value);
     return bytes;
+  }
+
+  private static String repeatedAscii(char value, int count) {
+    char[] chars = new char[count];
+    Arrays.fill(chars, value);
+    return new String(chars);
   }
 
   private void verifyFrameHandlerFailure(

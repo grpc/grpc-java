@@ -35,7 +35,6 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 
-import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.io.ByteStreams;
 import io.grpc.Attributes;
@@ -1526,6 +1525,12 @@ public class OkHttpServerTransportTest {
     return bytes;
   }
 
+  private static String repeatedAscii(char value, int count) {
+    char[] chars = new char[count];
+    Arrays.fill(chars, value);
+    return new String(chars);
+  }
+
   private static List<Header> requestHeaders() {
     // Header list size is 312 octets.
     return Arrays.asList(
@@ -1540,7 +1545,7 @@ public class OkHttpServerTransportTest {
   /** Returns {@link #requestHeaders} plus a header of 32 + 9 + {@code valueLength} octets. */
   private static List<Header> requestHeadersWithValue(int valueLength) {
     List<Header> headers = new ArrayList<>(requestHeaders());
-    headers.add(new Header("too-large", Strings.repeat("a", valueLength)));
+    headers.add(new Header("too-large", repeatedAscii('a', valueLength)));
     return headers;
   }
 
