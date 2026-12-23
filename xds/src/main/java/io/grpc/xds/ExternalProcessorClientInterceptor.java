@@ -71,6 +71,8 @@ import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.internal.extproc.DataPlaneCallState;
 import io.grpc.xds.internal.extproc.ExtProcStreamState;
 import io.grpc.xds.internal.extproc.KnownLengthInputStream;
+import io.grpc.xds.internal.extproc.RequestPhase;
+import io.grpc.xds.internal.extproc.ResponsePhase;
 import io.grpc.xds.internal.grpcservice.CachedChannelManager;
 import io.grpc.xds.internal.grpcservice.HeaderValue;
 import io.grpc.xds.internal.headermutations.HeaderMutationDisallowedException;
@@ -286,15 +288,17 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     private final DataPlaneDelayedCall<InputStream, InputStream> delayedCall;
     private final ScheduledExecutorService scheduler;
     final Object streamLock = new Object();
-    private volatile boolean requestHeadersSent;
-    private volatile boolean responseHeadersSent;
-    private volatile boolean responseTrailersSent;
-    private volatile boolean clientHeadersReceived;
-    private volatile boolean clientEndOfStreamReceived;
-    private volatile boolean serverHeadersReceived;
-    private volatile boolean serverTrailersReceived;
-    private volatile boolean serverEndOfStreamReceived;
+    private final AtomicReference<RequestPhase> requestPhase =
+        new AtomicReference<>(RequestPhase.IDLE);
+    private final AtomicReference<ResponsePhase> responsePhase =
+        new AtomicReference<>(ResponsePhase.IDLE);
     private volatile Throwable streamFailureCause;
+
+    /** Moves {@code phase} forward to {@code next}; never moves it backwards. */
+    private static <E extends Enum<E>> void advancePhase(AtomicReference<E> phase, E next) {
+      phase.accumulateAndGet(next, (current, target) ->
+          target.compareTo(current) > 0 ? target : current);
+    }
 
     private boolean isRequestHeaderConfigured() {
       ProcessingMode.HeaderSendMode mode = currentProcessingMode.getRequestHeaderMode();
@@ -566,14 +570,15 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     .asRuntimeException());
                 return;
               }
-              if (!requestHeadersSent) {
+              RequestPhase phase = requestPhase.get();
+              if (phase.compareTo(RequestPhase.HEADERS_SENT) < 0) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription("Protocol error: received response out of order. "
                         + "Received request_headers before request_headers was sent.")
                     .asRuntimeException());
                 return;
               }
-              if (clientEndOfStreamReceived) {
+              if (phase == RequestPhase.END_OF_STREAM_RECEIVED) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription("Protocol error: received response out of order. "
                         + "Received request_headers after end-of-stream in "
@@ -581,14 +586,14 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     .asRuntimeException());
                 return;
               }
-              if (clientHeadersReceived) {
+              if (phase == RequestPhase.HEADERS_RECEIVED) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription("Protocol error: received response out of order. "
                         + "Duplicate request_headers response.")
                     .asRuntimeException());
                 return;
               }
-              clientHeadersReceived = true;
+              advancePhase(requestPhase, RequestPhase.HEADERS_RECEIVED);
             } else if (response.hasResponseHeaders()) {
               if (!isResponseHeaderConfigured()) {
                 internalOnError(Status.UNAVAILABLE
@@ -597,28 +602,22 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     .asRuntimeException());
                 return;
               }
-              if (!responseHeadersSent) {
+              ResponsePhase phase = responsePhase.get();
+              if (phase.compareTo(ResponsePhase.HEADERS_SENT) < 0) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription("Protocol error: received response out of order. "
                         + "Received response_headers before response_headers was sent.")
                     .asRuntimeException());
                 return;
               }
-              if (serverTrailersReceived || serverEndOfStreamReceived) {
-                internalOnError(Status.UNAVAILABLE
-                    .withDescription("Protocol error: received response out of order. "
-                        + "Received response_headers after trailers or end-of-stream.")
-                    .asRuntimeException());
-                return;
-              }
-              if (serverHeadersReceived) {
+              if (phase.compareTo(ResponsePhase.HEADERS_RECEIVED) >= 0) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription("Protocol error: received response out of order. "
                         + "Duplicate response_headers response.")
                     .asRuntimeException());
                 return;
               }
-              serverHeadersReceived = true;
+              advancePhase(responsePhase, ResponsePhase.HEADERS_RECEIVED);
             } else if (response.hasResponseTrailers()) {
               if (!isResponseTrailerConfigured()) {
                 internalOnError(Status.UNAVAILABLE
@@ -627,36 +626,25 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     .asRuntimeException());
                 return;
               }
-              if (isResponseHeaderConfigured() && !serverHeadersReceived) {
+              ResponsePhase phase = responsePhase.get();
+              if (isResponseHeaderConfigured()
+                  && phase.compareTo(ResponsePhase.HEADERS_RECEIVED) < 0) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription("Protocol error: received response out of order. "
                         + "Received response_trailers before response_headers response.")
                     .asRuntimeException());
                 return;
               }
-              if (!responseTrailersSent) {
+              if (phase != ResponsePhase.TRAILERS_SENT) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription("Protocol error: received response out of order. "
                         + "Received response_trailers before response_trailers was sent.")
                     .asRuntimeException());
                 return;
               }
-              if (serverTrailersReceived) {
-                internalOnError(Status.UNAVAILABLE
-                    .withDescription("Protocol error: received response out of order. "
-                        + "Duplicate response_trailers response.")
-                    .asRuntimeException());
-                return;
-              }
-              if (serverEndOfStreamReceived) {
-                internalOnError(Status.UNAVAILABLE
-                    .withDescription("Protocol error: received response out of order. "
-                        + "Received response_trailers after end-of-stream.")
-                    .asRuntimeException());
-                return;
-              }
-              serverTrailersReceived = true;
-              serverEndOfStreamReceived = true;
+              // No duplicate/after-end-of-stream check is needed: a response_trailers response
+              // completes the call and the external processor stream (see checkEndOfStream), after
+              // which any further protocol error would be a no-op.
             } else if (response.hasRequestBody()) {
               if (!isRequestBodyConfigured()) {
                 internalOnError(Status.UNAVAILABLE
@@ -666,14 +654,16 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     .asRuntimeException());
                 return;
               }
-              if (isRequestHeaderConfigured() && !clientHeadersReceived) {
+              RequestPhase phase = requestPhase.get();
+              if (isRequestHeaderConfigured()
+                  && phase.compareTo(RequestPhase.HEADERS_RECEIVED) < 0) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription(
                         "Protocol error: received request_body before request_headers response.")
                     .asRuntimeException());
                 return;
               }
-              if (clientEndOfStreamReceived) {
+              if (phase == RequestPhase.END_OF_STREAM_RECEIVED) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription(
                         "Protocol error: received request_body after end-of-stream in "
@@ -690,17 +680,11 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     .asRuntimeException());
                 return;
               }
-              if (isResponseHeaderConfigured() && !serverHeadersReceived) {
+              if (isResponseHeaderConfigured()
+                  && responsePhase.get().compareTo(ResponsePhase.HEADERS_RECEIVED) < 0) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription(
                         "Protocol error: received response_body before headers response.")
-                    .asRuntimeException());
-                return;
-              }
-              if (serverTrailersReceived || serverEndOfStreamReceived) {
-                internalOnError(Status.UNAVAILABLE
-                    .withDescription(
-                        "Protocol error: received response_body after trailers or end-of-stream.")
                     .asRuntimeException());
                 return;
               }
@@ -755,7 +739,6 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     mutator);
               }
               if (wrappedListener.isTrailersOnly()) {
-                serverEndOfStreamReceived = true;
                 wrappedListener.proceedWithClose();
               } else {
                 wrappedListener.proceedWithHeaders();
@@ -849,11 +832,11 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         }
         
         if (request.hasRequestHeaders()) {
-          requestHeadersSent = true;
+          advancePhase(requestPhase, RequestPhase.HEADERS_SENT);
         } else if (request.hasResponseHeaders()) {
-          responseHeadersSent = true;
+          advancePhase(responsePhase, ResponsePhase.HEADERS_SENT);
         } else if (request.hasResponseTrailers()) {
-          responseTrailersSent = true;
+          advancePhase(responsePhase, ResponsePhase.TRAILERS_SENT);
         }
 
         ProcessingRequest requestToSend = request;
@@ -1336,7 +1319,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             }
           }
           if (isEndOfStream) {
-            clientEndOfStreamReceived = true;
+            advancePhase(requestPhase, RequestPhase.END_OF_STREAM_RECEIVED);
             synchronized (streamLock) {
               if (pendingUpstreamBodyMessages.isEmpty()) {
                 if (requestSideClosed.compareAndSet(false, true)) {

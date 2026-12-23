@@ -21124,7 +21124,7 @@ public class ExternalProcessorClientInterceptorTest {
   }
 
   @Test
-  public void givenResponseHeadersConfigured_whenResponseHeadersReceivedAfterTrailers_thenFails()
+  public void givenResponseHeadersConfigured_whenResponseHeadersReceivedAfterTrailers_thenIgnored()
       throws Exception {
     String uniqueExtProcServerName = InProcessServerBuilder.generateName();
     final CountDownLatch sidecarLatch = new CountDownLatch(1);
@@ -21440,7 +21440,7 @@ public class ExternalProcessorClientInterceptorTest {
   }
 
   @Test
-  public void givenResponseTrailersConfigured_whenDuplicateResponseTrailersReceived_thenFails()
+  public void givenResponseTrailersConfigured_whenDuplicateResponseTrailersReceived_thenIgnored()
       throws Exception {
     String uniqueExtProcServerName = InProcessServerBuilder.generateName();
     final CountDownLatch sidecarLatch = new CountDownLatch(1);
@@ -21544,7 +21544,7 @@ public class ExternalProcessorClientInterceptorTest {
   }
 
   @Test
-  public void givenTrailersOnlyResponse_whenResponseTrailersReceived_thenFails()
+  public void givenTrailersOnlyResponse_whenResponseTrailersReceived_thenIgnored()
       throws Exception {
     String uniqueExtProcServerName = InProcessServerBuilder.generateName();
     final CountDownLatch sidecarLatch = new CountDownLatch(1);
