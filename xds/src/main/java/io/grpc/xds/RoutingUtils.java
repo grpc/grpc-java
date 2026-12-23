@@ -37,6 +37,15 @@ final class RoutingUtils {
   private RoutingUtils() {
   }
 
+  // Ordered from lowest to highest precedence.
+  private enum MatchType {
+    NONE,
+    UNIVERSAL,
+    PREFIX,
+    SUFFIX,
+    EXACT
+  }
+
   /**
    * Returns the {@link VirtualHost} with the best match domain for the given hostname.
    */
@@ -48,36 +57,40 @@ final class RoutingUtils {
     //  3. Prefix domain wildcards: ``foo.*`` or ``foo-*``.
     //  4. Special wildcard ``*`` matching any domain.
     //
-    //  The longest wildcards match first.
-    //  Assuming only a single virtual host in the entire route configuration can match
+    //  Within each wildcard category, the longest wildcard matches first; ties keep the first
+    //  match. Assuming only a single virtual host in the entire route configuration can match
     //  on ``*`` and a domain must be unique across all virtual hosts.
+    MatchType bestMatchType = MatchType.NONE;
     int matchingLen = -1; // longest length of wildcard pattern that matches host name
-    boolean exactMatchFound = false;  // true if a virtual host with exactly matched domain found
-    VirtualHost targetVirtualHost = null;  // target VirtualHost with longest matched domain
+    VirtualHost targetVirtualHost = null; // target VirtualHost with best matched domain
     for (VirtualHost vHost : virtualHosts) {
       for (String domain : vHost.domains()) {
-        boolean selected = false;
         if (matchHostName(hostName, domain)) { // matching
-          if (!domain.contains("*")) { // exact matching
-            exactMatchFound = true;
+          MatchType matchType = getMatchType(domain);
+          if (matchType == MatchType.EXACT) {
+            return vHost;
+          }
+          int typeComparison = matchType.compareTo(bestMatchType);
+          if (typeComparison > 0 || (typeComparison == 0 && domain.length() > matchingLen)) {
+            bestMatchType = matchType;
+            matchingLen = domain.length();
             targetVirtualHost = vHost;
-            break;
-          } else if (domain.length() > matchingLen) { // longer matching pattern
-            selected = true;
-          } else if (domain.length() == matchingLen && domain.startsWith("*")) { // suffix matching
-            selected = true;
           }
         }
-        if (selected) {
-          matchingLen = domain.length();
-          targetVirtualHost = vHost;
-        }
-      }
-      if (exactMatchFound) {
-        break;
       }
     }
     return targetVirtualHost;
+  }
+
+  // Assumes domain already matched via matchHostName (at most one '*', at the start or end).
+  private static MatchType getMatchType(String domain) {
+    if (!domain.contains("*")) {
+      return MatchType.EXACT;
+    }
+    if (domain.equals("*")) {
+      return MatchType.UNIVERSAL;
+    }
+    return domain.startsWith("*") ? MatchType.SUFFIX : MatchType.PREFIX;
   }
 
   /**
@@ -172,7 +185,8 @@ final class RoutingUtils {
   }
 
   @Nullable
-  private static String getHeaderValue(Metadata headers, String headerName) {
+  static String getHeaderValue(Metadata headers, String headerName) {
+    headerName = headerName.toLowerCase(Locale.ROOT);
     if (headerName.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
       return null;
     }

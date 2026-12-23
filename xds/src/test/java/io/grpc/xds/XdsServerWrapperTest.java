@@ -53,6 +53,7 @@ import io.grpc.StatusException;
 import io.grpc.StatusOr;
 import io.grpc.SynchronizationContext;
 import io.grpc.internal.FakeClock;
+import io.grpc.internal.FixedObjectPool;
 import io.grpc.internal.ObjectPool;
 import io.grpc.testing.TestMethodDescriptors;
 import io.grpc.xds.EnvoyServerProtoData.CidrRange;
@@ -163,7 +164,7 @@ public class XdsServerWrapperTest {
     when(xdsClient.getBootstrapInfo()).thenReturn(b);
     xdsServerWrapper = new XdsServerWrapper("[::FFFF:129.144.52.38]:80", mockBuilder, listener,
         selectorManager, new FakeXdsClientPoolFactory(xdsClient),
-        XdsServerTestHelper.RAW_BOOTSTRAP, filterRegistry);
+        XdsServerTestHelper.RAW_BOOTSTRAP, filterRegistry, executor.getScheduledExecutorService());
     Executors.newSingleThreadExecutor().execute(new Runnable() {
       @Override
       public void run() {
@@ -204,7 +205,9 @@ public class XdsServerWrapperTest {
             new FakeXdsClientPoolFactory(xdsClient),
             XdsServerTestHelper.RAW_BOOTSTRAP,
             addr -> "xdstp://resolved_name/" + addr,
-            filterRegistry);
+            filterRegistry,
+            new FixedObjectPool<>(executor.getScheduledExecutorService()),
+            builder -> { });
     Executors.newSingleThreadExecutor()
         .execute(
             new Runnable() {
@@ -241,7 +244,8 @@ public class XdsServerWrapperTest {
     when(xdsClient.getBootstrapInfo()).thenReturn(b);
     xdsServerWrapper = new XdsServerWrapper("0.0.0.0:1", mockBuilder, listener,
             selectorManager, new FakeXdsClientPoolFactory(xdsClient),
-            XdsServerTestHelper.RAW_BOOTSTRAP, filterRegistry);
+            XdsServerTestHelper.RAW_BOOTSTRAP, filterRegistry,
+            executor.getScheduledExecutorService());
     final SettableFuture<Server> start = SettableFuture.create();
     Executors.newSingleThreadExecutor().execute(new Runnable() {
       @Override
@@ -281,7 +285,8 @@ public class XdsServerWrapperTest {
     when(xdsClient.getBootstrapInfo()).thenReturn(b);
     xdsServerWrapper = new XdsServerWrapper("[::FFFF:129.144.52.38]:80", mockBuilder, listener,
         selectorManager, new FakeXdsClientPoolFactory(xdsClient),
-        XdsServerTestHelper.RAW_BOOTSTRAP, filterRegistry);
+        XdsServerTestHelper.RAW_BOOTSTRAP, filterRegistry,
+        executor.getScheduledExecutorService());
     Executors.newSingleThreadExecutor().execute(new Runnable() {
       @Override
       public void run() {
@@ -1243,6 +1248,59 @@ public class XdsServerWrapperTest {
 
   @Test
   @SuppressWarnings("unchecked")
+  public void interceptor_preferSuffixOverLongerPrefixVirtualHost() throws Exception {
+    ArgumentCaptor<ConfigApplyingInterceptor> interceptorCaptor =
+        ArgumentCaptor.forClass(ConfigApplyingInterceptor.class);
+    SettableFuture<Server> start = SettableFuture.create();
+    scheduleServerStart(xdsServerWrapper, start);
+    xdsClient.ldsResource.get(5, TimeUnit.SECONDS);
+    verify(mockBuilder).intercept(interceptorCaptor.capture());
+    ConfigApplyingInterceptor interceptor = interceptorCaptor.getValue();
+    RouteMatch routeMatch = RouteMatch.withPathExactOnly("/FooService/barMethod");
+    Route prefixRoute = Route.forNonForwardingAction(
+        routeMatch, ImmutableMap.of("prefix", mock(FilterConfig.class)));
+    Route suffixRoute = Route.forNonForwardingAction(
+        routeMatch, ImmutableMap.of("suffix", mock(FilterConfig.class)));
+    VirtualHost prefixVhost = VirtualHost.create(
+        "prefix-vhost", Collections.singletonList("foo.bar.*"),
+        Collections.singletonList(prefixRoute), NO_FILTER_OVERRIDES);
+    VirtualHost suffixVhost = VirtualHost.create(
+        "suffix-vhost", Collections.singletonList("*.159"),
+        Collections.singletonList(suffixRoute), NO_FILTER_OVERRIDES);
+    final List<String> interceptorTrace = new ArrayList<>();
+    ServerInterceptor prefixInterceptor = new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
+          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        interceptorTrace.add("prefix");
+        return next.startCall(call, headers);
+      }
+    };
+    ServerInterceptor suffixInterceptor = new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
+          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        interceptorTrace.add("suffix");
+        return next.startCall(call, headers);
+      }
+    };
+    ServerRoutingConfig routingConfig = ServerRoutingConfig.create(
+        ImmutableList.of(prefixVhost, suffixVhost),
+        ImmutableMap.of(prefixRoute, prefixInterceptor, suffixRoute, suffixInterceptor));
+    ServerCall<Void, Void> serverCall = mock(ServerCall.class);
+    when(serverCall.getMethodDescriptor()).thenReturn(createMethod("FooService/barMethod"));
+    when(serverCall.getAttributes()).thenReturn(
+        Attributes.newBuilder().set(ATTR_SERVER_ROUTING_CONFIG,
+            new AtomicReference<>(routingConfig)).build());
+    when(serverCall.getAuthority()).thenReturn("foo.bar.159");
+    ServerCallHandler<Void, Void> next = mock(ServerCallHandler.class);
+    interceptor.interceptCall(serverCall, new Metadata(), next);
+    verify(next).startCall(eq(serverCall), any(Metadata.class));
+    assertThat(interceptorTrace).containsExactly("suffix");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
   public void interceptor_virtualHostNotMatch() throws Exception {
     ArgumentCaptor<ConfigApplyingInterceptor> interceptorCaptor =
             ArgumentCaptor.forClass(ConfigApplyingInterceptor.class);
@@ -2001,7 +2059,8 @@ public class XdsServerWrapperTest {
   private SettableFuture<Server> filterStateTestStartServer(FilterRegistry filterRegistry) {
     xdsServerWrapper = new XdsServerWrapper("0.0.0.0:1", mockBuilder, listener,
         selectorManager, new FakeXdsClientPoolFactory(xdsClient),
-        XdsServerTestHelper.RAW_BOOTSTRAP, filterRegistry);
+        XdsServerTestHelper.RAW_BOOTSTRAP, filterRegistry,
+        executor.getScheduledExecutorService());
     SettableFuture<Server> serverStart = SettableFuture.create();
     scheduleServerStart(xdsServerWrapper, serverStart);
     return serverStart;
@@ -2184,8 +2243,8 @@ public class XdsServerWrapperTest {
 
     XdsServerWrapper serverWrapper = new XdsServerWrapper(
         "0.0.0.0:1", mockBuilder, listener, selectorManager, mockPoolFactory,
-        XdsServerTestHelper.RAW_BOOTSTRAP, filterRegistry,
-        executor.getScheduledExecutorService(), configurator);
+        XdsServerTestHelper.RAW_BOOTSTRAP, null, filterRegistry,
+        new FixedObjectPool<>(executor.getScheduledExecutorService()), configurator);
 
     Executors.newSingleThreadExecutor().execute(() -> {
       try {
