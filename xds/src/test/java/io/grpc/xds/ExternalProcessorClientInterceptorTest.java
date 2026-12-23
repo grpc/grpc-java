@@ -3777,7 +3777,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -3790,7 +3789,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -3825,12 +3823,10 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueDataPlaneServerName)
         .fallbackHandlerRegistry(uniqueDataPlaneRegistry)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(uniqueDataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -3933,7 +3929,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build()
         .start());
 
@@ -3948,7 +3943,6 @@ public class ExternalProcessorClientInterceptorTest {
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(
           InProcessChannelBuilder.forName(uniqueExtProcServerName)
-              .executor(Executors.newSingleThreadExecutor())
               .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -3980,13 +3974,11 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueDataPlaneServerName)
         .fallbackHandlerRegistry(uniqueDataPlaneRegistry)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ManagedChannel dataPlaneChannel =
         grpcCleanup.register(
             InProcessChannelBuilder.forName(uniqueDataPlaneServerName)
-                .executor(Executors.newSingleThreadExecutor())
                 .build());
 
     final CountDownLatch callLatch = new CountDownLatch(1);
@@ -4072,7 +4064,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build()
         .start());
 
@@ -4088,7 +4079,6 @@ public class ExternalProcessorClientInterceptorTest {
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(
           InProcessChannelBuilder.forName(uniqueExtProcServerName)
-              .executor(Executors.newSingleThreadExecutor())
               .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -4122,13 +4112,11 @@ public class ExternalProcessorClientInterceptorTest {
     
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueDataPlaneServerName)
         .fallbackHandlerRegistry(uniqueDataPlaneRegistry)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
          
     ManagedChannel dataPlaneChannel =
         grpcCleanup.register(
             InProcessChannelBuilder.forName(uniqueDataPlaneServerName)
-                .executor(Executors.newSingleThreadExecutor())
                 .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -4230,7 +4218,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build()
         .start());
 
@@ -4246,7 +4233,6 @@ public class ExternalProcessorClientInterceptorTest {
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(
           InProcessChannelBuilder.forName(uniqueExtProcServerName)
-              .executor(Executors.newSingleThreadExecutor())
               .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -4280,13 +4266,11 @@ public class ExternalProcessorClientInterceptorTest {
     
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueDataPlaneServerName)
         .fallbackHandlerRegistry(uniqueDataPlaneRegistry)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
          
     ManagedChannel dataPlaneChannel =
         grpcCleanup.register(
             InProcessChannelBuilder.forName(uniqueDataPlaneServerName)
-                .executor(Executors.newSingleThreadExecutor())
                 .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -4413,7 +4397,6 @@ public class ExternalProcessorClientInterceptorTest {
         extProcImpl = new MyExtProcImpl();
     grpcCleanup.register(InProcessServerBuilder.forName(myExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Explicitly enable response headers for this test
@@ -4431,7 +4414,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(myExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -4449,7 +4431,6 @@ public class ExternalProcessorClientInterceptorTest {
     ManagedChannel dataPlaneChannel =
         grpcCleanup.register(
             InProcessChannelBuilder.forName(dataPlaneServerName)
-                .executor(Executors.newSingleThreadExecutor())
                 .build());
 
     final AtomicReference<Metadata> capturedAppTrailers = new AtomicReference<>();
@@ -4457,7 +4438,8 @@ public class ExternalProcessorClientInterceptorTest {
     ClientCall<String, String> proxyCall =
         interceptCall(interceptor, 
             METHOD_SAY_HELLO,
-            DEFAULT_CALL_OPTIONS.withExecutor(Executors.newSingleThreadExecutor()),
+            DEFAULT_CALL_OPTIONS.withExecutor(
+                shutdownAfterCleanup(Executors.newSingleThreadExecutor())),
             dataPlaneChannel);
     proxyCall.start(new ClientCall.Listener<String>() {
       @Override 
@@ -4568,7 +4550,6 @@ public class ExternalProcessorClientInterceptorTest {
         extProcImpl = new MyExtProcImpl();
     grpcCleanup.register(InProcessServerBuilder.forName(myExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Explicitly set response header mode to DEFAULT
@@ -4586,7 +4567,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(myExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -4604,7 +4584,6 @@ public class ExternalProcessorClientInterceptorTest {
     ManagedChannel dataPlaneChannel =
         grpcCleanup.register(
             InProcessChannelBuilder.forName(dataPlaneServerName)
-                .executor(Executors.newSingleThreadExecutor())
                 .build());
 
     final AtomicReference<Metadata> capturedAppTrailers = new AtomicReference<>();
@@ -4612,7 +4591,8 @@ public class ExternalProcessorClientInterceptorTest {
     ClientCall<String, String> proxyCall =
         interceptCall(interceptor, 
             METHOD_SAY_HELLO,
-            DEFAULT_CALL_OPTIONS.withExecutor(Executors.newSingleThreadExecutor()),
+            DEFAULT_CALL_OPTIONS.withExecutor(
+                shutdownAfterCleanup(Executors.newSingleThreadExecutor())),
             dataPlaneChannel);
     proxyCall.start(new ClientCall.Listener<String>() {
       @Override 
@@ -4687,7 +4667,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build()
         .start());
 
@@ -4703,7 +4682,6 @@ public class ExternalProcessorClientInterceptorTest {
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(
           InProcessChannelBuilder.forName(uniqueExtProcServerName)
-              .executor(Executors.newSingleThreadExecutor())
               .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -4724,13 +4702,11 @@ public class ExternalProcessorClientInterceptorTest {
     
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueDataPlaneServerName)
         .fallbackHandlerRegistry(uniqueDataPlaneRegistry)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
          
     ManagedChannel dataPlaneChannel =
         grpcCleanup.register(
             InProcessChannelBuilder.forName(uniqueDataPlaneServerName)
-                .executor(Executors.newSingleThreadExecutor())
                 .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -7911,7 +7887,8 @@ public class ExternalProcessorClientInterceptorTest {
         };
       }
     };
-    ScheduledExecutorService realScheduler = Executors.newSingleThreadScheduledExecutor();
+    ScheduledExecutorService realScheduler =
+        shutdownAfterCleanup(Executors.newSingleThreadScheduledExecutor());
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
         .directExecutor()
@@ -7979,7 +7956,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     proxyCall.cancel("Cleanup", null);
     channelManager.close();
-    realScheduler.shutdown();
   }
 
   @Test
@@ -15901,7 +15877,8 @@ public class ExternalProcessorClientInterceptorTest {
     final List<String> appEvents = Collections.synchronizedList(new ArrayList<>());
     final CountDownLatch finishLatch = new CountDownLatch(1);
     final CountDownLatch extProcCompletedLatch = new CountDownLatch(1);
-    final ExecutorService sidecarResponseExecutor = Executors.newSingleThreadExecutor();
+    final ExecutorService sidecarResponseExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     final Metadata.Key<String> immediateKey =
         Metadata.Key.of("x-immediate-header", Metadata.ASCII_STRING_MARSHALLER);
     final AtomicReference<Metadata> appTrailers = new AtomicReference<>();
@@ -16009,7 +15986,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueDataPlaneServerName)
         .fallbackHandlerRegistry(dataPlaneRegistry)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ManagedChannel channel =
@@ -16048,7 +16024,6 @@ public class ExternalProcessorClientInterceptorTest {
     assertThat(appTrailers.get().get(immediateKey)).isEqualTo("true");
     assertThat(extProcCompletedLatch.await(5, TimeUnit.SECONDS)).isTrue();
     
-    sidecarResponseExecutor.shutdown();
     channelManager.close();
   }
 
@@ -16063,7 +16038,8 @@ public class ExternalProcessorClientInterceptorTest {
     final List<String> appEvents = Collections.synchronizedList(new ArrayList<>());
     final CountDownLatch finishLatch = new CountDownLatch(1);
     final CountDownLatch extProcCompletedLatch = new CountDownLatch(1);
-    final ExecutorService sidecarResponseExecutor = Executors.newSingleThreadExecutor();
+    final ExecutorService sidecarResponseExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     final Metadata.Key<String> immediateKey =
         Metadata.Key.of("x-immediate-header", Metadata.ASCII_STRING_MARSHALLER);
     final AtomicReference<Metadata> appTrailers = new AtomicReference<>();
@@ -16186,7 +16162,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueDataPlaneServerName)
         .fallbackHandlerRegistry(dataPlaneRegistry)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ManagedChannel channel =
@@ -16240,7 +16215,6 @@ public class ExternalProcessorClientInterceptorTest {
     assertThat(appTrailers.get().get(immediateKey)).isEqualTo("true");
     assertThat(extProcCompletedLatch.await(5, TimeUnit.SECONDS)).isTrue();
     
-    sidecarResponseExecutor.shutdown();
     channelManager.close();
   }
 
@@ -18721,7 +18695,8 @@ public class ExternalProcessorClientInterceptorTest {
     // Sidecar server
     final CountDownLatch sidecarActionLatch = new CountDownLatch(1);
     final CountDownLatch responseSentLatch = new CountDownLatch(1);
-    final ExecutorService extProcExecutor = Executors.newSingleThreadExecutor();
+    final ExecutorService extProcExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     ExternalProcessorGrpc.ExternalProcessorImplBase extProcImpl;
     extProcImpl = new ExternalProcessorGrpc.ExternalProcessorImplBase() {
       @Override
@@ -18930,8 +18905,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     proxyCall.cancel("Cleanup", null);
     channelManager.close();
-    extProcExecutor.shutdown();
-    extProcExecutor.awaitTermination(5, TimeUnit.SECONDS);
   }
 
   @Test
@@ -24718,7 +24691,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Config with forward_rules: allowed_headers = ["x-allowed-*", "content-type"]
@@ -24743,7 +24715,6 @@ public class ExternalProcessorClientInterceptorTest {
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(
           InProcessChannelBuilder.forName(uniqueExtProcServerName)
-              .executor(Executors.newSingleThreadExecutor())
               .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -24761,7 +24732,6 @@ public class ExternalProcessorClientInterceptorTest {
     ManagedChannel dataPlaneChannel =
         grpcCleanup.register(
             InProcessChannelBuilder.forName(dataPlaneServerName)
-                .executor(Executors.newSingleThreadExecutor())
                 .build());
 
     Metadata headers = new Metadata();
@@ -24849,7 +24819,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Config with forward_rules: allowed_headers = ["x-allowed-*", "content-type"]
@@ -24877,7 +24846,6 @@ public class ExternalProcessorClientInterceptorTest {
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(
           InProcessChannelBuilder.forName(uniqueExtProcServerName)
-              .executor(Executors.newSingleThreadExecutor())
               .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -24913,7 +24881,6 @@ public class ExternalProcessorClientInterceptorTest {
     ManagedChannel dataPlaneChannel =
         grpcCleanup.register(
             InProcessChannelBuilder.forName(dataPlaneServerName)
-                .executor(Executors.newSingleThreadExecutor())
                 .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -24992,7 +24959,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Config with forward_rules: disallowed_headers = ["x-secret", "authorization"]
@@ -25016,7 +24982,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -25030,7 +24995,6 @@ public class ExternalProcessorClientInterceptorTest {
     ManagedChannel dataPlaneChannel =
         grpcCleanup.register(
             InProcessChannelBuilder.forName(uniqueDataPlaneServerName)
-                .executor(Executors.newSingleThreadExecutor())
                 .build());
 
     Metadata headers = new Metadata();
@@ -25114,7 +25078,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Config with forward_rules: allowed = ["x-foo-*"], disallowed = ["x-foo-secret"]
@@ -25141,7 +25104,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -25155,7 +25117,6 @@ public class ExternalProcessorClientInterceptorTest {
     ManagedChannel dataPlaneChannel =
         grpcCleanup.register(
             InProcessChannelBuilder.forName(uniqueDataPlaneServerName)
-                .executor(Executors.newSingleThreadExecutor())
                 .build());
 
     Metadata headers = new Metadata();
@@ -25274,7 +25235,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessorFilterConfig filterConfig =
@@ -25282,7 +25242,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -25296,7 +25255,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(uniqueDataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     ClientCall<String, String> proxyCall =
@@ -25381,7 +25339,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessorFilterConfig filterConfig =
@@ -25389,7 +25346,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -25403,7 +25359,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(uniqueDataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     Metadata headers = new Metadata();
@@ -25418,7 +25373,8 @@ public class ExternalProcessorClientInterceptorTest {
     ClientCall<String, String> proxyCall =
         interceptCall(interceptor, 
             METHOD_SAY_HELLO,
-            DEFAULT_CALL_OPTIONS.withExecutor(Executors.newSingleThreadExecutor()),
+            DEFAULT_CALL_OPTIONS.withExecutor(
+                shutdownAfterCleanup(Executors.newSingleThreadExecutor())),
             dataPlaneChannel);
     
     proxyCall.start(new ClientCall.Listener<String>() {
@@ -25504,7 +25460,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -25517,7 +25472,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -25531,7 +25485,6 @@ public class ExternalProcessorClientInterceptorTest {
     ManagedChannel dataPlaneChannel =
         grpcCleanup.register(
             InProcessChannelBuilder.forName(uniqueDataPlaneServerName)
-                .executor(Executors.newSingleThreadExecutor())
                 .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -25605,7 +25558,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Configure processing mode to SEND both request and response headers
@@ -25622,7 +25574,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -25636,7 +25587,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -25716,7 +25666,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Configure processing mode to SEND both request headers and response trailers
@@ -25733,7 +25682,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -25747,7 +25695,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -25832,7 +25779,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Configure processing mode to SEND request headers, response headers, response body,
@@ -25852,7 +25798,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -25866,7 +25811,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -25949,7 +25893,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -25966,7 +25909,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -25979,7 +25921,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -26064,7 +26005,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -26082,7 +26022,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -26096,7 +26035,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -26168,7 +26106,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Configure processing mode to SEND request headers, but SKIP response headers
@@ -26183,7 +26120,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -26202,7 +26138,6 @@ public class ExternalProcessorClientInterceptorTest {
     ManagedChannel dataPlaneChannel =
         grpcCleanup.register(
             InProcessChannelBuilder.forName(dataPlaneServerName)
-                .executor(Executors.newSingleThreadExecutor())
                 .build());
 
     final CountDownLatch callLatch = new CountDownLatch(1);
@@ -26458,7 +26393,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -26474,7 +26408,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -26488,7 +26421,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -26559,7 +26491,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -26575,7 +26506,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -26589,7 +26519,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -26665,7 +26594,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -26682,7 +26610,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -26696,7 +26623,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -26773,7 +26699,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -26791,7 +26716,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -26805,7 +26729,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -26895,7 +26818,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -26911,7 +26833,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -26931,7 +26852,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -27043,7 +26963,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -27062,7 +26981,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -27095,7 +27013,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -27201,7 +27118,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -27219,7 +27135,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -27240,7 +27155,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     ClientCall<String, String> proxyCall = interceptCall(
@@ -27329,7 +27243,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -27344,7 +27257,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -27358,7 +27270,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -27442,7 +27353,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -27458,7 +27368,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -27478,7 +27387,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -27633,7 +27541,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -27649,7 +27556,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -27663,7 +27569,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -27734,7 +27639,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -27750,7 +27654,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -27768,7 +27671,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -27843,7 +27745,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -27859,7 +27760,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -27873,7 +27773,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -27952,7 +27851,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -27969,7 +27867,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -27983,7 +27880,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -28052,7 +27948,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -28068,7 +27963,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -28082,7 +27976,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -28154,7 +28047,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -28171,7 +28063,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -28189,7 +28080,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -28264,7 +28154,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -28281,7 +28170,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -28295,7 +28183,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -28369,7 +28256,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -28386,7 +28272,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -28400,7 +28285,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -28467,7 +28351,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -28483,7 +28366,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -28491,7 +28373,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -28564,7 +28445,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -28582,7 +28462,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -28596,7 +28475,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -28676,7 +28554,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -28694,7 +28571,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -28708,7 +28584,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -28782,7 +28657,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -28800,7 +28674,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -28814,7 +28687,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -28884,7 +28756,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // ProcessingMode without explicit request/response header mode (defaults to DEFAULT)
@@ -28898,7 +28769,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -28912,7 +28782,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -28996,7 +28865,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Enable fail-open
@@ -29008,7 +28876,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -29022,7 +28889,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -29106,7 +28972,6 @@ public class ExternalProcessorClientInterceptorTest {
     };
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Enable response headers and fail-open
@@ -29121,7 +28986,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -29135,7 +28999,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -29214,7 +29077,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Enable request headers and response headers
@@ -29229,7 +29091,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
 
@@ -29239,7 +29100,8 @@ public class ExternalProcessorClientInterceptorTest {
         "envoy.ext_proc",
         mockMetricRecorder);
 
-    ScheduledExecutorService realScheduler = Executors.newSingleThreadScheduledExecutor();
+    ScheduledExecutorService realScheduler =
+        shutdownAfterCleanup(Executors.newSingleThreadScheduledExecutor());
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
         filterConfig, channelManager, realScheduler, customContext);
 
@@ -29261,7 +29123,6 @@ public class ExternalProcessorClientInterceptorTest {
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
             .overrideAuthority("xds:///target-service-metric")
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -29320,7 +29181,6 @@ public class ExternalProcessorClientInterceptorTest {
         Mockito.eq(com.google.common.collect.ImmutableList.of()));
 
     channelManager.close();
-    realScheduler.shutdown();
   }
 
   @Test
@@ -29368,7 +29228,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     // Enable request headers and response headers
@@ -29383,7 +29242,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
 
@@ -29393,7 +29251,8 @@ public class ExternalProcessorClientInterceptorTest {
         "envoy.ext_proc",
         mockMetricRecorder);
 
-    ScheduledExecutorService realScheduler = Executors.newSingleThreadScheduledExecutor();
+    ScheduledExecutorService realScheduler =
+        shutdownAfterCleanup(Executors.newSingleThreadScheduledExecutor());
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
         filterConfig, channelManager, realScheduler, customContext);
 
@@ -29426,7 +29285,6 @@ public class ExternalProcessorClientInterceptorTest {
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
             .overrideAuthority("xds:///target-service-metric-fail")
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final AtomicReference<Status> appStatus = new AtomicReference<>();
@@ -29489,7 +29347,6 @@ public class ExternalProcessorClientInterceptorTest {
         Mockito.eq(com.google.common.collect.ImmutableList.of()));
 
     channelManager.close();
-    realScheduler.shutdown();
   }
 
   // --- Category 27: Call activation with failure mode allow on and off ---
@@ -30215,7 +30072,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
-        .executor(Executors.newSingleThreadExecutor())
         .build().start());
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
@@ -30233,7 +30089,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
-          .executor(Executors.newSingleThreadExecutor())
           .build());
     });
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
@@ -30250,7 +30105,6 @@ public class ExternalProcessorClientInterceptorTest {
 
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
-            .executor(Executors.newSingleThreadExecutor())
             .build());
 
     final CountDownLatch appCloseLatch = new CountDownLatch(1);
@@ -30325,7 +30179,8 @@ public class ExternalProcessorClientInterceptorTest {
           }
         };
 
-    ExecutorService extProcServerExecutor = Executors.newSingleThreadExecutor();
+    ExecutorService extProcServerExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
         .executor(extProcServerExecutor)
@@ -30339,7 +30194,8 @@ public class ExternalProcessorClientInterceptorTest {
     ExternalProcessorFilterConfig filterConfig =
         provider.parseFilterConfig(Any.pack(proto), filterContext).config;
 
-    ExecutorService extProcChannelExecutor = Executors.newSingleThreadExecutor();
+    ExecutorService extProcChannelExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
           .executor(extProcChannelExecutor)
@@ -30375,7 +30231,8 @@ public class ExternalProcessorClientInterceptorTest {
           responseObserver.onCompleted();
         })).build());
 
-    ExecutorService dataPlaneChannelExecutor = Executors.newSingleThreadExecutor();
+    ExecutorService dataPlaneChannelExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
             .intercept(assertInterceptor)
@@ -30383,7 +30240,8 @@ public class ExternalProcessorClientInterceptorTest {
             .build());
 
     final AtomicReference<ClientCall<String, String>> proxyCallRef = new AtomicReference<>();
-    ExecutorService callExecutor = Executors.newSingleThreadExecutor();
+    ExecutorService callExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     final CountDownLatch callClosedLatch = new CountDownLatch(1);
     ClientCall.Listener<String> callListener = new ClientCall.Listener<String>() {
       @Override
@@ -30416,10 +30274,6 @@ public class ExternalProcessorClientInterceptorTest {
       proxyCall.cancel("cleanup", null);
     } finally {
       channelManager.close();
-      shutdownAndAwaitTermination(extProcServerExecutor);
-      shutdownAndAwaitTermination(extProcChannelExecutor);
-      shutdownAndAwaitTermination(dataPlaneChannelExecutor);
-      shutdownAndAwaitTermination(callExecutor);
     }
   }
 
@@ -30460,7 +30314,8 @@ public class ExternalProcessorClientInterceptorTest {
           }
         };
 
-    ExecutorService extProcServerExecutor = Executors.newSingleThreadExecutor();
+    ExecutorService extProcServerExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
         .executor(extProcServerExecutor)
@@ -30475,7 +30330,8 @@ public class ExternalProcessorClientInterceptorTest {
     ExternalProcessorFilterConfig filterConfig =
         provider.parseFilterConfig(Any.pack(proto), filterContext).config;
 
-    ExecutorService extProcChannelExecutor = Executors.newSingleThreadExecutor();
+    ExecutorService extProcChannelExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
           .executor(extProcChannelExecutor)
@@ -30491,7 +30347,8 @@ public class ExternalProcessorClientInterceptorTest {
           responseObserver.onCompleted();
         })).build());
 
-    ExecutorService dataPlaneChannelExecutor = Executors.newSingleThreadExecutor();
+    ExecutorService dataPlaneChannelExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
             .executor(dataPlaneChannelExecutor)
@@ -30530,7 +30387,8 @@ public class ExternalProcessorClientInterceptorTest {
     };
 
     final AtomicReference<ClientCall<String, String>> proxyCallRef = new AtomicReference<>();
-    ExecutorService callExecutor = Executors.newSingleThreadExecutor();
+    ExecutorService callExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     try {
       testContext.run(() -> {
         ClientCall<String, String> proxyCall = interceptCall(
@@ -30559,10 +30417,6 @@ public class ExternalProcessorClientInterceptorTest {
       proxyCall.cancel("cleanup", null);
     } finally {
       channelManager.close();
-      shutdownAndAwaitTermination(extProcServerExecutor);
-      shutdownAndAwaitTermination(extProcChannelExecutor);
-      shutdownAndAwaitTermination(dataPlaneChannelExecutor);
-      shutdownAndAwaitTermination(callExecutor);
     }
   }
 
@@ -30592,7 +30446,8 @@ public class ExternalProcessorClientInterceptorTest {
           }
         };
 
-    ExecutorService extProcServerExecutor = Executors.newSingleThreadExecutor();
+    ExecutorService extProcServerExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl)
         .executor(extProcServerExecutor)
@@ -30607,7 +30462,8 @@ public class ExternalProcessorClientInterceptorTest {
     final AtomicReference<String> contextAtExtProcCall = new AtomicReference<>();
     final CountDownLatch extProcCallLatch = new CountDownLatch(1);
 
-    ExecutorService extProcChannelExecutor = Executors.newSingleThreadExecutor();
+    ExecutorService extProcChannelExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     CachedChannelManager channelManager = new CachedChannelManager(config -> {
       return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
           .intercept(new ClientInterceptor() {
@@ -30628,14 +30484,16 @@ public class ExternalProcessorClientInterceptorTest {
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
         filterConfig, channelManager, scheduler, FAKE_CONTEXT);
 
-    ExecutorService dataPlaneChannelExecutor = Executors.newSingleThreadExecutor();
+    ExecutorService dataPlaneChannelExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     ManagedChannel dataPlaneChannel = grpcCleanup.register(
         InProcessChannelBuilder.forName(dataPlaneServerName)
             .executor(dataPlaneChannelExecutor)
             .build());
 
     final AtomicReference<ClientCall<String, String>> proxyCallRef = new AtomicReference<>();
-    ExecutorService callExecutor = Executors.newSingleThreadExecutor();
+    ExecutorService callExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     final CountDownLatch callClosedLatch = new CountDownLatch(1);
     ClientCall.Listener<String> callListener = new ClientCall.Listener<String>() {
       @Override
@@ -30664,10 +30522,6 @@ public class ExternalProcessorClientInterceptorTest {
       assertThat(extProcClosedLatch.await(5, TimeUnit.SECONDS)).isTrue();
     } finally {
       channelManager.close();
-      shutdownAndAwaitTermination(extProcServerExecutor);
-      shutdownAndAwaitTermination(extProcChannelExecutor);
-      shutdownAndAwaitTermination(dataPlaneChannelExecutor);
-      shutdownAndAwaitTermination(callExecutor);
     }
   }
 
@@ -31782,7 +31636,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     // Concurrently release server response and trigger multiple concurrent cancellations
     int numCancelThreads = 8;
-    ExecutorService executor = Executors.newFixedThreadPool(numCancelThreads + 1);
+    ExecutorService executor =
+        shutdownAfterCleanup(Executors.newFixedThreadPool(numCancelThreads + 1));
     CyclicBarrier barrier = new CyclicBarrier(numCancelThreads + 1);
     List<Future<?>> futures = new ArrayList<>();
 
@@ -31813,7 +31668,6 @@ public class ExternalProcessorClientInterceptorTest {
     assertThat(extProcRequestsAfterError.get()).isEqualTo(0);
 
     channelManager.close();
-    shutdownAndAwaitTermination(executor);
   }
 
   // --- Category 30: Unary and Server-Streaming Outbound Flow Control ---
@@ -32792,17 +32646,5 @@ public class ExternalProcessorClientInterceptorTest {
     interceptors.add(interceptor);
     Channel intercepted = ClientInterceptors.interceptForward(next, interceptors);
     return intercepted.newCall(method, callOptions);
-  }
-
-  private void shutdownAndAwaitTermination(ExecutorService executor) {
-    executor.shutdown();
-    try {
-      if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-        executor.shutdownNow();
-      }
-    } catch (InterruptedException e) {
-      executor.shutdownNow();
-      Thread.currentThread().interrupt();
-    }
   }
 }
