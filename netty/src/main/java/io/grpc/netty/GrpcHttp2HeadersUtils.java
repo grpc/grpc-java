@@ -65,7 +65,7 @@ class GrpcHttp2HeadersUtils {
 
     @Override
     protected GrpcHttp2InboundHeaders newHeaders() {
-      return new GrpcHttp2RequestHeaders(numberOfHeadersGuess());
+      return new GrpcHttp2RequestHeaders(Math.max(1, numberOfHeadersGuess()));
     }
   }
 
@@ -77,7 +77,7 @@ class GrpcHttp2HeadersUtils {
 
     @Override
     protected GrpcHttp2InboundHeaders newHeaders() {
-      return new GrpcHttp2ResponseHeaders(numberOfHeadersGuess());
+      return new GrpcHttp2ResponseHeaders(Math.max(1, numberOfHeadersGuess()));
     }
   }
 
