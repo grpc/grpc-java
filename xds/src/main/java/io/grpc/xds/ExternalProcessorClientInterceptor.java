@@ -59,7 +59,6 @@ import io.grpc.MethodDescriptor;
 import io.grpc.MetricInstrumentRegistry;
 import io.grpc.MetricRecorder;
 import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import io.grpc.internal.DelayedClientCall;
 import io.grpc.internal.GrpcUtil;
 import io.grpc.internal.SerializingExecutor;
@@ -100,6 +99,8 @@ import javax.annotation.concurrent.GuardedBy;
  * Client-side interceptor for external processing filter.
  */
 final class ExternalProcessorClientInterceptor implements ClientInterceptor {
+
+  private static final String EXT_PROC_STREAM_FAILED_MESSAGE = "External processor stream failed";
 
   @VisibleForTesting
   static DoubleHistogramMetricInstrument clientHeadersDuration;
@@ -292,7 +293,6 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         new AtomicReference<>(RequestPhase.IDLE);
     private final AtomicReference<ResponsePhase> responsePhase =
         new AtomicReference<>(ResponsePhase.IDLE);
-    private volatile Throwable streamFailureCause;
 
     /** Moves {@code phase} forward to {@code next}; never moves it backwards. */
     private static <E extends Enum<E>> void advancePhase(AtomicReference<E> phase, E next) {
@@ -433,9 +433,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     }
 
     private boolean activateCall() {
-      if ((extProcStreamState.get() == ExtProcStreamState.FAILED
-              && !config.getFailureModeAllow()
-              && !config.getObservabilityMode())
+      if ((extProcStreamState.get() == ExtProcStreamState.FAILED && !shouldFailOpen())
           || !dataPlaneCallState.compareAndSet(
               DataPlaneCallState.IDLE, DataPlaneCallState.ACTIVE)) {
         return false;
@@ -467,8 +465,8 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     /**
      * Validates whether the body response uses unsupported gRPC message compression.
-     * If compression is unsupported, this method will cancel the call, transition the
-     * stream to a failed state, send an error to the external processor, and return false.
+     * If compression is unsupported, the ext_proc stream is treated as failed (see
+     * {@link #internalOnError}) and this method returns false.
      *
      * @param bodyResponse the response to validate
      * @return true if validation passes (compression is supported or not used),
@@ -480,20 +478,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             bodyResponse.getResponse().getBodyMutation();
         if (mutation.hasStreamedResponse()
             && mutation.getStreamedResponse().getGrpcMessageCompressed()) {
-          StatusRuntimeException ex = Status.UNAVAILABLE
+          internalOnError(Status.UNAVAILABLE
               .withDescription("gRPC message compression not supported in ext_proc")
-              .asRuntimeException();
-          synchronized (streamLock) {
-            if (markExtProcStreamFailed(extProcStreamState)) {
-              if (extProcClientCallRequestObserver != null) {
-                extProcClientCallRequestObserver.onError(ex);
-                extProcClientCallRequestObserver = null;
-              }
-            }
-          }
-          activateCall();
-          cancelDownstream("gRPC message compression not supported in ext_proc", ex);
-          closeExtProcStream();
+              .asRuntimeException());
           return false;
         }
       }
@@ -774,13 +761,10 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             synchronized (streamLock) {
               extProcClientCallRequestObserver = null;
             }
-            if (config.getObservabilityMode()
-                || (config.getFailureModeAllow() && !bodyMessageSentToExtProc.get())) {
+            if (shouldFailOpen()) {
               handleFailOpen(wrappedListener);
             } else {
-              String message = "External processor stream failed";
-              cancelDownstream(message, t);
-              wrappedListener.proceedWithClose();
+              failClosed(t);
             }
           }
         }
@@ -975,7 +959,6 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     }
 
     private void internalOnError(Throwable t) {
-      this.streamFailureCause = t;
       if (markExtProcStreamFailed(extProcStreamState)) {
         synchronized (streamLock) {
           if (extProcClientCallRequestObserver != null) {
@@ -987,15 +970,35 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             extProcClientCallRequestObserver = null;
           }
         }
-        if (config.getObservabilityMode()
-            || (config.getFailureModeAllow() && !bodyMessageSentToExtProc.get())) {
+        if (shouldFailOpen()) {
           handleFailOpen(wrappedListener);
         } else {
-          String message = "External processor stream failed";
-          cancelDownstream(message, t);
-          wrappedListener.proceedWithClose();
+          failClosed(t);
         }
       }
+    }
+
+    /**
+     * Whether an ext_proc stream failure should let the data plane RPC continue. Per gRFC A93,
+     * the RPC fails with INTERNAL unless {@code failure_mode_allow} is set and the filter is in
+     * observability mode or has not yet sent any client or server messages to the ext_proc stream.
+     */
+    private boolean shouldFailOpen() {
+      return config.getFailureModeAllow()
+          && (config.getObservabilityMode() || !bodyMessageSentToExtProc.get());
+    }
+
+    /**
+     * Fails the data plane RPC with INTERNAL because the ext_proc stream failed and the filter is
+     * not allowed to fail open (gRFC A93). The caller is closed directly here rather than via the
+     * upstream {@code onClose}, because the server may already have closed (with its status
+     * buffered while waiting on ext_proc), in which case cancelling upstream produces no further
+     * callback. If upstream is still open, the cancel triggers {@code DataPlaneListener.onClose},
+     * which is then a no-op because the caller is already closed (first close wins).
+     */
+    private void failClosed(Throwable cause) {
+      wrappedListener.closeWithExtProcFailure(cause);
+      cancelDownstream(EXT_PROC_STREAM_FAILED_MESSAGE, cause);
     }
 
     private void halfCloseExtProcStream() {
@@ -1153,14 +1156,16 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         try {
           ByteString bodyByteString = outboundStreamToByteString(message);
           if (config.getObservabilityMode()) {
+            // Mark the body as sent before sending it, so an ext_proc failure reported inline
+            // during the send sees it. Forward upstream first: such a failure may close the call.
+            bodyMessageSentToExtProc.set(true);
+            super.sendMessage(new KnownLengthInputStream(bodyByteString));
             sendToExtProc(ProcessingRequest.newBuilder()
                 .setRequestBody(HttpBody.newBuilder()
                     .setBody(bodyByteString)
                     .setEndOfStream(false)
                     .build())
                 .build());
-            bodyMessageSentToExtProc.set(true);
-            super.sendMessage(new KnownLengthInputStream(bodyByteString));
           } else {
             if (downstreamToSidestreamWindow <= 0 || !pendingRequestBodyMessages.isEmpty()) {
               pendingRequestBodyMessages.add(bodyByteString);
@@ -1183,8 +1188,8 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
               .setEndOfStream(false)
               .build());
       mergeAccumulatedWindowUpdates(builder);
-      sendToExtProc(builder.build());
       bodyMessageSentToExtProc.set(true);
+      sendToExtProc(builder.build());
     }
 
     @GuardedBy("streamLock")
@@ -1704,17 +1709,19 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           ByteString bodyByteString = ByteString.readFrom(message);
           // TODO: Consider having separate classes handling normal mode and observability mode
           if (dataPlaneClientCall.getConfig().getObservabilityMode()) {
-            sendResponseBodyToExtProc(bodyByteString, false);
+            // Mark the body as sent before sending it, so an ext_proc failure reported inline
+            // during the send sees it. Deliver to the app first: such a failure may close the call.
             dataPlaneClientCall.bodyMessageSentToExtProc.set(true);
             dataPlaneClientCall.getCallContext().run(
                 () -> delegate().onMessage(bodyByteString.newInput()));
+            sendResponseBodyToExtProc(bodyByteString, false);
           } else {
             if (dataPlaneClientCall.upstreamToSidestreamWindow <= 0 || !savedMessages.isEmpty()) {
               savedMessages.add(new KnownLengthInputStream(bodyByteString));
             } else {
               dataPlaneClientCall.upstreamToSidestreamWindow -= bodyByteString.size();
-              sendResponseBodyToExtProc(bodyByteString, false);
               dataPlaneClientCall.bodyMessageSentToExtProc.set(true);
+              sendResponseBodyToExtProc(bodyByteString, false);
             }
             dataPlaneClientCall.drainPendingRequests();
           }
@@ -1734,8 +1741,8 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             try {
               ByteString bodyByteString = ByteString.readFrom(msg);
               dataPlaneClientCall.upstreamToSidestreamWindow -= bodyByteString.size();
-              sendResponseBodyToExtProc(bodyByteString, false);
               dataPlaneClientCall.bodyMessageSentToExtProc.set(true);
+              sendResponseBodyToExtProc(bodyByteString, false);
             } catch (IOException e) {
               dataPlaneClientCall.cancelDownstream("Failed to read buffered response body", e);
             }
@@ -1747,18 +1754,18 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     @Override
     public void onClose(Status status, Metadata trailers) {
+      if (dataPlaneClientCall.dataPlaneCallState.get() == DataPlaneCallState.CLOSED) {
+        // The caller was already closed, e.g. directly on an ext_proc fail-closed failure. This
+        // is typically the upstream close resulting from cancelling the call.
+        return;
+      }
       dataPlaneClientCall.setServerTrailersStartNanos(System.nanoTime());
-      ExtProcStreamState extProcStreamState =
-          dataPlaneClientCall.getExtProcStreamState().get();
-      if (extProcStreamState.isFailed()
-          && !dataPlaneClientCall.getConfig().getObservabilityMode()
-          && (!dataPlaneClientCall.getConfig().getFailureModeAllow()
-              || dataPlaneClientCall.bodyMessageSentToExtProc.get())) {
+      if (dataPlaneClientCall.getExtProcStreamState().get().isFailed()) {
+        // Genuine ext_proc failures have already either closed the caller (fail-closed, handled
+        // by the early return above) or switched to pass-through (fail-open), so this is the
+        // upstream close of an application-initiated cancel. Deliver it unchanged.
         if (markDataPlaneCallClosed(dataPlaneClientCall.dataPlaneCallState)) {
-          proceedWithClose(Status.INTERNAL.withDescription("External processor stream failed")
-              .withCause(dataPlaneClientCall.streamFailureCause != null
-                  ? dataPlaneClientCall.streamFailureCause
-                  : status.getCause()), new Metadata());
+          proceedWithClose(status, trailers);
         }
         return;
       }
@@ -1827,25 +1834,17 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       dataPlaneClientCall.getCallContext().run(() -> delegate().onHeaders(headers));
     }
 
+    /** Delivers the buffered server close, if any, unless the caller was already closed. */
     void proceedWithClose() {
       if (savedStatus != null) {
         if (markDataPlaneCallClosed(dataPlaneClientCall.dataPlaneCallState)) {
-          Status toDeliver = savedStatus;
-          if (savedStatus.isOk()
-              && dataPlaneClientCall.getExtProcStreamState().get().isFailed()
-              && (!dataPlaneClientCall.getConfig().getFailureModeAllow()
-                  || dataPlaneClientCall.bodyMessageSentToExtProc.get())) {
-            toDeliver = Status.INTERNAL.withDescription("External processor stream failed")
-                .withCause(dataPlaneClientCall.streamFailureCause != null
-                    ? dataPlaneClientCall.streamFailureCause
-                    : savedStatus.getCause());
-          }
-          proceedWithClose(toDeliver, savedTrailers);
+          proceedWithClose(savedStatus, savedTrailers);
         }
         savedStatus = null;
         savedTrailers = null;
       }
     }
+
 
     private void proceedWithClose(Status status, Metadata trailers) {
       if (dataPlaneClientCall.getServerTrailersStartNanos() > 0) {
@@ -1854,6 +1853,20 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         dataPlaneClientCall.setServerTrailersStartNanos(0);
       }
       dataPlaneClientCall.getCallContext().run(() -> delegate().onClose(status, trailers));
+    }
+
+    /**
+     * Closes the caller with INTERNAL due to an ext_proc stream failure, discarding any buffered
+     * server close. No-op if the caller was already closed.
+     */
+    void closeWithExtProcFailure(@Nullable Throwable cause) {
+      if (markDataPlaneCallClosed(dataPlaneClientCall.dataPlaneCallState)) {
+        savedStatus = null;
+        savedTrailers = null;
+        proceedWithClose(
+            Status.INTERNAL.withDescription(EXT_PROC_STREAM_FAILED_MESSAGE).withCause(cause),
+            new Metadata());
+      }
     }
 
     void onExternalBody(ByteString body) {

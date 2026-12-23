@@ -11875,10 +11875,13 @@ public class ExternalProcessorClientInterceptorTest {
       for (int i = 0; i < 1000 && closedLatch.getCount() > 0; i++) {
         fakeClock.forwardTime(1, TimeUnit.SECONDS);
       }
-      // Verify app listener notified with UNIMPLEMENTED because data plane connection succeeded
-      // but the method was not registered, and it failed before the ext-proc stream failed
+      // The data plane call fails with UNIMPLEMENTED (method not registered), but that close is
+      // buffered while waiting on the ext_proc response_headers response. The ext_proc stream then
+      // fails closed (disabled immediate response), so per gRFC A93 the caller sees INTERNAL.
       assertThat(closedLatch.await(5, TimeUnit.SECONDS)).isTrue();
-      assertThat(closedStatus.get().getCode()).isEqualTo(Status.Code.UNIMPLEMENTED);
+      assertThat(closedStatus.get().getCode()).isEqualTo(Status.Code.INTERNAL);
+      assertThat(closedStatus.get().getDescription())
+          .isEqualTo("External processor stream failed");
       
       proxyCall.cancel("Cleanup", null);
     } finally {
@@ -23157,35 +23160,58 @@ public class ExternalProcessorClientInterceptorTest {
   }
 
   @Test
-  public void givenObservabilityTrue_whenExtProcStreamFails_thenCallContinues()
+  public void givenObservabilityTrueAndFailureModeAllowFalse_whenExtProcStreamFails_thenInternal()
+      throws Exception {
+    Status status = runObservabilityModeWithExtProcFailureAfterBodySent(false);
+    assertThat(status.getCode()).isEqualTo(Status.Code.INTERNAL);
+    assertThat(status.getDescription()).isEqualTo("External processor stream failed");
+  }
+
+  @Test
+  public void givenObservabilityTrueAndFailureModeAllowTrue_whenExtProcStreamFails_thenContinues()
+      throws Exception {
+    // Per gRFC A93, observability mode fails open even after body messages have been sent, as
+    // long as failure_mode_allow is set.
+    Status status = runObservabilityModeWithExtProcFailureAfterBodySent(true);
+    assertThat(status.isOk()).isTrue();
+  }
+
+  /**
+   * Runs a unary call in observability mode where the ext_proc stream fails after a client
+   * message has been sent to it, and returns the status delivered to the application.
+   */
+  private Status runObservabilityModeWithExtProcFailureAfterBodySent(boolean failureModeAllow)
       throws Exception {
     String uniqueExtProcServerName = InProcessServerBuilder.generateName();
 
     ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
-        .setFailureModeAllow(false)
+        .setFailureModeAllow(failureModeAllow)
         .setObservabilityMode(true)
+        .setProcessingMode(ProcessingMode.newBuilder()
+            .setRequestHeaderMode(ProcessingMode.HeaderSendMode.SEND)
+            .setRequestBodyMode(ProcessingMode.BodySendMode.GRPC)
+            .build())
         .build();
     ConfigOrError<ExternalProcessorFilterConfig> configOrError =
         provider.parseFilterConfig(Any.pack(proto), filterContext);
     assertThat(configOrError.errorDetail).isNull();
     ExternalProcessorFilterConfig filterConfig = configOrError.config;
 
-    final CountDownLatch streamActiveLatch = new CountDownLatch(1);
-
+    final CountDownLatch sidecarFailedLatch = new CountDownLatch(1);
     ExternalProcessorGrpc.ExternalProcessorImplBase extProcImpl =
         new ExternalProcessorGrpc.ExternalProcessorImplBase() {
           @Override
           public StreamObserver<ProcessingRequest> process(
               StreamObserver<ProcessingResponse> responseObserver) {
-            streamActiveLatch.countDown();
             return new StreamObserver<ProcessingRequest>() {
               @Override
               public void onNext(ProcessingRequest request) {
-                if (request.hasRequestHeaders()) {
-                  // Fail the stream immediately on receiving headers
+                if (request.hasRequestBody()) {
+                  // Fail the stream once a client message has been sent to it
                   responseObserver.onError(
                       Status.INTERNAL.withDescription("Simulated sidecar failure")
                           .asRuntimeException());
+                  sidecarFailedLatch.countDown();
                 }
               }
 
@@ -23213,13 +23239,11 @@ public class ExternalProcessorClientInterceptorTest {
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
         filterConfig, channelManager, scheduler, FAKE_CONTEXT);
 
-    final CountDownLatch dataPlaneLatch = new CountDownLatch(1);
     dataPlaneServiceRegistry.addService(ServerServiceDefinition.builder("test.TestService")
         .addMethod(METHOD_SAY_HELLO, ServerCalls.asyncUnaryCall(
             (request, responseObserver) -> {
               responseObserver.onNext("Hello " + request);
               responseObserver.onCompleted();
-              dataPlaneLatch.countDown();
             }))
         .build());
 
@@ -23227,10 +23251,12 @@ public class ExternalProcessorClientInterceptorTest {
         InProcessChannelBuilder.forName(dataPlaneServerName).directExecutor().build());
 
     final CountDownLatch closedLatch = new CountDownLatch(1);
+    final AtomicInteger closeCount = new AtomicInteger();
     final AtomicReference<Status> closedStatus = new AtomicReference<>();
     ClientCall.Listener<String> appListener = new ClientCall.Listener<String>() {
       @Override
       public void onClose(Status status, Metadata trailers) {
+        closeCount.incrementAndGet();
         closedStatus.set(status);
         closedLatch.countDown();
       }
@@ -23245,15 +23271,239 @@ public class ExternalProcessorClientInterceptorTest {
     proxyCall.sendMessage("test");
     proxyCall.halfClose();
 
-    // Verify stream failed
-    assertThat(streamActiveLatch.await(5, TimeUnit.SECONDS)).isTrue();
-
-    // Verify data plane call still succeeded (observability mode ignores ext_proc failure)
-    assertThat(dataPlaneLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(sidecarFailedLatch.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(closedLatch.await(5, TimeUnit.SECONDS)).isTrue();
-    assertThat(closedStatus.get().isOk()).isTrue();
+    assertThat(closeCount.get()).isEqualTo(1);
 
-    proxyCall.cancel("Cleanup", null);
+    channelManager.close();
+    return closedStatus.get();
+  }
+
+  @Test
+  public void givenFailureModeAllowFalse_whenAppCancelsCall_thenCancelledStatusDelivered()
+      throws Exception {
+    String uniqueExtProcServerName = InProcessServerBuilder.generateName();
+
+    ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
+        .setFailureModeAllow(false)
+        .setProcessingMode(ProcessingMode.newBuilder()
+            .setRequestHeaderMode(ProcessingMode.HeaderSendMode.SEND)
+            .build())
+        .build();
+    ConfigOrError<ExternalProcessorFilterConfig> configOrError =
+        provider.parseFilterConfig(Any.pack(proto), filterContext);
+    assertThat(configOrError.errorDetail).isNull();
+    ExternalProcessorFilterConfig filterConfig = configOrError.config;
+
+    ExternalProcessorGrpc.ExternalProcessorImplBase extProcImpl =
+        new ExternalProcessorGrpc.ExternalProcessorImplBase() {
+          @Override
+          public StreamObserver<ProcessingRequest> process(
+              StreamObserver<ProcessingResponse> responseObserver) {
+            return new StreamObserver<ProcessingRequest>() {
+              @Override
+              public void onNext(ProcessingRequest request) {
+                if (request.hasRequestHeaders()) {
+                  responseObserver.onNext(ProcessingResponse.newBuilder()
+                      .setRequestHeaders(HeadersResponse.newBuilder().build())
+                      .build());
+                }
+              }
+
+              @Override
+              public void onError(Throwable t) {}
+
+              @Override
+              public void onCompleted() {}
+            };
+          }
+        };
+
+    grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
+        .addService(extProcImpl)
+        .directExecutor()
+        .build().start());
+
+    CachedChannelManager channelManager = new CachedChannelManager(config -> {
+      return grpcCleanup.register(
+          InProcessChannelBuilder.forName(uniqueExtProcServerName)
+              .directExecutor()
+              .build());
+    });
+
+    ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
+        filterConfig, channelManager, scheduler, FAKE_CONTEXT);
+
+    final CountDownLatch serverCallStartedLatch = new CountDownLatch(1);
+    dataPlaneServiceRegistry.addService(ServerServiceDefinition.builder("test.TestService")
+        .addMethod(METHOD_SAY_HELLO, ServerCalls.asyncUnaryCall(
+            (request, responseObserver) -> {
+              // Never respond, so the call is still in progress when the app cancels it.
+              serverCallStartedLatch.countDown();
+            }))
+        .build());
+
+    ManagedChannel dataPlaneChannel = grpcCleanup.register(
+        InProcessChannelBuilder.forName(dataPlaneServerName).directExecutor().build());
+
+    final CountDownLatch closedLatch = new CountDownLatch(1);
+    final AtomicInteger closeCount = new AtomicInteger();
+    final AtomicReference<Status> closedStatus = new AtomicReference<>();
+    ClientCall.Listener<String> appListener = new ClientCall.Listener<String>() {
+      @Override
+      public void onClose(Status status, Metadata trailers) {
+        closeCount.incrementAndGet();
+        closedStatus.set(status);
+        closedLatch.countDown();
+      }
+    };
+
+    CallOptions callOptions = DEFAULT_CALL_OPTIONS.withExecutor(MoreExecutors.directExecutor());
+    ClientCall<String, String> proxyCall =
+        interceptCall(interceptor, METHOD_SAY_HELLO, callOptions, dataPlaneChannel);
+    proxyCall.start(appListener, new Metadata());
+    proxyCall.request(1);
+    proxyCall.sendMessage("test");
+    proxyCall.halfClose();
+    assertThat(serverCallStartedLatch.await(5, TimeUnit.SECONDS)).isTrue();
+
+    proxyCall.cancel("Cancelled by application", null);
+
+    assertThat(closedLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(closedStatus.get().getCode()).isEqualTo(Status.Code.CANCELLED);
+    assertThat(closedStatus.get().getDescription()).isEqualTo("Cancelled by application");
+    assertThat(closeCount.get()).isEqualTo(1);
+
+    channelManager.close();
+  }
+
+  @Test
+  public void givenFailureModeAllowFalse_whenExtProcFailsAfterTrailersOnlyServerError_thenInternal()
+      throws Exception {
+    assertFailClosedOverridesBufferedServerClose(true);
+  }
+
+  @Test
+  public void givenFailureModeAllowFalse_whenExtProcFailsAfterServerError_thenInternal()
+      throws Exception {
+    assertFailClosedOverridesBufferedServerClose(false);
+  }
+
+  /**
+   * The server closes with a non-OK status while the close is buffered waiting on ext_proc
+   * (response_headers for a trailers-only response, or response_trailers otherwise), and ext_proc
+   * then fails with failure_mode_allow=false. Per gRFC A93 the caller must see INTERNAL rather
+   * than the buffered server status.
+   */
+  private void assertFailClosedOverridesBufferedServerClose(boolean trailersOnly)
+      throws Exception {
+    String uniqueExtProcServerName = InProcessServerBuilder.generateName();
+    final CountDownLatch sidecarLatch = new CountDownLatch(1);
+
+    ExternalProcessorGrpc.ExternalProcessorImplBase extProcImpl =
+        new ExternalProcessorGrpc.ExternalProcessorImplBase() {
+          @Override
+          public StreamObserver<ProcessingRequest> process(
+              final StreamObserver<ProcessingResponse> responseObserver) {
+            ((ServerCallStreamObserver<ProcessingResponse>) responseObserver).request(100);
+            return new StreamObserver<ProcessingRequest>() {
+              @Override
+              public void onNext(ProcessingRequest request) {
+                if (request.hasRequestHeaders()) {
+                  responseObserver.onNext(ProcessingResponse.newBuilder()
+                      .setRequestHeaders(HeadersResponse.newBuilder().build())
+                      .build());
+                } else if (request.hasResponseHeaders() && !trailersOnly) {
+                  responseObserver.onNext(ProcessingResponse.newBuilder()
+                      .setResponseHeaders(HeadersResponse.newBuilder().build())
+                      .build());
+                } else if (request.hasResponseHeaders() || request.hasResponseTrailers()) {
+                  // The server close is now buffered waiting on this response; fail instead.
+                  responseObserver.onError(Status.UNAVAILABLE
+                      .withDescription("ext_proc crashed").asRuntimeException());
+                  sidecarLatch.countDown();
+                }
+              }
+
+              @Override
+              public void onError(Throwable t) {}
+
+              @Override
+              public void onCompleted() {}
+            };
+          }
+        };
+
+    grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
+        .addService(extProcImpl)
+        .executor(Executors.newSingleThreadExecutor())
+        .build().start());
+
+    ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
+        .setFailureModeAllow(false)
+        .setProcessingMode(ProcessingMode.newBuilder()
+            .setRequestHeaderMode(ProcessingMode.HeaderSendMode.SEND)
+            .setResponseHeaderMode(ProcessingMode.HeaderSendMode.SEND)
+            .setResponseTrailerMode(ProcessingMode.HeaderSendMode.SEND)
+            .build())
+        .build();
+    ConfigOrError<ExternalProcessorFilterConfig> configOrError =
+        provider.parseFilterConfig(Any.pack(proto), filterContext);
+    assertThat(configOrError.errorDetail).isNull();
+    ExternalProcessorFilterConfig filterConfig = configOrError.config;
+
+    CachedChannelManager channelManager = new CachedChannelManager(config -> {
+      return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
+          .executor(Executors.newSingleThreadExecutor())
+          .build());
+    });
+    ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
+        filterConfig, channelManager, scheduler, FAKE_CONTEXT);
+
+    dataPlaneServiceRegistry.addService(ServerServiceDefinition.builder("test.TestService")
+        .addMethod(METHOD_SAY_HELLO, ServerCalls.asyncUnaryCall((request, responseObserver) -> {
+          if (!trailersOnly) {
+            responseObserver.onNext("Hello");
+          }
+          responseObserver.onError(Status.INVALID_ARGUMENT
+              .withDescription("Backend error").asRuntimeException());
+        })).build());
+
+    ManagedChannel dataPlaneChannel = grpcCleanup.register(
+        InProcessChannelBuilder.forName(dataPlaneServerName)
+            .executor(Executors.newSingleThreadExecutor())
+            .build());
+
+    final CountDownLatch appCloseLatch = new CountDownLatch(1);
+    final AtomicInteger appCloseCount = new AtomicInteger();
+    final AtomicReference<Status> appStatus = new AtomicReference<>();
+    ClientCall<String, String> proxyCall = interceptCall(
+        interceptor,
+        METHOD_SAY_HELLO,
+        DEFAULT_CALL_OPTIONS.withExecutor(MoreExecutors.directExecutor()),
+        dataPlaneChannel);
+
+    proxyCall.start(new ClientCall.Listener<String>() {
+      @Override
+      public void onClose(Status status, Metadata trailers) {
+        appCloseCount.incrementAndGet();
+        appStatus.set(status);
+        appCloseLatch.countDown();
+      }
+    }, new Metadata());
+
+    proxyCall.request(1);
+    proxyCall.sendMessage("test");
+    proxyCall.halfClose();
+
+    assertThat(sidecarLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(appCloseLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(appStatus.get().getCode()).isEqualTo(Status.Code.INTERNAL);
+    assertThat(appStatus.get().getDescription()).isEqualTo("External processor stream failed");
+    // Any upstream close triggered by cancellation must not reach the caller again.
+    Thread.sleep(100);
+    assertThat(appCloseCount.get()).isEqualTo(1);
+
     channelManager.close();
   }
 
