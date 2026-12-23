@@ -176,7 +176,7 @@ public final class Matchers {
         try {
           numValue = Long.parseLong(value);
           baseMatch = numValue >= range().start()
-              && numValue <= range().end();
+              && numValue < range().end();
         } catch (NumberFormatException ignored) {
           baseMatch = false;
         }
@@ -194,7 +194,7 @@ public final class Matchers {
       return baseMatch != inverted();
     }
 
-    /** Represents an integer range. */
+    /** Represents an integer range. The start is inclusive and the end is exclusive. */
     @AutoValue
     public abstract static class Range {
       public abstract long start();
