@@ -21,7 +21,6 @@ import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_ALLOWED;
 import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_DENIED;
 import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_FAILED;
 import static io.grpc.xds.internal.extauthz.ExtAuthzTestHelper.countingChannel;
-import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -46,6 +45,8 @@ import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ChannelCredentials;
 import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
+import io.grpc.ClientInterceptors;
 import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.LongCounterMetricInstrument;
@@ -706,6 +707,8 @@ public class AuthzCallbackObserverTest {
     observer.onError(Status.UNAVAILABLE.asRuntimeException());
 
     assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+    assertThat(listener.getCloseStatus().getDescription())
+        .isEqualTo("Deadline exceeded waiting for ExtAuthzClientCall");
     assertThat(authzCtx.isCancelled()).isTrue();
     assertThat(newCallCount.get()).isEqualTo(0);
     verifyNoInteractions(metricRecorder);
@@ -801,6 +804,8 @@ public class AuthzCallbackObserverTest {
       observer.onCompleted();
 
       assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+      assertThat(listener.getCloseStatus().getDescription())
+          .isEqualTo("Deadline exceeded waiting for ExtAuthzClientCall");
       assertThat(authzCtx.isCancelled()).isTrue();
       assertThat(newCallCount.get()).isEqualTo(0);
       verifyNoInteractions(metricRecorder);
@@ -865,7 +870,7 @@ public class AuthzCallbackObserverTest {
   }
 
   @Test
-  public void onError_failOpen_nextNewCallThrows_restoresOuterContextAndClosesAuthzContext() {
+  public void onError_failOpen_nextNewCallThrows_failsInternalAndRestoresContext() {
     Context.Key<String> key = Context.key("ctx-key");
     Context outerCtx = Context.ROOT.withValue(key, "outer");
     Context dataPlaneCtx = Context.ROOT.withValue(key, "data-plane");
@@ -873,43 +878,102 @@ public class AuthzCallbackObserverTest {
 
     RuntimeException boom = new RuntimeException("fail-open newCall failed");
     AtomicReference<Context> observedContextDuringNewCall = new AtomicReference<>();
-    Channel throwingNext = new Channel() {
-      @Override
-      public <ReqT, RespT> ClientCall<ReqT, RespT> newCall(
-          MethodDescriptor<ReqT, RespT> methodDescriptor, CallOptions callOptions) {
-        observedContextDuringNewCall.set(Context.current());
-        throw boom;
-      }
-
-      @Override
-      public String authority() {
-        return "test-target";
-      }
-    };
+    Channel throwingNext = throwingChannel(boom, observedContextDuringNewCall);
 
     TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
         new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
-    delayedCall.start(listener, new Metadata());
+    Metadata startHeaders = new Metadata();
+    delayedCall.start(listener, startHeaders);
 
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
-        delayedCall, throwingNext, CallOptions.DEFAULT, failOpenConfig(/*headerAdd=*/false),
+        delayedCall, throwingNext, CallOptions.DEFAULT, failOpenConfig(/*headerAdd=*/true),
         dataPlaneCtx, authzCtx);
 
     Context prev = outerCtx.attach();
     try {
-      RuntimeException thrown = assertThrows(
-          RuntimeException.class,
-          () -> observer.onError(Status.UNAVAILABLE.asRuntimeException()));
-      assertThat(thrown).isSameInstanceAs(boom);
+      observer.onError(Status.UNAVAILABLE.asRuntimeException());
       assertThat(Context.current()).isSameInstanceAs(outerCtx);
     } finally {
       outerCtx.detach(prev);
     }
 
     assertThat(observedContextDuringNewCall.get()).isSameInstanceAs(dataPlaneCtx);
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.INTERNAL);
+    assertThat(listener.getCloseStatus().getDescription())
+        .isEqualTo("Failed to create downstream call");
+    assertThat(listener.getCloseStatus().getCause()).isSameInstanceAs(boom);
+    assertThat(startHeaders.keys()).isEmpty();
+    assertThat(listener.getHeaders()).isNull();
+    assertThat(listener.getCloseTrailers().keys()).isEmpty();
     assertThat(authzCtx.isCancelled()).isTrue();
-    verifyNoInteractions(metricRecorder);
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_ALLOWED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void onCompleted_allow_nextNewCallThrows_failsInternalWithoutResponseMutations() {
+    Context.Key<String> key = Context.key("ctx-key");
+    Context outerCtx = Context.ROOT.withValue(key, "outer");
+    Context dataPlaneCtx = Context.ROOT.withValue(key, "data-plane");
+    Context.CancellableContext authzCtx = dataPlaneCtx.withCancellation();
+
+    RuntimeException boom = new RuntimeException("allow newCall failed");
+    AtomicReference<Context> observedContextDuringNewCall = new AtomicReference<>();
+    Channel throwingNext = throwingChannel(boom, observedContextDuringNewCall);
+
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    Metadata startHeaders = new Metadata();
+    delayedCall.start(listener, startHeaders);
+
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
+        delayedCall, throwingNext, CallOptions.DEFAULT, failClosedConfig(),
+        dataPlaneCtx, authzCtx);
+
+    CheckResponse responseWithMutations = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(0).build())
+        .setOkResponse(OkHttpResponse.newBuilder()
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-req").setValue("req-val")))
+            .addResponseHeadersToAdd(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-resp").setValue("resp-val"))))
+        .build();
+
+    Context prev = outerCtx.attach();
+    try {
+      observer.onNext(responseWithMutations);
+      observer.onCompleted();
+      assertThat(Context.current()).isSameInstanceAs(outerCtx);
+    } finally {
+      outerCtx.detach(prev);
+    }
+
+    assertThat(observedContextDuringNewCall.get()).isSameInstanceAs(dataPlaneCtx);
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.INTERNAL);
+    assertThat(listener.getCloseStatus().getDescription())
+        .isEqualTo("Failed to create downstream call");
+    assertThat(listener.getCloseStatus().getCause()).isSameInstanceAs(boom);
+    assertThat(startHeaders.keys()).isEmpty();
+    assertThat(listener.getHeaders()).isNull();
+    assertThat(listener.getCloseTrailers().keys()).isEmpty();
+    assertThat(authzCtx.isCancelled()).isTrue();
+    verifyMetric(CLIENT_ALLOWED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  private Channel throwingChannel(
+      RuntimeException boom, AtomicReference<Context> observedContext) {
+    return ClientInterceptors.intercept(channel, new ClientInterceptor() {
+      @Override
+      public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+          MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
+        observedContext.set(Context.current());
+        throw boom;
+      }
+    });
   }
 
   private AuthzCallbackObserver<SimpleRequest, SimpleResponse> createObserver(

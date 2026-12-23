@@ -22,7 +22,6 @@ import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_DENIED;
 import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_FAILED;
 import static io.grpc.xds.internal.extauthz.ExtAuthzTestHelper.countingChannel;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
@@ -83,7 +82,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -655,6 +653,34 @@ public class ExtAuthzClientCallTest {
   }
 
   @Test
+  public void start_withCallOptionsDeadline_propagatesTighterDeadlineToCheckRpc() throws Exception {
+    ExtAuthzConfig configWithLongTimeout = buildConfigWithTimeout(Duration.ofSeconds(60));
+    AtomicReference<Deadline> observedDeadline = new AtomicReference<>();
+    CountDownLatch checkReceived = new CountDownLatch(1);
+    doAnswer(invocation -> {
+      observedDeadline.set(Context.current().getDeadline());
+      checkReceived.countDown();
+      return null;
+    }).when(authzService).check(any(CheckRequest.class), any());
+
+    CallOptions tighterDeadlineOptions =
+        CallOptions.DEFAULT.withDeadlineAfter(10, TimeUnit.SECONDS);
+    ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = createCall(
+        MoreExecutors.directExecutor(), scheduler, tighterDeadlineOptions, channel,
+        configWithLongTimeout);
+    call.start(new CapturingListener<>(), new Metadata());
+    try {
+      assertThat(checkReceived.await(5, TimeUnit.SECONDS)).isTrue();
+      Deadline deadline = observedDeadline.get();
+      assertThat(deadline).isNotNull();
+      assertThat(deadline.isExpired()).isFalse();
+      assertThat(deadline.timeRemaining(TimeUnit.MILLISECONDS)).isAtMost(10_000L);
+    } finally {
+      call.cancel("cleanup", null);
+    }
+  }
+
+  @Test
   public void allow_asyncBackendSurvivesAuthzContextClose_andPropagatesDataPlaneContext()
       throws Exception {
     Context.Key<String> testKey = Context.key("backend-key");
@@ -865,37 +891,32 @@ public class ExtAuthzClientCallTest {
   }
 
   @Test
-  @SuppressWarnings("unchecked")
-  public void constructor_deadlineTimerFiresDuringSuperInit_cancelsAuthzContextWithoutNpe()
+  public void constructor_alreadyExpiredCallOptionsDeadline_cancelsAuthzContextSynchronously()
       throws Exception {
-    ScheduledExecutorService inlineScheduler = mock(ScheduledExecutorService.class);
-    when(inlineScheduler.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
-        .thenAnswer(invocation -> {
-          Runnable deadlineTask = invocation.getArgument(0);
-          deadlineTask.run();
-          return mock(ScheduledFuture.class);
-        });
-
+    FakeClock fakeClock = new FakeClock();
     AtomicInteger newCallCount = new AtomicInteger();
     Channel nextChannel = countingChannel(channel, newCallCount);
     ExtAuthzConfig failOpenConfig =
         buildConfig(/* failureModeAllow= */ true, /* failureModeAllowHeaderAdd= */ true);
-    CallOptions deadlineOptions =
-        CallOptions.DEFAULT.withDeadline(Deadline.after(-1, TimeUnit.SECONDS));
+    CallOptions deadlineOptions = CallOptions.DEFAULT.withDeadline(
+        Deadline.after(-1, TimeUnit.SECONDS, fakeClock.getDeadlineTicker()));
 
     ExtAuthzClientCall<SimpleRequest, SimpleResponse> call = createCall(
-        MoreExecutors.directExecutor(), inlineScheduler, deadlineOptions, nextChannel,
-        failOpenConfig);
+        MoreExecutors.directExecutor(), fakeClock.getScheduledExecutorService(),
+        deadlineOptions, nextChannel, failOpenConfig);
 
-    // DeadlineExceededRunnable ran inside super(...) before this.authzContext was assigned;
-    // DelayedAuthzCall's post-assignment `if (cancelled)` check must have cancelled authzContext.
+    // Context.withDeadline cancels authzContext synchronously before fakeClock runs any timer.
     assertThat(call.getAuthzContextForTest().isCancelled()).isTrue();
+    assertThat(call.getAuthzContextForTest().cancellationCause())
+        .isInstanceOf(TimeoutException.class);
 
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
     call.start(listener, new Metadata());
 
     assertThat(listener.awaitClose(5, TimeUnit.SECONDS)).isTrue();
     assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+    assertThat(listener.getCloseStatus().getDescription())
+        .isEqualTo("Deadline exceeded waiting for ExtAuthzClientCall");
     verifyNoInteractions(authzService);
     assertThat(newCallCount.get()).isEqualTo(0);
     verifyNoInteractions(metricRecorder);
@@ -954,7 +975,7 @@ public class ExtAuthzClientCallTest {
     assertThat(checkStarted.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(checkCancelledOnServer.getCount()).isEqualTo(1);
 
-    // Trigger DelayedClientCall's DeadlineExceededRunnable while the Check RPC is in flight.
+    // Trigger the CallOptions deadline timers while the Check RPC is in flight.
     fakeClock.forwardTime(100, TimeUnit.SECONDS);
 
     assertThat(checkCancelledOnServer.await(5, TimeUnit.SECONDS)).isTrue();

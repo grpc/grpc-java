@@ -96,18 +96,9 @@ final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckRe
   private void handleCheckResponse(CheckResponse value) {
     AuthzResponse authzResponse = responseHandler.handleResponse(value);
     if (authzResponse.decision() == AuthzResponse.Decision.ALLOW) {
-      ClientCall<ReqT, RespT> delegate = newDownstreamCall();
-      ClientCall<ReqT, RespT> finalCall;
-      if (isHeaderMutationsEmpty(authzResponse.requestHeaderMutations())
-          && isHeaderMutationsEmpty(authzResponse.responseHeaderMutations())) {
-        finalCall = delegate;
-      } else {
-        finalCall = new MutatingClientCall<>(
-            delegate,
-            authzResponse.requestHeaderMutations(),
-            authzResponse.responseHeaderMutations(),
-            HeaderMutator.HEADER_MUTATOR);
-      }
+      ClientCall<ReqT, RespT> finalCall = newDownstreamCall(
+          authzResponse.requestHeaderMutations(),
+          authzResponse.responseHeaderMutations());
       if (setCallAndDrain(finalCall)) {
         ExtAuthzMetrics.recordClientAllowed(metricRecorder, target);
       }
@@ -139,20 +130,15 @@ final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckRe
         return;
       }
       if (config.failureModeAllow()) {
-        ClientCall<ReqT, RespT> delegate = newDownstreamCall();
-        ClientCall<ReqT, RespT> finalCall;
-        if (config.failureModeAllowHeaderAdd()) {
-          HeaderMutations requestMutations = HeaderMutations.create(
-              ImmutableList.of(HeaderValueOption.create(
-                  HeaderValue.create(X_ENVOY_AUTH_FAILURE_MODE_ALLOWED.name(), "true"),
-                  HeaderValueOption.HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD)),
-              ImmutableList.of());
-          finalCall = new MutatingClientCall<>(
-              delegate, requestMutations, HeaderMutations.EMPTY_MUTATIONS,
-              HeaderMutator.HEADER_MUTATOR);
-        } else {
-          finalCall = delegate;
-        }
+        HeaderMutations requestMutations = config.failureModeAllowHeaderAdd()
+            ? HeaderMutations.create(
+                ImmutableList.of(HeaderValueOption.create(
+                    HeaderValue.create(X_ENVOY_AUTH_FAILURE_MODE_ALLOWED.name(), "true"),
+                    HeaderValueOption.HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD)),
+                ImmutableList.of())
+            : HeaderMutations.EMPTY_MUTATIONS;
+        ClientCall<ReqT, RespT> finalCall =
+            newDownstreamCall(requestMutations, HeaderMutations.EMPTY_MUTATIONS);
         if (setCallAndDrain(finalCall)) {
           ExtAuthzMetrics.recordClientFailed(metricRecorder, target);
           ExtAuthzMetrics.recordClientAllowed(metricRecorder, target);
@@ -220,7 +206,8 @@ final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckRe
     }
     if (isDataPlaneDeadlineExpired()) {
       setCallAndDrain(new FailingClientCall<>(
-          Status.DEADLINE_EXCEEDED.withDescription("Data-plane deadline exceeded")));
+          Status.DEADLINE_EXCEEDED.withDescription(
+              "Deadline exceeded waiting for ExtAuthzClientCall")));
       return true;
     }
     // When only authzContext is cancelled, ExtAuthzClientCall.cancel() or DelayedClientCall's
@@ -239,17 +226,33 @@ final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckRe
     return contextDeadline != null && contextDeadline.isExpired();
   }
 
-  // Callbacks run under authzContext (closed in finally), while Channel.newCall() captures
-  // Context.current() for the live downstream RPC.
-  // TODO: Resolve delayedCall if creating the downstream call throws an unchecked exception,
-  // so deadline-less RPCs do not hang.
-  private ClientCall<ReqT, RespT> newDownstreamCall() {
+  /**
+   * Creates the downstream {@link ClientCall} under {@code dataPlaneContext} and wraps it in a
+   * {@link MutatingClientCall} when header mutations are present.
+   *
+   * <p>Callbacks run under {@code authzContext} (which is closed in {@code finally}), whereas
+   * {@link Channel#newCall} captures {@link Context#current()} for the live downstream RPC. If
+   * creating the downstream call throws an unchecked exception, returns a bare
+   * {@link FailingClientCall} with {@link Status#INTERNAL} so deadline-less RPCs do not hang and
+   * response header mutations are not applied to the failure.
+   */
+  private ClientCall<ReqT, RespT> newDownstreamCall(
+      HeaderMutations requestMutations, HeaderMutations responseMutations) {
+    ClientCall<ReqT, RespT> delegate;
     Context previous = dataPlaneContext.attach();
     try {
-      return next.newCall(method, callOptions);
+      delegate = next.newCall(method, callOptions);
+    } catch (RuntimeException e) {
+      return new FailingClientCall<>(
+          Status.INTERNAL.withCause(e).withDescription("Failed to create downstream call"));
     } finally {
       dataPlaneContext.detach(previous);
     }
+    if (isHeaderMutationsEmpty(requestMutations) && isHeaderMutationsEmpty(responseMutations)) {
+      return delegate;
+    }
+    return new MutatingClientCall<>(
+        delegate, requestMutations, responseMutations, HeaderMutator.HEADER_MUTATOR);
   }
 
   private boolean setCallAndDrain(ClientCall<ReqT, RespT> call) {

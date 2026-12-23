@@ -86,9 +86,11 @@ public final class ExtAuthzClientCall<ReqT, RespT> extends ForwardingClientCall<
     this.target = target;
     this.callExecutor = executor;
     this.dataPlaneContext = Context.current();
-    this.authzContext = this.dataPlaneContext.withCancellation();
     this.delegate = new DelayedAuthzCall<>(
-        executor, scheduler, callOptions.getDeadline(), this.authzContext);
+        executor, scheduler, callOptions.getDeadline());
+    this.authzContext = callOptions.getDeadline() != null
+        ? this.dataPlaneContext.withDeadline(callOptions.getDeadline(), scheduler)
+        : this.dataPlaneContext.withCancellation();
   }
 
   @Override
@@ -116,10 +118,11 @@ public final class ExtAuthzClientCall<ReqT, RespT> extends ForwardingClientCall<
   @Override
   public void cancel(
       @Nullable String message, @Nullable Throwable cause) {
-    // Cancel authzContext before super.cancel() because super.cancel() invokes callCancelled(),
-    // which calls authzContext.cancel(null); CancellableContext only records the first cause.
-    authzContext.cancel(cause);
-    super.cancel(message, cause);
+    try {
+      super.cancel(message, cause);
+    } finally {
+      authzContext.cancel(cause);
+    }
   }
 
   /**
@@ -132,38 +135,14 @@ public final class ExtAuthzClientCall<ReqT, RespT> extends ForwardingClientCall<
   }
 
   /**
-   * Buffers the data-plane RPC while authorization is pending and cancels {@code authzContext}
-   * when the delayed call is cancelled or its deadline expires.
+   * A local subclass to expose the protected constructor of {@link DelayedClientCall}.
    */
   private static final class DelayedAuthzCall<ReqT, RespT> extends DelayedClientCall<ReqT, RespT> {
-    // super(...) may schedule a deadline timer that invokes callCancelled() before this
-    // constructor assigns authzContext. Do not add `= false` to cancelled (it would run after
-    // super(...) and overwrite true).
-    @Nullable private volatile Context.CancellableContext authzContext;
-    private volatile boolean cancelled;
-
     DelayedAuthzCall(
         Executor executor,
         ScheduledExecutorService scheduler,
-        @Nullable Deadline deadline,
-        Context.CancellableContext authzContext) {
+        @Nullable Deadline deadline) {
       super("ExtAuthzClientCall", executor, scheduler, deadline);
-      this.authzContext = authzContext;
-      // DelayedClientCall's constructor schedules the deadline timer inside super(...), so
-      // callCancelled() may already have run before this.authzContext was assigned.
-      if (cancelled) {
-        authzContext.cancel(null);
-      }
-    }
-
-    @Override
-    protected void callCancelled() {
-      // Write cancelled before reading authzContext so at least one thread cancels it.
-      cancelled = true;
-      Context.CancellableContext ctx = this.authzContext;
-      if (ctx != null) {
-        ctx.cancel(null);
-      }
     }
   }
 }
