@@ -520,9 +520,9 @@ public final class OkHttpChannelBuilder extends ForwardingChannelBuilder2<OkHttp
    * Sets the maximum size of metadata allowed to be received. {@code Integer.MAX_VALUE} disables
    * the enforcement. Defaults to no limit ({@code Integer.MAX_VALUE}).
    *
-   * <p>The implementation does not currently limit memory usage; this value is checked only after
-   * the metadata is decoded from the wire. It does prevent large metadata from being passed to the
-   * application.
+   * <p>When a limit is set, metadata larger than the limit is rejected. If the encoded or decoded
+   * size of a header block exceeds the limit by more than 8 KiB, decoding stops and the connection
+   * is closed.
    *
    * @param bytes the maximum size of received metadata
    * @return this

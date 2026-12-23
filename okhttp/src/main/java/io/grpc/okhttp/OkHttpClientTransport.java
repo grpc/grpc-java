@@ -769,7 +769,8 @@ class OkHttpClientTransport implements ConnectionClientTransport, TransportExcep
           onException(e);
           return;
         } finally {
-          clientFrameHandler = new ClientFrameHandler(variant.newReader(source, true));
+          clientFrameHandler = new ClientFrameHandler(
+              variant.newReader(source, true, maxInboundMetadataSize));
           latchForExtraThread.countDown();
         }
         synchronized (lock) {
