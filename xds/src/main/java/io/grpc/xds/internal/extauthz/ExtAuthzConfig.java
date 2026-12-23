@@ -38,7 +38,7 @@ public abstract class ExtAuthzConfig {
   public static Builder builder() {
     return new AutoValue_ExtAuthzConfig.Builder().allowedHeaders(ImmutableList.of())
         .disallowedHeaders(ImmutableList.of()).statusOnError(Status.PERMISSION_DENIED)
-        .filterEnabled(Matchers.FractionMatcher.create(100, 100));
+        .denyAtDisable(false).filterEnabled(Matchers.FractionMatcher.create(100, 100));
   }
 
   /**

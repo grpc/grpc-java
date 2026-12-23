@@ -62,10 +62,21 @@ final class ExtAuthzConfigParser {
     ExtAuthzConfig.Builder builder = ExtAuthzConfig.builder().grpcService(grpcServiceConfig)
         .failureModeAllow(extAuthzProto.getFailureModeAllow())
         .failureModeAllowHeaderAdd(extAuthzProto.getFailureModeAllowHeaderAdd())
-        .includePeerCertificate(extAuthzProto.getIncludePeerCertificate())
-        .denyAtDisable(extAuthzProto.getDenyAtDisable().getDefaultValue().getValue());
+        .includePeerCertificate(extAuthzProto.getIncludePeerCertificate());
+
+    if (extAuthzProto.hasDenyAtDisable()) {
+      if (!extAuthzProto.getDenyAtDisable().hasDefaultValue()) {
+        throw new ExtAuthzParseException("deny_at_disable must have a default_value");
+      }
+      builder.denyAtDisable(extAuthzProto.getDenyAtDisable().getDefaultValue().getValue());
+    }
 
     if (extAuthzProto.hasFilterEnabled()) {
+      // Without this check, a missing default_value would mean 0%, which skips authorization for
+      // every RPC.
+      if (!extAuthzProto.getFilterEnabled().hasDefaultValue()) {
+        throw new ExtAuthzParseException("filter_enabled must have a default_value");
+      }
       try {
         builder.filterEnabled(
             MatcherParser.parseFractionMatcher(extAuthzProto.getFilterEnabled().getDefaultValue()));
