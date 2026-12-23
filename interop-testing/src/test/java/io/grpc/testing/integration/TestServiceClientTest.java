@@ -16,6 +16,9 @@
 
 package io.grpc.testing.integration;
 
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -29,5 +32,24 @@ public class TestServiceClientTest {
     TestServiceClient client = new TestServiceClient();
     client.parseArgs(new String[0]);
     client.setUp();
+  }
+
+  @Test
+  public void useTestFlowControlWindowDefaultsToTrue() throws Exception {
+    TestServiceClient client = new TestServiceClient();
+    client.parseArgs(new String[0]);
+    assertTrue(client.useTestFlowControlWindow);
+  }
+
+  @Test
+  public void disableTestFlowControlWindowFlag() throws Exception {
+    TestServiceClient client = new TestServiceClient();
+    try {
+      client.parseArgs(new String[] {"--use_tls=true", "--use_test_flow_control_window=false"});
+      assertFalse(client.useTestFlowControlWindow);
+      client.setUp();
+    } finally {
+      client.tearDown();
+    }
   }
 }
