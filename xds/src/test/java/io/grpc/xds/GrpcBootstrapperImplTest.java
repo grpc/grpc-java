@@ -25,6 +25,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
+import com.google.common.testing.EqualsTester;
 import io.grpc.InsecureChannelCredentials;
 import io.grpc.TlsChannelCredentials;
 import io.grpc.internal.GrpcUtil;
@@ -41,8 +42,10 @@ import io.grpc.xds.client.EnvoyProtoData.Node;
 import io.grpc.xds.client.Locality;
 import io.grpc.xds.client.XdsInitializationException;
 import java.io.IOException;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -131,7 +134,87 @@ public class GrpcBootstrapperImplTest {
     AllowedGrpcService service = allowed.services().get("dns:///foo.com:443");
     assertThat(service.configuredChannelCredentials().channelCredentials())
         .isInstanceOf(InsecureChannelCredentials.class);
-    assertThat(service.callCredentials().isPresent()).isFalse();
+    assertThat(service.configuredChannelCredentials().type()).isEqualTo("insecure");
+    assertThat(service.configuredChannelCredentials().data().toStringUtf8()).isEqualTo("{}");
+    assertThat(service.configuredCallCredentials()).isEmpty();
+  }
+
+  @Test
+  public void parseBootstrap_allowedGrpcServices_equalAcrossParses()
+      throws XdsInitializationException {
+    String rawData = "{\n"
+        + "  \"xds_servers\": [\n"
+        + "    {\n"
+        + "      \"server_uri\": \"" + SERVER_URI + "\",\n"
+        + "      \"channel_creds\": [{\"type\": \"insecure\"}]\n"
+        + "    }\n"
+        + "  ],\n"
+        + "  \"allowed_grpc_services\": {\n"
+        + "    \"dns:///foo.com:443\": {\n"
+        + "      \"channel_creds\": [{\"type\": \"insecure\"}]\n"
+        + "    }\n"
+        + "  }\n"
+        + "}";
+    bootstrapper.setFileReader(createFileReader(BOOTSTRAP_FILE_PATH, rawData));
+
+    AllowedGrpcService service1 = allowedGrpcService(bootstrapper.bootstrap());
+    AllowedGrpcService service2 = allowedGrpcService(bootstrapper.bootstrap());
+
+    assertThat(service1).isEqualTo(service2);
+    assertThat(service1.hashCode()).isEqualTo(service2.hashCode());
+  }
+
+  private static AllowedGrpcService allowedGrpcService(BootstrapInfo info) {
+    GrpcBootstrapImplConfig customConfig =
+        (GrpcBootstrapImplConfig) info.implSpecificObject().get();
+    return customConfig.allowedGrpcServices().services().get("dns:///foo.com:443");
+  }
+
+  @Test
+  public void parseBootstrap_allowedGrpcServices_channelCredsDataIsTheJsonConfig()
+      throws XdsInitializationException {
+    AllowedGrpcService service = allowedTlsService(
+        jsonObject("b", ImmutableList.of(jsonObject("d", 1.0, "c", "x=y")), "a", null));
+
+    assertThat(service.configuredChannelCredentials().data().toStringUtf8())
+        .isEqualTo("{\"b\":[{\"d\":1.0,\"c\":\"x=y\"}],\"a\":null}");
+  }
+
+  @Test
+  public void parseBootstrap_allowedGrpcServices_comparedByChannelCredsConfig()
+      throws XdsInitializationException {
+    new EqualsTester()
+        // The provider gets {} when the config is missing.
+        .addEqualityGroup(allowedTlsService(null), allowedTlsService(jsonObject()))
+        .addEqualityGroup(allowedTlsService(jsonObject("a", 1.0)))
+        .addEqualityGroup(allowedTlsService(jsonObject("a", 2.0)))
+        .addEqualityGroup(allowedTlsService(jsonObject("a", null)))
+        .testEquals();
+  }
+
+  /** Returns a service allowed with TLS channel creds, whose provider ignores the config. */
+  private AllowedGrpcService allowedTlsService(@Nullable Map<String, ?> credsConfig)
+      throws XdsInitializationException {
+    Map<String, Object> channelCreds = jsonObject("type", "tls");
+    if (credsConfig != null) {
+      channelCreds.put("config", credsConfig);
+    }
+    return allowedGrpcService(bootstrapper.bootstrap(ImmutableMap.of(
+        "xds_servers", ImmutableList.of(ImmutableMap.of(
+            "server_uri", SERVER_URI,
+            "channel_creds", ImmutableList.of(ImmutableMap.of("type", "insecure")))),
+        "allowed_grpc_services", ImmutableMap.of(
+            "dns:///foo.com:443", ImmutableMap.of(
+                "channel_creds", ImmutableList.of(channelCreds))))));
+  }
+
+  /** Returns a JSON object with the given keys and values, in that order. */
+  private static Map<String, Object> jsonObject(Object... keysAndValues) {
+    Map<String, Object> object = new LinkedHashMap<>();
+    for (int i = 0; i < keysAndValues.length; i += 2) {
+      object.put((String) keysAndValues[i], keysAndValues[i + 1]);
+    }
+    return object;
   }
 
   @Test
