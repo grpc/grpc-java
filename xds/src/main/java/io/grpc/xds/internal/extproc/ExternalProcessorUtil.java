@@ -29,15 +29,13 @@ import io.grpc.Drainable;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.xds.internal.HeaderForwardingRulesConfig;
-import io.grpc.xds.internal.grpcservice.HeaderValue;
 import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
-import io.grpc.xds.internal.grpcservice.HeaderValueParser;
-import io.grpc.xds.internal.grpcservice.HeaderValueValidationUtils;
 import io.grpc.xds.internal.headermutations.HeaderMutationDisallowedException;
 import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
 import io.grpc.xds.internal.headermutations.HeaderMutations;
 import io.grpc.xds.internal.headermutations.HeaderMutator;
 import io.grpc.xds.internal.headermutations.HeaderValueOption;
+import io.grpc.xds.internal.headermutations.HeaderValueOptionParser;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -279,22 +277,15 @@ public final class ExternalProcessorUtil {
     ImmutableList.Builder<HeaderValueOption> headersToModify = ImmutableList.builder();
     for (io.envoyproxy.envoy.config.core.v3.HeaderValueOption protoOption
         : mutation.getSetHeadersList()) {
-      HeaderValue headerValue = HeaderValueParser.parse(protoOption.getHeader());
-      headersToModify.add(HeaderValueOption.create(
-          headerValue,
-          HeaderValueOption.HeaderAppendAction.valueOf(protoOption.getAppendAction().name())));
-    }
-
-    ImmutableList.Builder<String> headersToRemove = ImmutableList.builder();
-    for (String headerToRemove : mutation.getRemoveHeadersList()) {
-      HeaderValueValidationUtils.validateHeaderKey(headerToRemove);
-      headersToRemove.add(headerToRemove);
+      headersToModify.add(HeaderValueOptionParser.parse(protoOption));
     }
 
     HeaderMutations mutations = HeaderMutations.create(
         headersToModify.build(),
-        headersToRemove.build());
+        ImmutableList.copyOf(mutation.getRemoveHeadersList()));
 
+    // Always run mutationFilter.filter() even with empty rules: it is the sole validator
+    // rejecting invalid or reserved keys in remove_headers before Metadata.Key.of() runs.
     HeaderMutations filteredMutations = mutationFilter.filter(mutations);
     mutator.applyMutations(filteredMutations, metadata);
   }

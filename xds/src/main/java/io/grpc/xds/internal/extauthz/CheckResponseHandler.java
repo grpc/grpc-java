@@ -22,13 +22,13 @@ import io.envoyproxy.envoy.service.auth.v3.DeniedHttpResponse;
 import io.envoyproxy.envoy.service.auth.v3.OkHttpResponse;
 import io.grpc.Status;
 import io.grpc.internal.GrpcUtil;
-import io.grpc.xds.internal.grpcservice.HeaderValue;
 import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
-import io.grpc.xds.internal.grpcservice.HeaderValueParser;
 import io.grpc.xds.internal.headermutations.HeaderMutationDisallowedException;
 import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
 import io.grpc.xds.internal.headermutations.HeaderMutations;
 import io.grpc.xds.internal.headermutations.HeaderValueOption;
+import io.grpc.xds.internal.headermutations.HeaderValueOptionParser;
+import java.util.List;
 import javax.annotation.concurrent.ThreadSafe;
 
 /**
@@ -80,6 +80,8 @@ public class CheckResponseHandler {
     HeaderMutations responseMutations = HeaderMutations.create(
         convertHeaders(okResponse.getResponseHeadersToAddList()),
         ImmutableList.of());
+    // Always run headerMutationFilter.filter() even with empty rules: it is the sole validator
+    // rejecting invalid or reserved keys in headers_to_remove before Metadata.Key.of() runs.
     return CheckResponseMutations.create(
         headerMutationFilter.filter(requestMutations),
         headerMutationFilter.filter(responseMutations));
@@ -113,34 +115,13 @@ public class CheckResponseHandler {
         ImmutableList.of()));
   }
 
-  private ImmutableList<HeaderValueOption> convertHeaders(
-      java.util.List<io.envoyproxy.envoy.config.core.v3.HeaderValueOption> headersList)
-      throws HeaderMutationDisallowedException, HeaderValueParseException {
-    ImmutableList.Builder<HeaderValueOption> builder = ImmutableList.builder();
+  private static ImmutableList<HeaderValueOption> convertHeaders(
+      List<io.envoyproxy.envoy.config.core.v3.HeaderValueOption> headersList)
+      throws HeaderValueParseException {
+    ImmutableList.Builder<HeaderValueOption> builder =
+        ImmutableList.builderWithExpectedSize(headersList.size());
     for (io.envoyproxy.envoy.config.core.v3.HeaderValueOption optionProto : headersList) {
-      HeaderValue internalHeader = HeaderValueParser.parse(optionProto.getHeader());
-      HeaderValueOption.HeaderAppendAction action;
-      switch (optionProto.getAppendAction()) {
-        case APPEND_IF_EXISTS_OR_ADD:
-          action = HeaderValueOption.HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD;
-          break;
-        case ADD_IF_ABSENT:
-          action = HeaderValueOption.HeaderAppendAction.ADD_IF_ABSENT;
-          break;
-        case OVERWRITE_IF_EXISTS_OR_ADD:
-          action = HeaderValueOption.HeaderAppendAction.OVERWRITE_IF_EXISTS_OR_ADD;
-          break;
-        case OVERWRITE_IF_EXISTS:
-          action = HeaderValueOption.HeaderAppendAction.OVERWRITE_IF_EXISTS;
-          break;
-        case UNRECOGNIZED:
-        default:
-          // Envoy Parity / Spec Parity: Unconditionally reject invalid/unrecognized append actions
-          throw new HeaderMutationDisallowedException(
-              "Unrecognized HeaderAppendAction: " + optionProto.getAppendAction());
-      }
-      builder
-          .add(HeaderValueOption.create(internalHeader, action));
+      builder.add(HeaderValueOptionParser.parse(optionProto));
     }
     return builder.build();
   }

@@ -23,6 +23,8 @@ import com.google.common.collect.ImmutableList;
 @AutoValue
 public abstract class HeaderMutations {
 
+  HeaderMutations() {}
+
   /** Shared empty header mutations. */
   public static final HeaderMutations EMPTY_MUTATIONS =
       create(ImmutableList.of(), ImmutableList.of());
