@@ -16,6 +16,7 @@
 
 package io.grpc.xds;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
@@ -49,6 +50,7 @@ import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.grpcservice.GrpcServiceParseException;
 import java.io.IOException;
 import java.util.Map;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 
 /**
@@ -105,6 +107,16 @@ class LoadBalancerConfigFactory {
   static final String KEY_HEADER_NAME_FIELD_NAME = "keyHeaderName";
   static final String ENABLE_FALLBACK_FIELD_NAME = "enableFallback";
   static final String INITIAL_ASSIGNMENT_TIMEOUT_FIELD_NAME = "initialAssignmentTimeout";
+
+  // TODO(shivaspeaks): Key by the whole GrpcService, not just its target, before autosharding is
+  // enabled by default. Until then, a change to a GrpcService that keeps its target is ignored.
+  /**
+   * Gives the key under which the cluster update carries a GrpcService, and which the
+   * autosharding policy passes to the channel factory for it.
+   */
+  @VisibleForTesting
+  static Function<GrpcServiceConfig, String> channelFactoryKeyFunction =
+      grpcService -> grpcService.googleGrpc().target();
 
   /**
    * Factory method for creating a new {link LoadBalancerConfigConverter} for a given xDS {@link
@@ -180,17 +192,6 @@ class LoadBalancerConfigFactory {
     ImmutableMap<String, GrpcServiceConfig> grpcServices() {
       return grpcServices;
     }
-  }
-
-  /**
-   * Returns the key under which the cluster update carries {@code grpcService}, and which the
-   * autosharding policy passes to the channel factory for it.
-   */
-  static String channelFactoryKey(GrpcServiceConfig grpcService) {
-    // TODO(shivaspeaks): Decide how parsed GrpcService configs are compared and keyed. Until then
-    // every GrpcService gets the same key, so a change to the GrpcService of an existing cluster
-    // is not picked up.
-    return "grpc_service";
   }
 
   /**
@@ -432,7 +433,7 @@ class LoadBalancerConfigFactory {
       } catch (GrpcServiceParseException e) {
         throw new ResourceInvalidException("Invalid grpc_service in autosharding LB policy", e);
       }
-      String channelFactoryKey = channelFactoryKey(grpcService);
+      String channelFactoryKey = channelFactoryKeyFunction.apply(grpcService);
 
       ImmutableMap.Builder<String, Object> configBuilder = ImmutableMap.builder();
       configBuilder.put(CHANNEL_FACTORY_KEY_FIELD_NAME, channelFactoryKey);

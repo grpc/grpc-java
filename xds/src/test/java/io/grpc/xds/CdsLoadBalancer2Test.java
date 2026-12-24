@@ -126,6 +126,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -190,6 +191,7 @@ public class CdsLoadBalancer2Test {
   private XdsConfig lastXdsConfig;
   private boolean savedEnableEndpointFallback;
   private boolean savedEnableAutosharding;
+  private Function<GrpcServiceConfig, String> savedChannelFactoryKeyFunction;
 
   @Before
   public void setUp() throws Exception {
@@ -243,12 +245,14 @@ public class CdsLoadBalancer2Test {
 
     savedEnableEndpointFallback = BootstrapperImpl.enableEndpointFallback;
     savedEnableAutosharding = XdsClusterResource.enableAutosharding;
+    savedChannelFactoryKeyFunction = LoadBalancerConfigFactory.channelFactoryKeyFunction;
   }
 
   @After
   public void tearDown() {
     BootstrapperImpl.enableEndpointFallback = savedEnableEndpointFallback;
     XdsClusterResource.enableAutosharding = savedEnableAutosharding;
+    LoadBalancerConfigFactory.channelFactoryKeyFunction = savedChannelFactoryKeyFunction;
     if (loadBalancer != null) {
       shutdownLoadBalancer();
     }
@@ -1047,6 +1051,30 @@ public class CdsLoadBalancer2Test {
   }
 
   @Test
+  public void clusterUpdateChangingTheGrpcServiceTarget_usesANewChannel() {
+    XdsClusterResource.enableAutosharding = true;
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        CLUSTER, autoshardingCluster(shardingService())));
+    startXdsDepManager();
+    ManagedChannel channel = stubResolvingOobChannel();
+    ChannelFactory.ChannelLease lease =
+        createChannel(childChannelFactory(), clusterGrpcService().getKey());
+
+    GrpcService.Builder otherShardingService = shardingService();
+    otherShardingService.getGoogleGrpcBuilder().setTargetUri("dns:///other-sharding.example.com");
+    controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
+        CLUSTER, autoshardingCluster(otherShardingService)));
+    createChannel(childChannelFactory(), clusterGrpcService().getKey());
+
+    verify(helper).createResolvingOobChannelBuilder(
+        eq("dns:///other-sharding.example.com"), any(ChannelCredentials.class));
+    // The channel to the earlier target stays open until its lease is closed.
+    verify(channel, never()).shutdown();
+    syncContext.execute(lease::close);
+    verify(channel).shutdown();
+  }
+
+  @Test
   public void endpointError_keepsTheGrpcServicesOfTheChildConfig() {
     XdsClusterResource.enableAutosharding = true;
     controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
@@ -1074,6 +1102,8 @@ public class CdsLoadBalancer2Test {
   @Test
   public void clusterRemovedAndAddedBack_usesItsNewGrpcService() {
     XdsClusterResource.enableAutosharding = true;
+    // Both GrpcServices get one key, so the factory keeps the first unless removal clears it.
+    LoadBalancerConfigFactory.channelFactoryKeyFunction = grpcService -> "sharding-service";
     controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
         CLUSTER, autoshardingCluster(shardingService())));
     startXdsDepManager();
