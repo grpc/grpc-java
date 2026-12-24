@@ -31,6 +31,7 @@ import io.grpc.internal.JsonParser;
 import io.grpc.internal.JsonUtil;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -43,6 +44,20 @@ class AuthorizationPolicyTranslator {
   private static final ImmutableList<String> UNSUPPORTED_HEADERS = ImmutableList.of(
       "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
       "te", "trailer", "transfer-encoding", "upgrade");
+
+  /**
+   * Fails if {@code object} has a field that is not known. Ignoring it could authorize a request
+   * without evaluating a part of the policy.
+   */
+  private static void checkKnownFields(
+      Map<String, ?> object, String objectName, String... knownFields) {
+    for (String field : object.keySet()) {
+      if (!Arrays.asList(knownFields).contains(field)) {
+        throw new IllegalArgumentException(
+            String.format("%s contains unknown field \"%s\"", objectName, field));
+      }
+    }
+  }
 
   private static StringMatcher getStringMatcher(String value) {
     if (value.equals("*")) {
@@ -57,6 +72,7 @@ class AuthorizationPolicyTranslator {
   }
 
   private static Principal parseSource(Map<String, ?> source) {
+    checkKnownFields(source, "\"source\"", "principals");
     List<String> principalsList = JsonUtil.getListOfStrings(source, "principals");
     if (principalsList == null || principalsList.isEmpty()) {
       return Principal.newBuilder().setAny(true).build();
@@ -72,6 +88,7 @@ class AuthorizationPolicyTranslator {
   }
 
   private static Permission parseHeader(Map<String, ?> header) throws IllegalArgumentException {
+    checkKnownFields(header, "\"headers\"", "key", "values");
     String key = JsonUtil.getString(header, "key");
     if (key == null || key.isEmpty()) {
       throw new IllegalArgumentException("\"key\" is absent or empty");
@@ -98,6 +115,7 @@ class AuthorizationPolicyTranslator {
   }
 
   private static Permission parseRequest(Map<String, ?> request) throws IllegalArgumentException {
+    checkKnownFields(request, "\"request\"", "paths", "headers");
     Permission.Set.Builder andSet = Permission.Set.newBuilder();
     List<String> pathsList = JsonUtil.getListOfStrings(request, "paths"); 
     if (pathsList != null && !pathsList.isEmpty()) {
@@ -132,6 +150,8 @@ class AuthorizationPolicyTranslator {
       if (policyName == null || policyName.isEmpty()) {
         throw new IllegalArgumentException("rule \"name\" is absent or empty");
       }
+      checkKnownFields(
+          object, String.format("rule \"%s\"", policyName), "name", "source", "request");
       List<Principal> principals = new ArrayList<>();
       Map<String, ?> source = JsonUtil.getObject(object, "source");
       if (source != null) {
@@ -151,7 +171,10 @@ class AuthorizationPolicyTranslator {
           .addAllPermissions(permissions)
           .addAllPrincipals(principals)
           .build();
-      policies.put(name + "_" + policyName, policy);
+      if (policies.put(name + "_" + policyName, policy) != null) {
+        throw new IllegalArgumentException(
+            String.format("duplicate rule name \"%s\"", policyName));
+      }
     }
     return policies;
   }
@@ -177,6 +200,7 @@ class AuthorizationPolicyTranslator {
     if (name == null || name.isEmpty()) {
       throw new IllegalArgumentException("\"name\" is absent or empty");
     }
+    checkKnownFields(json, "Authorization policy", "name", "deny_rules", "allow_rules");
     List<RBAC> rbacs = new ArrayList<>();
     List<Map<String, ?>> objects = JsonUtil.getListOfObjects(json, "deny_rules");
     if (objects != null && !objects.isEmpty()) {
