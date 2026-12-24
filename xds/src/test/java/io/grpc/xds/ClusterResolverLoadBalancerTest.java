@@ -56,6 +56,8 @@ import io.envoyproxy.envoy.config.endpoint.v3.Endpoint;
 import io.envoyproxy.envoy.config.endpoint.v3.LbEndpoint;
 import io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints;
 import io.envoyproxy.envoy.extensions.transport_sockets.http_11_proxy.v3.Http11ProxyUpstreamTransport;
+import io.envoyproxy.envoy.type.v3.FractionalPercent;
+import io.envoyproxy.envoy.type.v3.FractionalPercent.DenominatorType;
 import io.grpc.Attributes;
 import io.grpc.ChannelLogger;
 import io.grpc.ConnectivityState;
@@ -87,7 +89,6 @@ import io.grpc.internal.GrpcUtil;
 import io.grpc.testing.GrpcCleanupRule;
 import io.grpc.util.GracefulSwitchLoadBalancerAccessor;
 import io.grpc.util.OutlierDetectionLoadBalancer.OutlierDetectionLoadBalancerConfig;
-import io.grpc.util.OutlierDetectionLoadBalancerProvider;
 import io.grpc.xds.CdsLoadBalancerProvider.CdsConfig;
 import io.grpc.xds.ClusterImplLoadBalancerProvider.ClusterImplConfig;
 import io.grpc.xds.Endpoints.DropOverload;
@@ -203,7 +204,7 @@ public class ClusterResolverLoadBalancerTest {
     lbRegistry.register(new FakeLoadBalancerProvider(WEIGHTED_TARGET_POLICY_NAME));
     lbRegistry.register(
         new FakeLoadBalancerProvider("pick_first")); // needed by logical_dns
-    lbRegistry.register(new OutlierDetectionLoadBalancerProvider());
+    lbRegistry.register(new FakeLoadBalancerProvider("outlier_detection_experimental"));
     NameResolver.Args args = NameResolver.Args.newBuilder()
         .setDefaultPort(8080)
         .setProxyDetector(GrpcUtil.NOOP_PROXY_DETECTOR)
@@ -292,6 +293,12 @@ public class ClusterResolverLoadBalancerTest {
         .build();
     ClusterLoadAssignment clusterLoadAssignment = ClusterLoadAssignment.newBuilder()
         .setClusterName(EDS_SERVICE_NAME)
+        .setPolicy(ClusterLoadAssignment.Policy.newBuilder()
+            .addDropOverloads(ClusterLoadAssignment.Policy.DropOverload.newBuilder()
+                .setCategory("throttle")
+                .setDropPercentage(FractionalPercent.newBuilder()
+                    .setNumerator(500_000)
+                    .setDenominator(DenominatorType.MILLION))))
         .addEndpoints(LocalityLbEndpoints.newBuilder()
           .setLoadBalancingWeight(UInt32Value.of(10))
           .setLocality(LOCALITY1)
@@ -336,23 +343,24 @@ public class ClusterResolverLoadBalancerTest {
         .isEqualTo(CLUSTER);
     assertThat(addr3.getAttributes().get(io.grpc.xds.XdsAttributes.ATTR_SERVER_WEIGHT))
         .isEqualTo(CdsLoadBalancer2.pickFirstWeightedShuffling ? 0x6AAAAAAA /* 5/6 */ : 50 * 60);
-    assertThat(childBalancer.name).isEqualTo(PRIORITY_POLICY_NAME);
-    PriorityLbConfig priorityLbConfig = (PriorityLbConfig) childBalancer.config;
+    assertThat(childBalancer.name).isEqualTo(CLUSTER_IMPL_POLICY_NAME);
+    ClusterImplConfig clusterImplConfig = (ClusterImplConfig) childBalancer.config;
+    List<DropOverload> dropOverloads =
+        Collections.singletonList(DropOverload.create("throttle", 500_000));
+    assertClusterImplConfig(clusterImplConfig, CLUSTER, EDS_SERVICE_NAME, null, null,
+        null, dropOverloads, PRIORITY_POLICY_NAME);
+    PriorityLbConfig priorityLbConfig = getPriorityLbConfig(clusterImplConfig);
     assertThat(priorityLbConfig.priorities).containsExactly(CLUSTER + "[child1]");
     PriorityChildConfig priorityChildConfig =
         Iterables.getOnlyElement(priorityLbConfig.childConfigs.values());
     assertThat(priorityChildConfig.ignoreReresolution).isTrue();
     assertThat(GracefulSwitchLoadBalancerAccessor.getChildProvider(priorityChildConfig.childConfig)
           .getPolicyName())
-        .isEqualTo(CLUSTER_IMPL_POLICY_NAME);
-    ClusterImplConfig clusterImplConfig = (ClusterImplConfig)
-        GracefulSwitchLoadBalancerAccessor.getChildConfig(priorityChildConfig.childConfig);
-    assertClusterImplConfig(clusterImplConfig, CLUSTER, EDS_SERVICE_NAME, null, null,
-        null, Collections.emptyList(), "ring_hash_experimental");
+        .isEqualTo("ring_hash_experimental");
     assertThat(clusterImplConfig.backendMetricPropagation).isEqualTo(backendMetricPropagation);
     LoadStatsManager2.isEnabledOrcaLrsPropagation = originalVal;
     RingHashConfig ringHashConfig = (RingHashConfig)
-        GracefulSwitchLoadBalancerAccessor.getChildConfig(clusterImplConfig.childConfig);
+        GracefulSwitchLoadBalancerAccessor.getChildConfig(priorityChildConfig.childConfig);
     assertThat(ringHashConfig.minRingSize).isEqualTo(10L);
     assertThat(ringHashConfig.maxRingSize).isEqualTo(100L);
   }
@@ -383,20 +391,19 @@ public class ClusterResolverLoadBalancerTest {
     EquivalentAddressGroup addr = childBalancer.addresses.get(0);
     assertThat(addr.getAddresses())
         .isEqualTo(Arrays.asList(newInetSocketAddress("127.0.0.1", 8080)));
-    assertThat(childBalancer.name).isEqualTo(PRIORITY_POLICY_NAME);
-    PriorityLbConfig priorityLbConfig = (PriorityLbConfig) childBalancer.config;
+    assertThat(childBalancer.name).isEqualTo(CLUSTER_IMPL_POLICY_NAME);
+    ClusterImplConfig clusterImplConfig = (ClusterImplConfig) childBalancer.config;
+    assertClusterImplConfig(clusterImplConfig, CLUSTER, EDS_SERVICE_NAME, null, null,
+        null, Collections.emptyList(), PRIORITY_POLICY_NAME);
+    PriorityLbConfig priorityLbConfig = getPriorityLbConfig(clusterImplConfig);
     assertThat(priorityLbConfig.priorities).containsExactly(CLUSTER + "[child1]");
     PriorityChildConfig priorityChildConfig =
         Iterables.getOnlyElement(priorityLbConfig.childConfigs.values());
     assertThat(GracefulSwitchLoadBalancerAccessor.getChildProvider(priorityChildConfig.childConfig)
         .getPolicyName())
-        .isEqualTo(CLUSTER_IMPL_POLICY_NAME);
-    ClusterImplConfig clusterImplConfig = (ClusterImplConfig)
-        GracefulSwitchLoadBalancerAccessor.getChildConfig(priorityChildConfig.childConfig);
-    assertClusterImplConfig(clusterImplConfig, CLUSTER, EDS_SERVICE_NAME, null, null,
-        null, Collections.emptyList(), WRR_LOCALITY_POLICY_NAME);
+        .isEqualTo(WRR_LOCALITY_POLICY_NAME);
     WrrLocalityConfig wrrLocalityConfig = (WrrLocalityConfig)
-        GracefulSwitchLoadBalancerAccessor.getChildConfig(clusterImplConfig.childConfig);
+        GracefulSwitchLoadBalancerAccessor.getChildConfig(priorityChildConfig.childConfig);
     LoadBalancerProvider childProvider =
         GracefulSwitchLoadBalancerAccessor.getChildProvider(wrrLocalityConfig.childConfig);
     assertThat(childProvider.getPolicyName()).isEqualTo("least_request_experimental");
@@ -555,8 +562,11 @@ public class ClusterResolverLoadBalancerTest {
     verify(helper, never()).updateBalancingState(eq(ConnectivityState.TRANSIENT_FAILURE), any());
     assertThat(childBalancers).hasSize(1);
     FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
-    assertThat(childBalancer.name).isEqualTo(PRIORITY_POLICY_NAME);
-    PriorityLbConfig priorityLbConfig = (PriorityLbConfig) childBalancer.config;
+    assertThat(childBalancer.name).isEqualTo(CLUSTER_IMPL_POLICY_NAME);
+    ClusterImplConfig clusterImplConfig = (ClusterImplConfig) childBalancer.config;
+    assertClusterImplConfig(clusterImplConfig, CLUSTER, EDS_SERVICE_NAME, null, null,
+        null, Collections.emptyList(), PRIORITY_POLICY_NAME);
+    PriorityLbConfig priorityLbConfig = getPriorityLbConfig(clusterImplConfig);
     assertThat(priorityLbConfig.priorities)
         .containsExactly(priority1, priority2).inOrder();
 
@@ -564,13 +574,9 @@ public class ClusterResolverLoadBalancerTest {
     assertThat(priorityChildConfig1.ignoreReresolution).isTrue();
     assertThat(GracefulSwitchLoadBalancerAccessor.getChildProvider(priorityChildConfig1.childConfig)
         .getPolicyName())
-        .isEqualTo(CLUSTER_IMPL_POLICY_NAME);
-    ClusterImplConfig clusterImplConfig1 = (ClusterImplConfig)
-        GracefulSwitchLoadBalancerAccessor.getChildConfig(priorityChildConfig1.childConfig);
-    assertClusterImplConfig(clusterImplConfig1, CLUSTER, EDS_SERVICE_NAME, null, null,
-        null, Collections.emptyList(), WRR_LOCALITY_POLICY_NAME);
+        .isEqualTo(WRR_LOCALITY_POLICY_NAME);
     WrrLocalityConfig wrrLocalityConfig1 = (WrrLocalityConfig)
-        GracefulSwitchLoadBalancerAccessor.getChildConfig(clusterImplConfig1.childConfig);
+        GracefulSwitchLoadBalancerAccessor.getChildConfig(priorityChildConfig1.childConfig);
     LoadBalancerProvider childProvider1 =
         GracefulSwitchLoadBalancerAccessor.getChildProvider(wrrLocalityConfig1.childConfig);
     assertThat(childProvider1.getPolicyName()).isEqualTo("round_robin");
@@ -579,19 +585,15 @@ public class ClusterResolverLoadBalancerTest {
     assertThat(priorityChildConfig2.ignoreReresolution).isTrue();
     assertThat(GracefulSwitchLoadBalancerAccessor.getChildProvider(priorityChildConfig2.childConfig)
         .getPolicyName())
-        .isEqualTo(CLUSTER_IMPL_POLICY_NAME);
-    ClusterImplConfig clusterImplConfig2 = (ClusterImplConfig)
-        GracefulSwitchLoadBalancerAccessor.getChildConfig(priorityChildConfig2.childConfig);
-    assertClusterImplConfig(clusterImplConfig2, CLUSTER, EDS_SERVICE_NAME, null, null,
-        null, Collections.emptyList(), WRR_LOCALITY_POLICY_NAME);
+        .isEqualTo(WRR_LOCALITY_POLICY_NAME);
     WrrLocalityConfig wrrLocalityConfig2 = (WrrLocalityConfig)
-        GracefulSwitchLoadBalancerAccessor.getChildConfig(clusterImplConfig1.childConfig);
+        GracefulSwitchLoadBalancerAccessor.getChildConfig(priorityChildConfig2.childConfig);
     LoadBalancerProvider childProvider2 =
         GracefulSwitchLoadBalancerAccessor.getChildProvider(wrrLocalityConfig2.childConfig);
     assertThat(childProvider2.getPolicyName()).isEqualTo("round_robin");
 
     WrrLocalityConfig wrrLocalityConfig3 = (WrrLocalityConfig)
-        GracefulSwitchLoadBalancerAccessor.getChildConfig(clusterImplConfig1.childConfig);
+        GracefulSwitchLoadBalancerAccessor.getChildConfig(priorityChildConfig1.childConfig);
     LoadBalancerProvider childProvider3 =
         GracefulSwitchLoadBalancerAccessor.getChildProvider(wrrLocalityConfig3.childConfig);
     assertThat(childProvider3.getPolicyName()).isEqualTo("round_robin");
@@ -634,8 +636,9 @@ public class ClusterResolverLoadBalancerTest {
     verify(helper, never()).updateBalancingState(eq(ConnectivityState.TRANSIENT_FAILURE), any());
     assertThat(childBalancers).hasSize(1);
     FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
-    assertThat(childBalancer.name).isEqualTo(PRIORITY_POLICY_NAME);
-    PriorityLbConfig priorityLbConfig = (PriorityLbConfig) childBalancer.config;
+    assertThat(childBalancer.name).isEqualTo(CLUSTER_IMPL_POLICY_NAME);
+    PriorityLbConfig priorityLbConfig =
+        getPriorityLbConfig((ClusterImplConfig) childBalancer.config);
     assertThat(priorityLbConfig.priorities).isEqualTo(want);
   }
 
@@ -748,7 +751,8 @@ public class ClusterResolverLoadBalancerTest {
     startXdsDepManager();
     assertThat(childBalancers).hasSize(1);  // child LB policy created
     FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
-    assertThat(((PriorityLbConfig) childBalancer.config).priorities).hasSize(1);
+    assertThat(childBalancer.name).isEqualTo(CLUSTER_IMPL_POLICY_NAME);
+    assertThat(getPriorityLbConfig((ClusterImplConfig) childBalancer.config).priorities).hasSize(1);
     assertThat(childBalancer.addresses).hasSize(1);
     assertAddressesEqual(
         Arrays.asList(newInetSocketAddressEag("127.0.0.1", 8000)),
@@ -868,7 +872,9 @@ public class ClusterResolverLoadBalancerTest {
     verify(helper, never()).updateBalancingState(eq(ConnectivityState.TRANSIENT_FAILURE), any());
     String priority2 = CLUSTER + "[child2]";
     FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
-    assertThat(((PriorityLbConfig) childBalancer.config).priorities).containsExactly(priority2);
+    assertThat(childBalancer.name).isEqualTo(CLUSTER_IMPL_POLICY_NAME);
+    assertThat(getPriorityLbConfig((ClusterImplConfig) childBalancer.config).priorities)
+        .containsExactly(priority2);
   }
 
   @Test
@@ -966,18 +972,17 @@ public class ClusterResolverLoadBalancerTest {
     verify(helper, never()).updateBalancingState(eq(ConnectivityState.TRANSIENT_FAILURE), any());
     assertThat(childBalancers).hasSize(1);
     FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
-    assertThat(childBalancer.name).isEqualTo(PRIORITY_POLICY_NAME);
-    PriorityLbConfig priorityLbConfig = (PriorityLbConfig) childBalancer.config;
+    assertThat(childBalancer.name).isEqualTo(CLUSTER_IMPL_POLICY_NAME);
+    ClusterImplConfig clusterImplConfig = (ClusterImplConfig) childBalancer.config;
+    assertClusterImplConfig(clusterImplConfig, CLUSTER, null, null, null, null,
+        Collections.<DropOverload>emptyList(), PRIORITY_POLICY_NAME);
+    PriorityLbConfig priorityLbConfig = getPriorityLbConfig(clusterImplConfig);
     String priority = Iterables.getOnlyElement(priorityLbConfig.priorities);
     PriorityChildConfig priorityChildConfig = priorityLbConfig.childConfigs.get(priority);
     assertThat(priorityChildConfig.ignoreReresolution).isFalse();
     assertThat(GracefulSwitchLoadBalancerAccessor.getChildProvider(priorityChildConfig.childConfig)
         .getPolicyName())
-        .isEqualTo(CLUSTER_IMPL_POLICY_NAME);
-    ClusterImplConfig clusterImplConfig = (ClusterImplConfig)
-        GracefulSwitchLoadBalancerAccessor.getChildConfig(priorityChildConfig.childConfig);
-    assertClusterImplConfig(clusterImplConfig, CLUSTER, null, null, null, null,
-        Collections.<DropOverload>emptyList(), "wrr_locality_experimental");
+        .isEqualTo(WRR_LOCALITY_POLICY_NAME);
     assertThat(clusterImplConfig.backendMetricPropagation).isEqualTo(backendMetricPropagation);
     LoadStatsManager2.isEnabledOrcaLrsPropagation = originalVal;
     assertAddressesEqual(
@@ -1021,14 +1026,15 @@ public class ClusterResolverLoadBalancerTest {
     verify(helper, never()).updateBalancingState(eq(ConnectivityState.TRANSIENT_FAILURE), any());
     assertThat(childBalancers).hasSize(1);
     FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
-    assertThat(childBalancer.name).isEqualTo(PRIORITY_POLICY_NAME);
-    PriorityLbConfig priorityLbConfig = (PriorityLbConfig) childBalancer.config;
-    PriorityChildConfig priorityChildConfig =
-        Iterables.getOnlyElement(priorityLbConfig.childConfigs.values());
+    assertThat(childBalancer.name).isEqualTo("outlier_detection_experimental");
     OutlierDetectionLoadBalancerConfig outlier = (OutlierDetectionLoadBalancerConfig)
-        GracefulSwitchLoadBalancerAccessor.getChildConfig(priorityChildConfig.childConfig);
+        childBalancer.config;
     assertThat(outlier.successRateEjection).isNull();
     assertThat(outlier.failurePercentageEjection).isNull();
+    ClusterImplConfig clusterImplConfig = getClusterImplConfig(outlier.childConfig);
+    assertClusterImplConfig(clusterImplConfig, CLUSTER, EDS_SERVICE_NAME, null, null,
+        null, Collections.emptyList(), PRIORITY_POLICY_NAME);
+    getPriorityLbConfig(clusterImplConfig);
   }
 
   @Test
@@ -1056,12 +1062,9 @@ public class ClusterResolverLoadBalancerTest {
     verify(helper, never()).updateBalancingState(eq(ConnectivityState.TRANSIENT_FAILURE), any());
     assertThat(childBalancers).hasSize(1);
     FakeLoadBalancer childBalancer = Iterables.getOnlyElement(childBalancers);
-    assertThat(childBalancer.name).isEqualTo(PRIORITY_POLICY_NAME);
-    PriorityLbConfig priorityLbConfig = (PriorityLbConfig) childBalancer.config;
-    PriorityChildConfig priorityChildConfig =
-        Iterables.getOnlyElement(priorityLbConfig.childConfigs.values());
+    assertThat(childBalancer.name).isEqualTo("outlier_detection_experimental");
     OutlierDetectionLoadBalancerConfig outlier = (OutlierDetectionLoadBalancerConfig)
-        GracefulSwitchLoadBalancerAccessor.getChildConfig(priorityChildConfig.childConfig);
+        childBalancer.config;
     assertThat(outlier.intervalNanos).isEqualTo(101);
     assertThat(outlier.baseEjectionTimeNanos).isEqualTo(102);
     assertThat(outlier.maxEjectionTimeNanos).isEqualTo(103);
@@ -1074,10 +1077,14 @@ public class ClusterResolverLoadBalancerTest {
     assertThat(outlier.failurePercentageEjection.enforcementPercentage).isEqualTo(83);
     assertThat(outlier.failurePercentageEjection.minimumHosts).isEqualTo(111);
     assertThat(outlier.failurePercentageEjection.requestVolume).isEqualTo(112);
-    assertClusterImplConfig(
-        (ClusterImplConfig) GracefulSwitchLoadBalancerAccessor.getChildConfig(outlier.childConfig),
-        CLUSTER, EDS_SERVICE_NAME, null, null, null, Collections.emptyList(),
-        "wrr_locality_experimental");
+    ClusterImplConfig clusterImplConfig = getClusterImplConfig(outlier.childConfig);
+    assertClusterImplConfig(clusterImplConfig, CLUSTER, EDS_SERVICE_NAME, null, null,
+        null, Collections.emptyList(), PRIORITY_POLICY_NAME);
+    PriorityLbConfig priorityLbConfig = getPriorityLbConfig(clusterImplConfig);
+    PriorityChildConfig priorityChildConfig =
+        Iterables.getOnlyElement(priorityLbConfig.childConfigs.values());
+    assertThat(GracefulSwitchLoadBalancerAccessor.getChildProvider(priorityChildConfig.childConfig)
+        .getPolicyName()).isEqualTo(WRR_LOCALITY_POLICY_NAME);
   }
 
   private void startXdsDepManager() {
@@ -1130,6 +1137,19 @@ public class ClusterResolverLoadBalancerTest {
     if (actualStatus.isOk()) {
       assertThat(result.getSubchannel()).isSameInstanceAs(expectedSubchannel);
     }
+  }
+
+  private static ClusterImplConfig getClusterImplConfig(Object childConfig) {
+    assertThat(GracefulSwitchLoadBalancerAccessor.getChildProvider(childConfig).getPolicyName())
+        .isEqualTo(CLUSTER_IMPL_POLICY_NAME);
+    return (ClusterImplConfig) GracefulSwitchLoadBalancerAccessor.getChildConfig(childConfig);
+  }
+
+  private static PriorityLbConfig getPriorityLbConfig(ClusterImplConfig clusterImplConfig) {
+    Object childConfig = clusterImplConfig.childConfig;
+    assertThat(GracefulSwitchLoadBalancerAccessor.getChildProvider(childConfig).getPolicyName())
+        .isEqualTo(PRIORITY_POLICY_NAME);
+    return (PriorityLbConfig) GracefulSwitchLoadBalancerAccessor.getChildConfig(childConfig);
   }
 
   private static void assertClusterImplConfig(ClusterImplConfig config, String cluster,
