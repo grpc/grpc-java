@@ -931,7 +931,7 @@ public class NettyClientTransportTest {
           GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE, null /* user agent */, true /* keep alive */,
           TimeUnit.MILLISECONDS.toNanos(keepAliveTimeMillis),
           TimeUnit.MILLISECONDS.toNanos(keepAliveTimeoutMillis),
-          new ReflectiveChannelFactory<>(Utils.DEFAULT_CLIENT_CHANNEL_TYPE), epollGroup);
+          Utils.DEFAULT_CLIENT_CHANNEL_FACTORY, epollGroup);
 
       callMeMaybe(transport.start(clientTransportListener));
 
@@ -941,7 +941,7 @@ public class NettyClientTransportTest {
       assertThat((double) transport.channel().config().getOption(tcpUserTimeoutOption))
           .isWithin(5.0).of((double) keepAliveTimeoutMillis);
     } finally {
-      epollGroup.shutdownGracefully();
+      Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP.close(epollGroup);
     }
   }
 
@@ -957,7 +957,7 @@ public class NettyClientTransportTest {
       NettyClientTransport transport = newTransport(newNegotiator(), DEFAULT_MAX_MESSAGE_SIZE,
           GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE, null /* user agent */, false /* keep alive */,
           keepAliveTimeNanos, keepAliveTimeNanos,
-          new ReflectiveChannelFactory<>(Utils.DEFAULT_CLIENT_CHANNEL_TYPE), epollGroup);
+          Utils.DEFAULT_CLIENT_CHANNEL_FACTORY, epollGroup);
 
       callMeMaybe(transport.start(clientTransportListener));
 
@@ -966,7 +966,7 @@ public class NettyClientTransportTest {
       // default TCP_USER_TIMEOUT=0 (use the system default)
       assertThat(transport.channel().config().getOption(tcpUserTimeoutOption)).isEqualTo(0);
     } finally {
-      epollGroup.shutdownGracefully();
+      Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP.close(epollGroup);
     }
   }
 

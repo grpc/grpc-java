@@ -27,12 +27,14 @@ import static java.nio.charset.StandardCharsets.US_ASCII;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Supplier;
 import com.google.errorprone.annotations.CheckReturnValue;
 import io.grpc.InternalChannelz;
 import io.grpc.InternalMetadata;
 import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.internal.GrpcUtil;
+import io.grpc.internal.SharedResourceHolder;
 import io.grpc.internal.SharedResourceHolder.Resource;
 import io.grpc.internal.TransportTracer;
 import io.grpc.netty.GrpcHttp2HeadersUtils.GrpcHttp2InboundHeaders;
@@ -94,8 +96,6 @@ class Utils {
   private static final int HEADER_ENTRY_OVERHEAD = 32;
   private static final byte[] binaryHeaderSuffixBytes =
       Metadata.BINARY_HEADER_SUFFIX.getBytes(US_ASCII);
-  public static final Resource<EventLoopGroup> DEFAULT_BOSS_EVENT_LOOP_GROUP;
-  public static final Resource<EventLoopGroup> DEFAULT_WORKER_EVENT_LOOP_GROUP;
 
   // This class is initialized on first use, thus provides delayed allocator creation.
   private static final class ByteBufAllocatorPreferDirectHolder {
@@ -107,32 +107,48 @@ class Utils {
     private static final ByteBufAllocator allocator = createByteBufAllocator(false);
   }
 
-  public static final ChannelFactory<? extends ServerChannel> DEFAULT_SERVER_CHANNEL_FACTORY;
-  public static final Class<? extends Channel> DEFAULT_CLIENT_CHANNEL_TYPE;
-  public static final Class<? extends Channel> EPOLL_DOMAIN_CLIENT_CHANNEL_TYPE;
+  // These delegate to EpollHolder, so that builders can hold the defaults without checking Epoll.
+  public static final Resource<EventLoopGroup> DEFAULT_BOSS_EVENT_LOOP_GROUP =
+      new DeferredResource<>(() -> EpollHolder.DEFAULT_BOSS_EVENT_LOOP_GROUP);
+  public static final Resource<EventLoopGroup> DEFAULT_WORKER_EVENT_LOOP_GROUP =
+      new DeferredResource<>(() -> EpollHolder.DEFAULT_WORKER_EVENT_LOOP_GROUP);
+  public static final ChannelFactory<? extends ServerChannel> DEFAULT_SERVER_CHANNEL_FACTORY =
+      new DeferredChannelFactory<>(() -> EpollHolder.DEFAULT_SERVER_CHANNEL_FACTORY);
+  public static final ChannelFactory<? extends Channel> DEFAULT_CLIENT_CHANNEL_FACTORY =
+      new DeferredChannelFactory<>(() -> EpollHolder.DEFAULT_CLIENT_CHANNEL_FACTORY);
 
-  @Nullable
-  private static final Constructor<? extends EventLoopGroup> EPOLL_EVENT_LOOP_GROUP_CONSTRUCTOR;
+  // This class is initialized on first use, thus delays checking Epoll, which loads its native
+  // library, until a default transport is used.
+  private static final class EpollHolder {
+    private static final ChannelFactory<? extends ServerChannel> DEFAULT_SERVER_CHANNEL_FACTORY;
+    private static final ChannelFactory<? extends Channel> DEFAULT_CLIENT_CHANNEL_FACTORY;
+    private static final Class<? extends Channel> EPOLL_DOMAIN_CLIENT_CHANNEL_TYPE;
+    private static final Resource<EventLoopGroup> DEFAULT_BOSS_EVENT_LOOP_GROUP;
+    private static final Resource<EventLoopGroup> DEFAULT_WORKER_EVENT_LOOP_GROUP;
 
-  static {
-    // Decide default channel types and EventLoopGroup based on Epoll availability
-    if (isEpollAvailable()) {
-      DEFAULT_CLIENT_CHANNEL_TYPE = epollChannelType();
-      EPOLL_DOMAIN_CLIENT_CHANNEL_TYPE = epollDomainSocketChannelType();
-      DEFAULT_SERVER_CHANNEL_FACTORY = new ReflectiveChannelFactory<>(epollServerChannelType());
-      EPOLL_EVENT_LOOP_GROUP_CONSTRUCTOR = epollEventLoopGroupConstructor();
-      DEFAULT_BOSS_EVENT_LOOP_GROUP = new DefaultEventLoopGroupResource(
-          1, "grpc-default-boss-ELG", EventLoopGroupType.EPOLL);
-      DEFAULT_WORKER_EVENT_LOOP_GROUP = new DefaultEventLoopGroupResource(
-          0, "grpc-default-worker-ELG", EventLoopGroupType.EPOLL);
-    } else {
-      logger.log(Level.FINE, "Epoll is not available, using Nio.", getEpollUnavailabilityCause());
-      DEFAULT_SERVER_CHANNEL_FACTORY = nioServerChannelFactory();
-      DEFAULT_CLIENT_CHANNEL_TYPE = NioSocketChannel.class;
-      EPOLL_DOMAIN_CLIENT_CHANNEL_TYPE = null;
-      DEFAULT_BOSS_EVENT_LOOP_GROUP = NIO_BOSS_EVENT_LOOP_GROUP;
-      DEFAULT_WORKER_EVENT_LOOP_GROUP = NIO_WORKER_EVENT_LOOP_GROUP;
-      EPOLL_EVENT_LOOP_GROUP_CONSTRUCTOR = null;
+    @Nullable
+    private static final Constructor<? extends EventLoopGroup> EPOLL_EVENT_LOOP_GROUP_CONSTRUCTOR;
+
+    static {
+      // Decide default channel types and EventLoopGroup based on Epoll availability
+      if (isEpollAvailable()) {
+        DEFAULT_CLIENT_CHANNEL_FACTORY = new ReflectiveChannelFactory<>(epollChannelType());
+        EPOLL_DOMAIN_CLIENT_CHANNEL_TYPE = epollDomainSocketChannelType();
+        DEFAULT_SERVER_CHANNEL_FACTORY = new ReflectiveChannelFactory<>(epollServerChannelType());
+        EPOLL_EVENT_LOOP_GROUP_CONSTRUCTOR = epollEventLoopGroupConstructor();
+        DEFAULT_BOSS_EVENT_LOOP_GROUP = new DefaultEventLoopGroupResource(
+            1, "grpc-default-boss-ELG", EventLoopGroupType.EPOLL);
+        DEFAULT_WORKER_EVENT_LOOP_GROUP = new DefaultEventLoopGroupResource(
+            0, "grpc-default-worker-ELG", EventLoopGroupType.EPOLL);
+      } else {
+        logger.log(Level.FINE, "Epoll is not available, using Nio.", getEpollUnavailabilityCause());
+        DEFAULT_SERVER_CHANNEL_FACTORY = nioServerChannelFactory();
+        DEFAULT_CLIENT_CHANNEL_FACTORY = new ReflectiveChannelFactory<>(NioSocketChannel.class);
+        EPOLL_DOMAIN_CLIENT_CHANNEL_TYPE = null;
+        DEFAULT_BOSS_EVENT_LOOP_GROUP = NIO_BOSS_EVENT_LOOP_GROUP;
+        DEFAULT_WORKER_EVENT_LOOP_GROUP = NIO_WORKER_EVENT_LOOP_GROUP;
+        EPOLL_EVENT_LOOP_GROUP_CONSTRUCTOR = null;
+      }
     }
   }
 
@@ -378,6 +394,11 @@ class Utils {
     }
   }
 
+  @Nullable
+  static Class<? extends Channel> getEpollDomainClientChannelType() {
+    return EpollHolder.EPOLL_DOMAIN_CLIENT_CHANNEL_TYPE;
+  }
+
   private static Throwable getEpollUnavailabilityCause() {
     try {
       return (Throwable)
@@ -441,10 +462,10 @@ class Utils {
   private static EventLoopGroup createEpollEventLoopGroup(
       int parallelism,
       ThreadFactory threadFactory) {
-    checkState(EPOLL_EVENT_LOOP_GROUP_CONSTRUCTOR != null, "Epoll is not available");
+    checkState(EpollHolder.EPOLL_EVENT_LOOP_GROUP_CONSTRUCTOR != null, "Epoll is not available");
 
     try {
-      return EPOLL_EVENT_LOOP_GROUP_CONSTRUCTOR
+      return EpollHolder.EPOLL_EVENT_LOOP_GROUP_CONSTRUCTOR
           .newInstance(parallelism, threadFactory);
     } catch (Exception e) {
       throw new RuntimeException("Cannot create Epoll EventLoopGroup", e);
@@ -531,6 +552,50 @@ class Utils {
     @Override
     public String toString() {
       return name;
+    }
+  }
+
+  // Gets the instance through SharedResourceHolder, as this is a different key than the delegate,
+  // so that without Epoll the defaults keep sharing the NIO event loop groups.
+  private static final class DeferredResource<T> implements Resource<T> {
+    private final Supplier<Resource<T>> resource;
+
+    DeferredResource(Supplier<Resource<T>> resource) {
+      this.resource = resource;
+    }
+
+    @Override
+    public T create() {
+      return SharedResourceHolder.get(resource.get());
+    }
+
+    @Override
+    public void close(T instance) {
+      SharedResourceHolder.release(resource.get(), instance);
+    }
+
+    @Override
+    public String toString() {
+      return resource.get().toString();
+    }
+  }
+
+  private static final class DeferredChannelFactory<T extends Channel>
+      implements ChannelFactory<T> {
+    private final Supplier<ChannelFactory<? extends T>> channelFactory;
+
+    DeferredChannelFactory(Supplier<ChannelFactory<? extends T>> channelFactory) {
+      this.channelFactory = channelFactory;
+    }
+
+    @Override
+    public T newChannel() {
+      return channelFactory.get().newChannel();
+    }
+
+    @Override
+    public String toString() {
+      return channelFactory.get().toString();
     }
   }
 

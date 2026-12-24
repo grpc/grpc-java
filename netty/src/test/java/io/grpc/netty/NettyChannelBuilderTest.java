@@ -23,26 +23,39 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 
+import io.grpc.CallOptions;
 import io.grpc.ChannelCredentials;
 import io.grpc.InsecureChannelCredentials;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
+import io.grpc.Server;
+import io.grpc.StaticTestingClassLoader;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.internal.ClientTransportFactory;
 import io.grpc.internal.ClientTransportFactory.SwapChannelCredentialsResult;
 import io.grpc.netty.NettyTestUtil.TrackingObjectPoolForTest;
 import io.grpc.netty.ProtocolNegotiators.PlaintextProtocolNegotiatorClientFactory;
+import io.grpc.stub.ClientCalls;
+import io.grpc.testing.TestMethodDescriptors;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFactory;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.local.LocalAddress;
 import io.netty.channel.local.LocalChannel;
+import io.netty.channel.local.LocalIoHandler;
+import io.netty.channel.local.LocalServerChannel;
 import io.netty.handler.ssl.SslContext;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.Arrays;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import javax.net.ssl.SSLException;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -381,6 +394,62 @@ public class NettyChannelBuilderTest {
     InternalNettyChannelBuilder.useNioTransport(builder);
 
     builder.assertEventLoopAndChannelType();
+  }
+
+  @Test
+  public void explicitTransport_doesNotCheckEpoll() throws Exception {
+    Set<String> requestedEpollClasses = ConcurrentHashMap.newKeySet();
+    ClassLoader recordingLoader = new ClassLoader(getClass().getClassLoader()) {
+      @Override
+      protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        if (name.startsWith("io.netty.channel.epoll.")) {
+          requestedEpollClasses.add(name);
+        }
+        return super.loadClass(name, resolve);
+      }
+    };
+    // Classes defined by this loader look up the classes they use through recordingLoader
+    ClassLoader classLoader = new StaticTestingClassLoader(
+        recordingLoader, Pattern.compile("io\\.grpc\\.netty\\.[^.]+"));
+    Class<?> callable = classLoader.loadClass(ExplicitTransportCall.class.getName());
+    ((Callable<?>) callable.getDeclaredConstructor().newInstance()).call();
+
+    // TcpMetrics still refers to epoll classes that do not load the native library, so an empty set
+    // would mean the recorder saw nothing
+    assertThat(requestedEpollClasses).isNotEmpty();
+    // Epoll's static initializer loads its native library
+    assertThat(requestedEpollClasses).doesNotContain("io.netty.channel.epoll.Epoll");
+  }
+
+  // UsedReflectively
+  public static final class ExplicitTransportCall implements Callable<Void> {
+    @Override
+    public Void call() throws Exception {
+      EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+      LocalAddress address = new LocalAddress("explicitTransport_doesNotCheckEpoll");
+      Server server = NettyServerBuilder.forAddress(address)
+          .channelType(LocalServerChannel.class)
+          .bossEventLoopGroup(group)
+          .workerEventLoopGroup(group)
+          .build()
+          .start();
+      ManagedChannel channel = NettyChannelBuilder.forAddress(address)
+          .channelType(LocalChannel.class, LocalAddress.class)
+          .eventLoopGroup(group)
+          .usePlaintext()
+          .build();
+      try {
+        StatusRuntimeException e = assertThrows(StatusRuntimeException.class,
+            () -> ClientCalls.blockingUnaryCall(
+                channel, TestMethodDescriptors.voidMethod(), CallOptions.DEFAULT, null));
+        assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.UNIMPLEMENTED);
+      } finally {
+        channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        group.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+      }
+      return null;
+    }
   }
 
   @Test
