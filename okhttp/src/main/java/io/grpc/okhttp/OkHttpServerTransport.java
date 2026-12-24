@@ -263,8 +263,8 @@ final class OkHttpServerTransport implements ServerTransport,
             TimeUnit.NANOSECONDS);
       }
 
-      transportExecutor.execute(new FrameHandler(
-          variant.newReader(Okio.buffer(Okio.source(socket)), false)));
+      transportExecutor.execute(new FrameHandler(variant.newReader(
+          Okio.buffer(Okio.source(socket)), false, config.maxInboundMetadataSize)));
     } catch (Error | IOException | RuntimeException ex) {
       synchronized (lock) {
         if (!handshakeShutdown) {

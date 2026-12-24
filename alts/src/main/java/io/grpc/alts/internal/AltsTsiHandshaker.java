@@ -67,6 +67,11 @@ public final class AltsTsiHandshaker implements TsiHandshaker {
     handshaker.setDeadline(deadline);
   }
 
+  @Override
+  public boolean expectsPeerInitiation() {
+    return !isClient;
+  }
+
   /**
    * Process the bytes received from the peer.
    *

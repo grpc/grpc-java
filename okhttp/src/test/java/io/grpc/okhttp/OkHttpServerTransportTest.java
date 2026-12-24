@@ -99,6 +99,9 @@ public class OkHttpServerTransportTest {
   private static final byte FLAG_PADDED = 0x8;
   private static final byte FLAG_END_STREAM = 0x1;
   private static final byte TYPE_DATA = 0x0;
+  private static final byte TYPE_HEADERS = 0x1;
+  private static final byte TYPE_CONTINUATION = 0x9;
+  private static final byte FLAG_END_HEADERS = 0x4;
   private MockServerTransportListener mockTransportListener = new MockServerTransportListener();
   private ServerTransportListener transportListener
       = mock(ServerTransportListener.class, delegatesTo(mockTransportListener));
@@ -538,6 +541,71 @@ public class OkHttpServerTransportTest {
         1, 431, Status.Code.RESOURCE_EXHAUSTED, "Request metadata larger than 8192: 10953");
 
     shutdownAndTerminate(/*lastStreamId=*/ 1);
+  }
+
+  @Test
+  public void headerBlockLimit_failsWith431ThenGoAway() throws Exception {
+    initTransport();
+    handshake();
+
+    // 312 + (32 + 9 + 16031) = 8192 + 8192; send twice to verify decoded size resets per block.
+    clientFrameWriter.headers(1, requestHeadersWithValue(16031));
+    clientFrameWriter.headers(3, requestHeadersWithValue(16031));
+    clientFrameWriter.flush();
+    verifyHttpError(
+        1, 431, Status.Code.RESOURCE_EXHAUSTED, "Request metadata larger than 8192: 16384");
+    verifyHttpError(
+        3, 431, Status.Code.RESOURCE_EXHAUSTED, "Request metadata larger than 8192: 16384");
+
+    clientFrameWriter.headers(5, requestHeadersWithValue(16032));
+    clientFrameWriter.flush();
+    verifyFrameDecoderGoAway(/*lastStreamId=*/ 3);
+  }
+
+  @Test
+  public void smallMaxInboundMetadataSize_failsWith431ThenGoAway() throws Exception {
+    serverBuilder.maxInboundMetadataSize(1);
+    initTransport();
+    handshake();
+
+    // 312 + (32 + 9 + 7840) = 1 + 8192
+    clientFrameWriter.headers(1, requestHeadersWithValue(7840));
+    clientFrameWriter.flush();
+    verifyHttpError(
+        1, 431, Status.Code.RESOURCE_EXHAUSTED, "Request metadata larger than 1: 8193");
+
+    clientFrameWriter.headers(3, requestHeadersWithValue(7841));
+    clientFrameWriter.flush();
+    verifyFrameDecoderGoAway(/*lastStreamId=*/ 1);
+  }
+
+  @Test
+  public void largeMaxInboundMetadataSize_acceptsLargeHeaders() throws Exception {
+    serverBuilder.maxInboundMetadataSize(Integer.MAX_VALUE - 1);
+    initTransport();
+    handshake();
+
+    // Sent as HEADERS and CONTINUATION frames.
+    clientFrameWriter.headers(1, requestHeadersWithValue(20000));
+    clientFrameWriter.flush();
+
+    verify(transportListener, timeout(TIME_OUT_MS))
+        .streamCreated(any(ServerStream.class), eq("com.example/SimpleService.doit"),
+            any(Metadata.class));
+  }
+
+  @Test
+  public void continuationExceedsHeaderBlockLimit_failsWithGoAway() throws Exception {
+    initTransport();
+    handshake();
+
+    // Dynamic table size updates (0x20) produce no headers.
+    writeFrameHeader(8192, TYPE_HEADERS, FLAG_NONE, 1);
+    clientWriterSink.write(repeatedBytes(0x20, 8192));
+    writeFrameHeader(8193, TYPE_CONTINUATION, FLAG_END_HEADERS, 1);
+    clientWriterSink.flush();
+
+    verifyFrameDecoderGoAway(/*lastStreamId=*/ 0);
   }
 
   @Test
@@ -1441,6 +1509,52 @@ public class OkHttpServerTransportTest {
     sink.writeByte((length >>> 16 ) & 0xff);
     sink.writeByte((length >>> 8 ) & 0xff);
     sink.writeByte(length & 0xff);
+  }
+
+  private void writeFrameHeader(int length, byte type, byte flags, int streamId)
+      throws IOException {
+    writeLength(clientWriterSink, length);
+    clientWriterSink.writeByte(type);
+    clientWriterSink.writeByte(flags);
+    clientWriterSink.writeInt(streamId);
+  }
+
+  private static byte[] repeatedBytes(int value, int count) {
+    byte[] bytes = new byte[count];
+    Arrays.fill(bytes, (byte) value);
+    return bytes;
+  }
+
+  private static String repeatedAscii(char value, int count) {
+    char[] chars = new char[count];
+    Arrays.fill(chars, value);
+    return new String(chars);
+  }
+
+  private static List<Header> requestHeaders() {
+    // Header list size is 312 octets.
+    return Arrays.asList(
+        HTTP_SCHEME_HEADER,
+        METHOD_HEADER,
+        new Header(Header.TARGET_AUTHORITY, "example.com:80"),
+        new Header(Header.TARGET_PATH, "/com.example/SimpleService.doit"),
+        CONTENT_TYPE_HEADER,
+        TE_HEADER);
+  }
+
+  /** Returns {@link #requestHeaders} plus a header of 32 + 9 + {@code valueLength} octets. */
+  private static List<Header> requestHeadersWithValue(int valueLength) {
+    List<Header> headers = new ArrayList<>(requestHeaders());
+    headers.add(new Header("too-large", repeatedAscii('a', valueLength)));
+    return headers;
+  }
+
+  private void verifyFrameDecoderGoAway(int lastStreamId) throws Exception {
+    assertThat(clientFrameReader.nextFrame(clientFramesRead)).isTrue();
+    verify(clientFramesRead).goAway(
+        lastStreamId, ErrorCode.INTERNAL_ERROR, ByteString.encodeUtf8("Error in frame decoder"));
+    assertThat(clientFrameReader.nextFrame(clientFramesRead)).isFalse();
+    verify(transportListener, timeout(TIME_OUT_MS)).transportTerminated();
   }
 
   private Metadata metadata(String... keysAndValues) {

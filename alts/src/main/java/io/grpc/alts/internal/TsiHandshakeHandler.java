@@ -22,6 +22,7 @@ import static io.grpc.alts.internal.AltsProtocolNegotiator.AUTH_CONTEXT_KEY;
 import static io.grpc.alts.internal.AltsProtocolNegotiator.TSI_PEER_KEY;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.grpc.Attributes;
 import io.grpc.ChannelLogger;
 import io.grpc.ChannelLogger.ChannelLogLevel;
@@ -34,6 +35,7 @@ import io.grpc.internal.GrpcAttributes;
 import io.grpc.netty.InternalProtocolNegotiationEvent;
 import io.grpc.netty.ProtocolNegotiationEvent;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler;
@@ -83,6 +85,11 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
   }
 
   private static final int HANDSHAKE_FRAME_SIZE = 1024;
+  // Generous upper bound: before our first reply a well-behaved peer sends only its first
+  // handshake message, far smaller than an ALTS frame (1 MiB + 4 per the whitepaper).
+  // TODO(lwge): Lower this cap once a tighter maximum ClientInit size is guaranteed.
+  @VisibleForTesting
+  static final int MAX_BYTES_BUFFERED_WHILE_QUEUED = 1024 * 1024 + 4;
 
   private final NettyTsiHandshaker handshaker;
   private final HandshakeValidator handshakeValidator;
@@ -107,8 +114,10 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
   }
 
   /**
-   * Constructs a TsHandshakeHandler. If a semaphore is provided, a permit from the semaphore is
-   * required to start the handshake and is returned when the handshake ends.
+   * Constructs a TsiHandshakeHandler. If a semaphore is provided, a permit from the semaphore is
+   * required to start the handshake and is returned when the handshake ends. When the handshaker
+   * expects peer initiation, permit acquisition is deferred until the first handshake byte arrives
+   * from the peer.
    */
   public TsiHandshakeHandler(
       ChannelHandler next, NettyTsiHandshaker handshaker, HandshakeValidator handshakeValidator,
@@ -130,6 +139,22 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
 
   @Override
   protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
+    if (!in.isReadable()) {
+      return;
+    }
+    if (!ensurePermit(ctx)) {
+      if (in.readableBytes() > MAX_BYTES_BUFFERED_WHILE_QUEUED) {
+        in.skipBytes(in.readableBytes());
+        negotiationLogger.log(
+            ChannelLogLevel.WARNING,
+            "ALTS handshake: too many bytes received while waiting for permit");
+        ctx.fireExceptionCaught(Status.RESOURCE_EXHAUSTED
+            .withDescription("ALTS handshake: too many bytes received while waiting for permit")
+            .asException());
+      }
+      return;
+    }
+
     // Process the data. If we need to send more data, do so now.
     if (handshaker.processBytesFromPeer(in) && handshaker.isInProgress()) {
       sendHandshake(ctx);
@@ -177,38 +202,67 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
               .asException());
         }
       }, ctx.executor());
-      ChannelFuture acquire = semaphoreAcquire(ctx);
-      if (acquire.isSuccess()) {
-        semaphoreAcquired = true;
+      if (!handshaker.expectsPeerInitiation() && ensurePermit(ctx)) {
         sendHandshake(ctx);
-      } else {
-        pendingAcquire = acquire;
-        acquire.addListener(new ChannelFutureListener() {
-          @Override public void operationComplete(ChannelFuture future) {
-            pendingAcquire = null;
-            if (future.isCancelled()) {
-              return;
-            }
-            if (!future.isSuccess()) {
-              ctx.fireExceptionCaught(future.cause());
-              return;
-            }
-            if (ctx.isRemoved()) {
-              semaphoreRelease();
-              return;
-            }
-            semaphoreAcquired = true;
-            try {
-              sendHandshake(ctx);
-            } catch (Exception ex) {
-              ctx.fireExceptionCaught(ex);
-            }
-            ctx.flush();
-          }
-        });
       }
     } else {
       super.userEventTriggered(ctx, evt);
+    }
+  }
+
+  private boolean ensurePermit(final ChannelHandlerContext ctx) {
+    if (semaphoreAcquired) {
+      return true;
+    }
+    if (pendingAcquire != null) {
+      return false;
+    }
+    ChannelFuture acquire = semaphoreAcquire(ctx);
+    if (acquire.isSuccess()) {
+      semaphoreAcquired = true;
+      return true;
+    }
+    pendingAcquire = acquire;
+    acquire.addListener(new ChannelFutureListener() {
+      @Override public void operationComplete(ChannelFuture future) {
+        pendingAcquire = null;
+        if (future.isCancelled()) {
+          return;
+        }
+        if (!future.isSuccess()) {
+          ctx.fireExceptionCaught(future.cause());
+          return;
+        }
+        if (ctx.isRemoved()) {
+          semaphoreRelease();
+          return;
+        }
+        resumeAfterPermitAcquired(ctx);
+      }
+    });
+    return false;
+  }
+
+  private void resumeAfterPermitAcquired(ChannelHandlerContext ctx) {
+    boolean expectsPeer = handshaker.expectsPeerInitiation();
+    if (expectsPeer && !internalBuffer().isReadable()) {
+      semaphoreRelease();
+      return;
+    }
+    semaphoreAcquired = true;
+    try {
+      if (!expectsPeer) {
+        sendHandshake(ctx);
+      }
+      if (!ctx.isRemoved() && internalBuffer().isReadable()) {
+        // Re-runs ByteToMessageDecoder's decode loop over the buffered bytes.
+        channelRead(ctx, Unpooled.EMPTY_BUFFER);
+      }
+    } catch (Exception ex) {
+      ctx.fireExceptionCaught(ex);
+    }
+    if (!ctx.isRemoved()) {
+      ctx.flush();
     }
   }
 
@@ -256,11 +310,14 @@ public final class TsiHandshakeHandler extends ByteToMessageDecoder {
     if (pendingAcquire != null) {
       semaphore.cancelAcquire(pendingAcquire);
     }
-    if (semaphoreAcquired) {
-      semaphoreRelease();
-      semaphoreAcquired = false;
+    try {
+      handshaker.close();
+    } finally {
+      if (semaphoreAcquired) {
+        semaphoreRelease();
+        semaphoreAcquired = false;
+      }
     }
-    handshaker.close();
   }
 
   private ChannelFuture semaphoreAcquire(ChannelHandlerContext ctx) {

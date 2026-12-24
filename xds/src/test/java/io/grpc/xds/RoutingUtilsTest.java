@@ -17,6 +17,7 @@
 package io.grpc.xds;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.mock;
 
 import com.google.common.collect.ImmutableMap;
@@ -107,6 +108,145 @@ public class RoutingUtilsTest {
         .isEqualTo(2);
     assertThat(RoutingUtils.findVirtualHostIndexForHostName(virtualHosts, "unmatched.example.com"))
         .isEqualTo(-1);
+  }
+
+  @Test
+  public void findVirtualHostForHostName_exactMatchBeatsAllWildcards() {
+    VirtualHost universal = createVirtualHost("universal", "*");
+    VirtualHost prefix = createVirtualHost("prefix", "a.googleapis.*");
+    VirtualHost suffix = createVirtualHost("suffix", "*.googleapis.com");
+    VirtualHost exact = createVirtualHost("exact", "a.googleapis.com");
+
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(universal, prefix, suffix, exact), "a.googleapis.com"))
+        .isEqualTo(exact);
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(universal, prefix, suffix, exact), "A.GOOGLEAPIS.COM"))
+        .isEqualTo(exact);
+  }
+
+  @Test
+  public void findVirtualHostForHostName_preferShorterSuffixOverLongerPrefix() {
+    VirtualHost prefix = createVirtualHost("prefix", "foo.bar.*");
+    VirtualHost suffix = createVirtualHost("suffix", "*.159");
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(prefix, suffix), "foo.bar.159"))
+        .isEqualTo(suffix);
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(suffix, prefix), "foo.bar.159"))
+        .isEqualTo(suffix);
+
+    VirtualHost longerPrefix = createVirtualHost("longer-prefix", "svc.example.*");
+    VirtualHost shorterSuffix = createVirtualHost("shorter-suffix", "*.com");
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(longerPrefix, shorterSuffix), "svc.example.com"))
+        .isEqualTo(shorterSuffix);
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(shorterSuffix, longerPrefix), "svc.example.com"))
+        .isEqualTo(shorterSuffix);
+  }
+
+  @Test
+  public void findVirtualHostForHostName_longerSuffixWins() {
+    VirtualHost shorter = createVirtualHost("shorter", "*.com");
+    VirtualHost longer = createVirtualHost("longer", "*.bar.com");
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(shorter, longer), "foo.bar.com"))
+        .isEqualTo(longer);
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(longer, shorter), "foo.bar.com"))
+        .isEqualTo(longer);
+
+    // Ensure a longer preceding prefix does not suppress length comparison among suffixes.
+    VirtualHost longerPrefix = createVirtualHost("longer-prefix", "foo.bar.*");
+    VirtualHost shortSuffix = createVirtualHost("short-suffix", "*9");
+    VirtualHost mediumSuffix = createVirtualHost("medium-suffix", "*.159");
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(longerPrefix, shortSuffix, mediumSuffix), "foo.bar.159"))
+        .isEqualTo(mediumSuffix);
+  }
+
+  @Test
+  public void findVirtualHostForHostName_longerPrefixWins() {
+    VirtualHost shorter = createVirtualHost("shorter", "foo.*");
+    VirtualHost longer = createVirtualHost("longer", "foo.bar.*");
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(shorter, longer), "foo.bar.com"))
+        .isEqualTo(longer);
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(longer, shorter), "foo.bar.com"))
+        .isEqualTo(longer);
+  }
+
+  @Test
+  public void findVirtualHostForHostName_preferPrefixOverUniversal() {
+    VirtualHost universal = createVirtualHost("universal", "*");
+    VirtualHost prefix = createVirtualHost("prefix", "f*");
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(universal, prefix), "foo.com"))
+        .isEqualTo(prefix);
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(prefix, universal), "foo.com"))
+        .isEqualTo(prefix);
+  }
+
+  @Test
+  public void findVirtualHostForHostName_duplicateDomainsKeepFirst() {
+    VirtualHost exact1 = createVirtualHost("exact-1", "a.googleapis.com");
+    VirtualHost exact2 = createVirtualHost("exact-2", "a.googleapis.com");
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(exact1, exact2), "a.googleapis.com"))
+        .isEqualTo(exact1);
+
+    VirtualHost suffix1 = createVirtualHost("suffix-1", "*.googleapis.com");
+    VirtualHost suffix2 = createVirtualHost("suffix-2", "*.googleapis.com");
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(suffix1, suffix2), "a.googleapis.com"))
+        .isEqualTo(suffix1);
+
+    VirtualHost prefix1 = createVirtualHost("prefix-1", "a.googleapis.*");
+    VirtualHost prefix2 = createVirtualHost("prefix-2", "a.googleapis.*");
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(prefix1, prefix2), "a.googleapis.com"))
+        .isEqualTo(prefix1);
+
+    VirtualHost universal1 = createVirtualHost("universal-1", "*");
+    VirtualHost universal2 = createVirtualHost("universal-2", "*");
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(universal1, universal2), "a.googleapis.com"))
+        .isEqualTo(universal1);
+  }
+
+  @Test
+  public void findVirtualHostForHostName_exactMatchExitsEarly() {
+    VirtualHost exactWithTrailingInvalid =
+        createVirtualHost("exact-1", "a.googleapis.com", ".invalid");
+    VirtualHost invalidHost = createVirtualHost("invalid", ".invalid");
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(exactWithTrailingInvalid, invalidHost), "a.googleapis.com"))
+        .isEqualTo(exactWithTrailingInvalid);
+
+    VirtualHost exact = createVirtualHost("exact-2", "a.googleapis.com");
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(exact, invalidHost), "a.googleapis.com"))
+        .isEqualTo(exact);
+
+    VirtualHost suffix = createVirtualHost("suffix", "*.googleapis.com");
+    assertThrows(IllegalArgumentException.class, () -> RoutingUtils.findVirtualHostForHostName(
+        Arrays.asList(suffix, invalidHost, exact), "a.googleapis.com"));
+  }
+
+  @Test
+  public void findVirtualHostForHostName_noMatchReturnsNull() {
+    VirtualHost vHost = createVirtualHost("v1", "b.googleapis.com", "*.example.com");
+    assertThat(RoutingUtils.findVirtualHostForHostName(
+        Collections.singletonList(vHost), "a.googleapis.com"))
+        .isNull();
+  }
+
+  private static VirtualHost createVirtualHost(String name, String... domains) {
+    return VirtualHost.create(
+        name, Arrays.asList(domains), Collections.emptyList(), ImmutableMap.of());
   }
 
   @Test

@@ -19,16 +19,19 @@ package io.grpc.okhttp.internal.framed;
 import static io.grpc.okhttp.internal.framed.Http2.FLAG_END_HEADERS;
 import static io.grpc.okhttp.internal.framed.Http2.FLAG_NONE;
 import static io.grpc.okhttp.internal.framed.Http2.FLAG_PADDED;
+import static io.grpc.okhttp.internal.framed.Http2.TYPE_CONTINUATION;
 import static io.grpc.okhttp.internal.framed.Http2.TYPE_DATA;
 import static io.grpc.okhttp.internal.framed.Http2.TYPE_HEADERS;
 import static io.grpc.okhttp.internal.framed.Http2.TYPE_SETTINGS;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
+import io.grpc.okhttp.internal.Protocol;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -36,6 +39,7 @@ import java.util.Collections;
 import java.util.List;
 import okio.Buffer;
 import okio.BufferedSink;
+import okio.BufferedSource;
 import okio.ByteString;
 import org.junit.Rule;
 import org.junit.Test;
@@ -289,6 +293,175 @@ public class Http2Test {
     }
   }
 
+  @Test
+  public void continuationExceedsHeaderBlockLimit_throws() throws IOException {
+    Buffer wire = new Buffer();
+    // Dynamic table size updates (0x20) produce no headers; 8192 + 8193 = 16385 > 16384.
+    writeFrameHeader(wire, 8192, TYPE_HEADERS, FLAG_NONE, 1);
+    wire.write(repeatedBytes(0x20, 8192));
+    writeFrameHeader(wire, 8193, TYPE_CONTINUATION, FLAG_END_HEADERS, 1);
+
+    FrameReader reader = new Http2().newReader(wire, false);
+    IOException ex = assertThrows(IOException.class, () -> reader.nextFrame(mockHandler));
+    assertEquals("Header block size exceeded max allowed size (16384)", ex.getMessage());
+  }
+
+  @Test
+  public void headerBlockAtExactWireLimit_succeeds() throws IOException {
+    Buffer wire = new Buffer();
+    // Two consecutive blocks each at 8192 + 8192 = 16384 wire octets exactly.
+    writeFrameHeader(wire, 8192, TYPE_HEADERS, FLAG_NONE, 1);
+    wire.write(repeatedBytes(0x20, 8192));
+    writeFrameHeader(wire, 8192, TYPE_CONTINUATION, FLAG_END_HEADERS, 1);
+    wire.write(repeatedBytes(0x20, 8191));
+    wire.writeByte(0x82); // :method: GET
+
+    writeFrameHeader(wire, 8192, TYPE_HEADERS, FLAG_NONE, 3);
+    wire.write(repeatedBytes(0x20, 8192));
+    writeFrameHeader(wire, 8192, TYPE_CONTINUATION, FLAG_END_HEADERS, 3);
+    wire.write(repeatedBytes(0x20, 8191));
+    wire.writeByte(0x83); // :method: POST
+
+    FrameReader reader = new Http2().newReader(wire, false);
+    assertTrue(reader.nextFrame(mockHandler));
+    assertTrue(reader.nextFrame(mockHandler));
+    verify(mockHandler).headers(
+        eq(false), eq(false), eq(1), eq(-1),
+        eq(Collections.singletonList(new Header(":method", "GET"))),
+        eq(HeadersMode.HTTP_20_HEADERS));
+    verify(mockHandler).headers(
+        eq(false), eq(false), eq(3), eq(-1),
+        eq(Collections.singletonList(new Header(":method", "POST"))),
+        eq(HeadersMode.HTTP_20_HEADERS));
+  }
+
+  @Test
+  public void continuationFrameTooLarge_throwsFrameSizeError() throws IOException {
+    Buffer wire = new Buffer();
+    writeFrameHeader(wire, 0, TYPE_HEADERS, FLAG_NONE, 1);
+    writeFrameHeader(wire, 16385, TYPE_CONTINUATION, FLAG_END_HEADERS, 1);
+
+    FrameReader reader = new Http2().newReader(wire, false, 16384);
+    IOException ex = assertThrows(IOException.class, () -> reader.nextFrame(mockHandler));
+    assertEquals("FRAME_SIZE_ERROR: 16385", ex.getMessage());
+  }
+
+  @Test
+  public void tooManySmallContinuationFrames_throwsEnhanceYourCalm() throws IOException {
+    Buffer wire = new Buffer();
+    writeFrameHeader(wire, 0, TYPE_HEADERS, FLAG_NONE, 1);
+    for (int i = 0; i < 16; i++) {
+      writeFrameHeader(wire, 0, TYPE_CONTINUATION, FLAG_NONE, 1);
+    }
+
+    FrameReader reader = new Http2().newReader(wire, false);
+    IOException ex = assertThrows(IOException.class, () -> reader.nextFrame(mockHandler));
+    assertEquals("ENHANCE_YOUR_CALM: too many small header block fragments", ex.getMessage());
+  }
+
+  @Test
+  public void continuationFramesWithinLimit_succeeds() throws IOException {
+    Buffer wire = new Buffer();
+    for (int streamId = 1; streamId <= 3; streamId += 2) {
+      // 16 small non-final fragments followed by the final fragment.
+      writeFrameHeader(wire, 0, TYPE_HEADERS, FLAG_NONE, streamId);
+      for (int i = 0; i < 15; i++) {
+        writeFrameHeader(wire, 0, TYPE_CONTINUATION, FLAG_NONE, streamId);
+      }
+      writeFrameHeader(wire, 1, TYPE_CONTINUATION, FLAG_END_HEADERS, streamId);
+      wire.writeByte(0x82); // :method: GET
+    }
+
+    FrameReader reader = new Http2().newReader(wire, false);
+    assertTrue(reader.nextFrame(mockHandler));
+    assertTrue(reader.nextFrame(mockHandler));
+    verify(mockHandler).headers(
+        eq(false), eq(false), eq(1), eq(-1),
+        eq(Collections.singletonList(new Header(":method", "GET"))),
+        eq(HeadersMode.HTTP_20_HEADERS));
+    verify(mockHandler).headers(
+        eq(false), eq(false), eq(3), eq(-1),
+        eq(Collections.singletonList(new Header(":method", "GET"))),
+        eq(HeadersMode.HTTP_20_HEADERS));
+  }
+
+  @Test
+  public void paddedHeaders_skipsPaddingBeforeNextFrame() throws IOException {
+    Buffer wire = new Buffer();
+    // Padded HEADERS frame: 1 byte pad length + 1 byte header block + 4 zero pad bytes.
+    writeFrameHeader(wire, 6, TYPE_HEADERS, (byte) (FLAG_PADDED | FLAG_END_HEADERS), 1);
+    wire.writeByte(4);
+    wire.writeByte(0x82); // :method: GET
+    wire.write(new byte[4]);
+
+    writeFrameHeader(wire, 1, TYPE_HEADERS, FLAG_END_HEADERS, 3);
+    wire.writeByte(0x83); // :method: POST
+
+    FrameReader reader = new Http2().newReader(wire, false);
+    assertTrue(reader.nextFrame(mockHandler));
+    assertTrue(reader.nextFrame(mockHandler));
+    verify(mockHandler).headers(
+        eq(false), eq(false), eq(1), eq(-1),
+        eq(Collections.singletonList(new Header(":method", "GET"))),
+        eq(HeadersMode.HTTP_20_HEADERS));
+    verify(mockHandler).headers(
+        eq(false), eq(false), eq(3), eq(-1),
+        eq(Collections.singletonList(new Header(":method", "POST"))),
+        eq(HeadersMode.HTTP_20_HEADERS));
+  }
+
+  @Test
+  public void newReader_maxIntDisablesHeaderBlockLimit() throws IOException {
+    Buffer wire = new Buffer();
+    // 16384 + 16384 = 32768 wire octets (> default 16384 limit) with max-size CONTINUATION.
+    writeFrameHeader(wire, 16384, TYPE_HEADERS, FLAG_NONE, 1);
+    wire.write(repeatedBytes(0x20, 16384));
+    writeFrameHeader(wire, 16384, TYPE_CONTINUATION, FLAG_END_HEADERS, 1);
+    wire.write(repeatedBytes(0x20, 16383));
+    wire.writeByte(0x82); // :method: GET
+
+    FrameReader reader = new Http2().newReader(wire, false, Integer.MAX_VALUE);
+    assertTrue(reader.nextFrame(mockHandler));
+    verify(mockHandler).headers(
+        eq(false), eq(false), eq(1), eq(-1),
+        eq(Collections.singletonList(new Header(":method", "GET"))),
+        eq(HeadersMode.HTTP_20_HEADERS));
+  }
+
+  @Test
+  public void newReader_rejectsNonPositiveMaxHeaderListSize() {
+    Http2 http2 = new Http2();
+    Buffer buffer = new Buffer();
+    assertThrows(IllegalArgumentException.class, () -> http2.newReader(buffer, false, 0));
+    assertThrows(IllegalArgumentException.class, () -> http2.newReader(buffer, false, -1));
+  }
+
+  @Test
+  public void variantDefaultNewReader_delegatesWithoutLimit() {
+    BufferedSource source = new Buffer();
+    FrameReader reader = mock(FrameReader.class);
+    Variant variant = new Variant() {
+      @Override
+      public Protocol getProtocol() {
+        throw new UnsupportedOperationException();
+      }
+
+      @Override
+      public FrameReader newReader(BufferedSource s, boolean client) {
+        assertSame(source, s);
+        assertTrue(client);
+        return reader;
+      }
+
+      @Override
+      public FrameWriter newWriter(BufferedSink sink, boolean client) {
+        throw new UnsupportedOperationException();
+      }
+    };
+
+    assertSame(reader, variant.newReader(source, true, 123));
+  }
+
   private Settings readSingleSettings(int id, int value) throws IOException {
     Buffer buf = new Buffer();
     writeSettingsFrame(buf, id, value);
@@ -356,5 +529,19 @@ public class Http2Test {
     sink.writeByte((length >>> 16 ) & 0xff);
     sink.writeByte((length >>> 8 ) & 0xff);
     sink.writeByte(length & 0xff);
+  }
+
+  private void writeFrameHeader(Buffer sink, int length, byte type, byte flags, int streamId)
+      throws IOException {
+    writeLength(sink, length);
+    sink.writeByte(type);
+    sink.writeByte(flags);
+    sink.writeInt(streamId);
+  }
+
+  private static byte[] repeatedBytes(int value, int count) {
+    byte[] bytes = new byte[count];
+    Arrays.fill(bytes, (byte) value);
+    return bytes;
   }
 }

@@ -1249,6 +1249,60 @@ public class XdsServerWrapperTest {
 
   @Test
   @SuppressWarnings("unchecked")
+  public void interceptor_preferSuffixOverLongerPrefixVirtualHost() throws Exception {
+    ArgumentCaptor<ConfigApplyingInterceptor> interceptorCaptor =
+        ArgumentCaptor.forClass(ConfigApplyingInterceptor.class);
+    SettableFuture<Server> start = SettableFuture.create();
+    scheduleServerStart(xdsServerWrapper, start);
+    xdsClient.ldsResource.get(5, TimeUnit.SECONDS);
+    verify(mockBuilder).intercept(interceptorCaptor.capture());
+    ConfigApplyingInterceptor interceptor = interceptorCaptor.getValue();
+    RouteMatch routeMatch = RouteMatch.withPathExactOnly("/FooService/barMethod");
+    Route prefixRoute = Route.forNonForwardingAction(
+        routeMatch, ImmutableMap.of("prefix", mock(FilterConfig.class)));
+    Route suffixRoute = Route.forNonForwardingAction(
+        routeMatch, ImmutableMap.of("suffix", mock(FilterConfig.class)));
+    VirtualHost prefixVhost = VirtualHost.create(
+        "prefix-vhost", Collections.singletonList("foo.bar.*"),
+        Collections.singletonList(prefixRoute), NO_FILTER_OVERRIDES);
+    VirtualHost suffixVhost = VirtualHost.create(
+        "suffix-vhost", Collections.singletonList("*.159"),
+        Collections.singletonList(suffixRoute), NO_FILTER_OVERRIDES);
+    final List<String> interceptorTrace = new ArrayList<>();
+    ServerInterceptor prefixInterceptor = new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
+          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        interceptorTrace.add("prefix");
+        return next.startCall(call, headers);
+      }
+    };
+    ServerInterceptor suffixInterceptor = new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
+          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        interceptorTrace.add("suffix");
+        return next.startCall(call, headers);
+      }
+    };
+    ServerRoutingConfig routingConfig = ServerRoutingConfig.create(
+        ImmutableList.of(prefixVhost, suffixVhost),
+        ImmutableList.of(
+            ImmutableList.of(prefixInterceptor), ImmutableList.of(suffixInterceptor)));
+    ServerCall<Void, Void> serverCall = mock(ServerCall.class);
+    when(serverCall.getMethodDescriptor()).thenReturn(createMethod("FooService/barMethod"));
+    when(serverCall.getAttributes()).thenReturn(
+        Attributes.newBuilder().set(ATTR_SERVER_ROUTING_CONFIG,
+            new AtomicReference<>(routingConfig)).build());
+    when(serverCall.getAuthority()).thenReturn("foo.bar.159");
+    ServerCallHandler<Void, Void> next = mock(ServerCallHandler.class);
+    interceptor.interceptCall(serverCall, new Metadata(), next);
+    verify(next).startCall(eq(serverCall), any(Metadata.class));
+    assertThat(interceptorTrace).containsExactly("suffix");
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
   public void interceptor_virtualHostNotMatch() throws Exception {
     ArgumentCaptor<ConfigApplyingInterceptor> interceptorCaptor =
             ArgumentCaptor.forClass(ConfigApplyingInterceptor.class);

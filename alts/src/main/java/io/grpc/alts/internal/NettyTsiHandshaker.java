@@ -41,6 +41,10 @@ public final class NettyTsiHandshaker {
     internalHandshaker.setDeadline(deadline);
   }
 
+  boolean expectsPeerInitiation() {
+    return internalHandshaker.expectsPeerInitiation();
+  }
+
   /**
    * Gets data that is ready to be sent to the to the remote peer. This should be called in a loop
    * until no bytes are written to the output buffer.

@@ -488,7 +488,7 @@ class NettyServerHandler extends AbstractNettyHandler {
         return;
       }
 
-      if (path.charAt(0) != '/') {
+      if (path.length() == 0 || path.charAt(0) != '/') {
         respondWithHttpError(ctx, streamId, 404, Status.Code.UNIMPLEMENTED,
             String.format("Expected path to start with /: %s", path));
         return;

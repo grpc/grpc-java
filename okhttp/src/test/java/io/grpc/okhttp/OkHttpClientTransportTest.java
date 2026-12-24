@@ -86,6 +86,7 @@ import io.grpc.okhttp.internal.framed.FrameReader;
 import io.grpc.okhttp.internal.framed.FrameWriter;
 import io.grpc.okhttp.internal.framed.Header;
 import io.grpc.okhttp.internal.framed.HeadersMode;
+import io.grpc.okhttp.internal.framed.Http2;
 import io.grpc.okhttp.internal.framed.Settings;
 import io.grpc.okhttp.internal.framed.Variant;
 import io.grpc.testing.TestMethodDescriptors;
@@ -129,6 +130,8 @@ import okio.Buffer;
 import okio.BufferedSink;
 import okio.BufferedSource;
 import okio.ByteString;
+import okio.Okio;
+import okio.Pipe;
 import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
@@ -157,6 +160,10 @@ public class OkHttpClientTransportTest {
   private static final Status SHUTDOWN_REASON = Status.UNAVAILABLE.withDescription("for test");
   private static final HttpConnectProxiedSocketAddress NO_PROXY = null;
   private static final int DEFAULT_START_STREAM_ID = 3;
+  private static final byte TYPE_HEADERS = 0x1;
+  private static final byte TYPE_CONTINUATION = 0x9;
+  private static final byte FLAG_NONE = 0x0;
+  private static final byte FLAG_END_HEADERS = 0x4;
   private static final Attributes EAG_ATTRS = Attributes.EMPTY;
   private static final Logger logger = Logger.getLogger(OkHttpClientTransport.class.getName());
   private static final ClientStreamTracer[] tracers = new ClientStreamTracer[] {
@@ -174,9 +181,13 @@ public class OkHttpClientTransportTest {
   private final Queue<Buffer> capturedBuffer = new ArrayDeque<>();
   private OkHttpClientTransport clientTransport;
   private final MockFrameReader frameReader = new MockFrameReader();
-  private final Socket socket = new MockSocket(frameReader);
+  private FakeVariant variant;
+  private final MockSocket socket = new MockSocket(frameReader);
   private final FrameWriter frameWriter = mock(FrameWriter.class, AdditionalAnswers.delegatesTo(
       new MockFrameWriter(socket, capturedBuffer)));
+  private Pipe serverToClientPipe;
+  private Buffer serverOut;
+  private FrameWriter serverFrameWriter;
   private ExecutorService executor = Executors.newCachedThreadPool();
   private long nanoTime; // backs a ticker, for testing ping round-trip time measurement
   private SettableFuture<Void> connectedFuture;
@@ -194,6 +205,13 @@ public class OkHttpClientTransportTest {
 
   @After
   public void tearDown() {
+    if (serverToClientPipe != null) {
+      try {
+        serverToClientPipe.sink().close();
+      } catch (IOException ignored) {
+        // The reader may already have closed the source with unread bytes remaining.
+      }
+    }
     try {
       executor.shutdownNow();
       executor.awaitTermination(10, TimeUnit.SECONDS);
@@ -212,6 +230,21 @@ public class OkHttpClientTransportTest {
     startTransport(startId, null, true, null, null);
   }
 
+  private void initTransportWithRealReader() throws Exception {
+    serverToClientPipe = new Pipe(64 * 1024);
+    socket.setServerToClientPipe(serverToClientPipe);
+    serverOut = new Buffer();
+    serverFrameWriter = new Http2().newWriter(serverOut, false);
+    startTransport(
+        DEFAULT_START_STREAM_ID,
+        null,
+        true,
+        null,
+        null,
+        false,
+        new FakeVariant(Okio.buffer(serverToClientPipe.source()), frameWriter));
+  }
+
   private void startTransport(int startId, @Nullable Runnable connectingCallback,
                               boolean waitingForConnected, String userAgent,
                               HostnameVerifier hostnameVerifier) throws Exception {
@@ -222,6 +255,21 @@ public class OkHttpClientTransportTest {
   private void startTransport(int startId, @Nullable Runnable connectingCallback,
                               boolean waitingForConnected, String userAgent,
                               HostnameVerifier hostnameVerifier, boolean useSslSocket)
+          throws Exception {
+    startTransport(
+        startId,
+        connectingCallback,
+        waitingForConnected,
+        userAgent,
+        hostnameVerifier,
+        useSslSocket,
+        new FakeVariant(frameReader, frameWriter));
+  }
+
+  private void startTransport(int startId, @Nullable Runnable connectingCallback,
+                              boolean waitingForConnected, String userAgent,
+                              HostnameVerifier hostnameVerifier, boolean useSslSocket,
+                              FakeVariant fakeVariant)
           throws Exception {
     connectedFuture = SettableFuture.create();
     final Ticker ticker = new Ticker() {
@@ -241,11 +289,12 @@ public class OkHttpClientTransportTest {
     if (hostnameVerifier != null) {
       channelBuilder = channelBuilder.hostnameVerifier(hostnameVerifier);
     }
+    variant = fakeVariant;
     clientTransport = new OkHttpClientTransport(
         channelBuilder.buildTransportFactory(),
         userAgent,
         stopwatchSupplier,
-        new FakeVariant(frameReader, frameWriter),
+        variant,
         connectingCallback,
         connectedFuture,
         tooManyPingsRunnable);
@@ -437,6 +486,201 @@ public class OkHttpClientTransportTest {
     listener.waitUntilStreamClosed();
     assertEquals(Code.RESOURCE_EXHAUSTED, listener.status.getCode());
     shutdownAndVerify();
+  }
+
+  @Test
+  public void maxInboundMetadataSize_passedToFrameReader() throws Exception {
+    channelBuilder.maxInboundMetadataSize(1234);
+    initTransport();
+
+    assertEquals(1234, variant.readerMaxHeaderListSize);
+    shutdownAndVerify();
+  }
+
+  @Test
+  public void maxInboundMetadataSize_withinSlack_failsStreamOnly() throws Exception {
+    channelBuilder.maxInboundMetadataSize(1024);
+    initTransportWithRealReader();
+    assertEquals(1024, variant.readerMaxHeaderListSize);
+
+    MockStreamListener listener1 = new MockStreamListener();
+    ClientStream stream1 =
+        clientTransport.newStream(method, new Metadata(), CallOptions.DEFAULT, tracers);
+    stream1.start(listener1);
+    stream1.request(1);
+    stream1.halfClose();
+    assertContainStream(3);
+
+    // 102 + (32 + 6 + 9076) = 9216 = 1024 + 8192 (exact slack boundary).
+    serverFrameWriter.synReply(false, 3, responseHeadersWithValue(9076));
+    flushServerFrames();
+
+    listener1.waitUntilStreamClosed();
+    assertNull(listener1.headers);
+    assertEquals(Code.RESOURCE_EXHAUSTED, listener1.status.getCode());
+    assertEquals(
+        "Response header metadata larger than 1024: 9216",
+        listener1.status.getDescription());
+    verify(frameWriter, timeout(TIME_OUT_MS)).rstStream(eq(3), eq(ErrorCode.CANCEL));
+    assertEquals(0, activeStreamCount());
+
+    // Connection stays up and a subsequent stream still succeeds.
+    MockStreamListener listener2 = new MockStreamListener();
+    ClientStream stream2 =
+        clientTransport.newStream(method, new Metadata(), CallOptions.DEFAULT, tracers);
+    stream2.start(listener2);
+    stream2.request(1);
+    stream2.halfClose();
+    assertContainStream(5);
+
+    serverFrameWriter.synReply(false, 5, grpcResponseHeaders());
+    serverFrameWriter.synReply(true, 5, grpcResponseTrailers());
+    flushServerFrames();
+
+    listener2.waitUntilStreamClosed();
+    assertEquals(Status.OK, listener2.status);
+    assertNotNull(listener2.headers);
+    verify(frameWriter, never()).rstStream(eq(5), any(ErrorCode.class));
+    verify(frameWriter, never()).goAway(anyInt(), any(ErrorCode.class), any(byte[].class));
+    verify(transportListener, never())
+        .transportShutdown(any(Status.class), any(DisconnectError.class));
+    verify(transportListener, never()).transportTerminated();
+    shutdownAndVerifyRealReader();
+  }
+
+  @Test
+  public void maxInboundMetadataSize_wireSizeExceedsLimitPlusSlack_closesConnection()
+      throws Exception {
+    channelBuilder.maxInboundMetadataSize(1024);
+    initTransportWithRealReader();
+
+    MockStreamListener listener1 = new MockStreamListener();
+    ClientStream stream1 =
+        clientTransport.newStream(method, new Metadata(), CallOptions.DEFAULT, tracers);
+    stream1.start(listener1);
+    stream1.request(1);
+    MockStreamListener listener2 = new MockStreamListener();
+    ClientStream stream2 =
+        clientTransport.newStream(method, new Metadata(), CallOptions.DEFAULT, tracers);
+    stream2.start(listener2);
+    stream2.request(1);
+    assertEquals(2, activeStreamCount());
+    assertContainStream(3);
+    assertContainStream(5);
+
+    // Dynamic table size updates (0x20) produce no headers; 8192 + 1025 = 9217 > 1024 + 8192.
+    writeFrameHeader(serverOut, 8192, TYPE_HEADERS, FLAG_NONE, 3);
+    serverOut.write(repeatedBytes(0x20, 8192));
+    writeFrameHeader(serverOut, 1025, TYPE_CONTINUATION, FLAG_END_HEADERS, 3);
+    flushServerFrames();
+
+    verifyFrameHandlerFailure(
+        "Header block size exceeded max allowed size (9216)", listener1, listener2);
+  }
+
+  @Test
+  public void maxInboundMetadataSize_decodedSizeExceedsLimitPlusSlack_closesConnection()
+      throws Exception {
+    channelBuilder.maxInboundMetadataSize(1024);
+    initTransportWithRealReader();
+
+    MockStreamListener listener1 = new MockStreamListener();
+    ClientStream stream1 =
+        clientTransport.newStream(method, new Metadata(), CallOptions.DEFAULT, tracers);
+    stream1.start(listener1);
+    stream1.request(1);
+    MockStreamListener listener2 = new MockStreamListener();
+    ClientStream stream2 =
+        clientTransport.newStream(method, new Metadata(), CallOptions.DEFAULT, tracers);
+    stream2.start(listener2);
+    stream2.request(1);
+    assertEquals(2, activeStreamCount());
+    assertContainStream(3);
+    assertContainStream(5);
+
+    // 0x88 is static table entry ":status: 200" (42 octets); 220 * 42 = 9240 > 1024 + 8192.
+    writeFrameHeader(serverOut, 220, TYPE_HEADERS, FLAG_END_HEADERS, 3);
+    serverOut.write(repeatedBytes(0x88, 220));
+    flushServerFrames();
+
+    verifyFrameHandlerFailure(
+        "Header list size exceeded max allowed size (9216)", listener1, listener2);
+  }
+
+  @Test
+  public void defaultMaxInboundMetadataSize_oversizedContinuationFrame_closesConnection()
+      throws Exception {
+    initTransportWithRealReader();
+    assertEquals(Integer.MAX_VALUE, variant.readerMaxHeaderListSize);
+
+    MockStreamListener listener = new MockStreamListener();
+    ClientStream stream =
+        clientTransport.newStream(method, new Metadata(), CallOptions.DEFAULT, tracers);
+    stream.start(listener);
+    stream.request(1);
+    assertContainStream(3);
+
+    writeFrameHeader(serverOut, 0, TYPE_HEADERS, FLAG_NONE, 3);
+    writeFrameHeader(serverOut, 16385, TYPE_CONTINUATION, FLAG_END_HEADERS, 3);
+    flushServerFrames();
+
+    verifyFrameHandlerFailure("FRAME_SIZE_ERROR: 16385", listener);
+  }
+
+  @Test
+  public void defaultMaxInboundMetadataSize_tooManySmallHeaderFragments_closesConnection()
+      throws Exception {
+    initTransportWithRealReader();
+    assertEquals(Integer.MAX_VALUE, variant.readerMaxHeaderListSize);
+
+    MockStreamListener listener = new MockStreamListener();
+    ClientStream stream =
+        clientTransport.newStream(method, new Metadata(), CallOptions.DEFAULT, tracers);
+    stream.start(listener);
+    stream.request(1);
+    assertContainStream(3);
+
+    // 17 small non-final fragments (HEADERS + 16 CONTINUATION frames).
+    writeFrameHeader(serverOut, 0, TYPE_HEADERS, FLAG_NONE, 3);
+    for (int i = 0; i < 16; i++) {
+      writeFrameHeader(serverOut, 0, TYPE_CONTINUATION, FLAG_NONE, 3);
+    }
+    flushServerFrames();
+
+    verifyFrameHandlerFailure("ENHANCE_YOUR_CALM: too many small header block fragments", listener);
+  }
+
+  @Test
+  public void defaultMaxInboundMetadataSize_acceptsLargeResponseHeaders() throws Exception {
+    initTransportWithRealReader();
+    assertEquals(Integer.MAX_VALUE, variant.readerMaxHeaderListSize);
+
+    MockStreamListener listener = new MockStreamListener();
+    ClientStream stream =
+        clientTransport.newStream(method, new Metadata(), CallOptions.DEFAULT, tracers);
+    stream.start(listener);
+    stream.request(1);
+    stream.halfClose();
+    assertContainStream(3);
+
+    String largeValue = repeatedAscii('a', 20000);
+    serverFrameWriter.synReply(false, 3, responseHeadersWithValue(20000));
+    // Verify the encoded header block spanned HEADERS + CONTINUATION (> 16 KiB frame payload).
+    assertThat(serverOut.size()).isGreaterThan(16384L + 9);
+    serverFrameWriter.synReply(true, 3, grpcResponseTrailers());
+    flushServerFrames();
+
+    listener.waitUntilStreamClosed();
+    assertEquals(Status.OK, listener.status);
+    assertNotNull(listener.headers);
+    assertEquals(
+        largeValue,
+        listener.headers.get(Metadata.Key.of("custom", Metadata.ASCII_STRING_MARSHALLER)));
+    verify(frameWriter, never()).goAway(anyInt(), any(ErrorCode.class), any(byte[].class));
+    verify(transportListener, never())
+        .transportShutdown(any(Status.class), any(DisconnectError.class));
+    verify(transportListener, never()).transportTerminated();
+    shutdownAndVerifyRealReader();
   }
 
   @Test
@@ -2387,6 +2631,59 @@ public class OkHttpClientTransportTest {
         CONTENT_TYPE_HEADER);
   }
 
+  /** Returns {@link #grpcResponseHeaders} plus a header of 32 + 6 + {@code valueLength} octets. */
+  private List<Header> responseHeadersWithValue(int valueLength) {
+    return ImmutableList.<Header>builder()
+        .addAll(grpcResponseHeaders())
+        .add(new Header("custom", repeatedAscii('a', valueLength)))
+        .build();
+  }
+
+  private void flushServerFrames() throws IOException {
+    if (serverOut.size() > 0) {
+      serverToClientPipe.sink().write(serverOut, serverOut.size());
+    }
+  }
+
+  private static void writeFrameHeader(
+      Buffer out, int length, byte type, byte flags, int streamId) {
+    out.writeByte((length >>> 16) & 0xff);
+    out.writeByte((length >>> 8) & 0xff);
+    out.writeByte(length & 0xff);
+    out.writeByte(type);
+    out.writeByte(flags);
+    out.writeInt(streamId);
+  }
+
+  private static byte[] repeatedBytes(int value, int count) {
+    byte[] bytes = new byte[count];
+    Arrays.fill(bytes, (byte) value);
+    return bytes;
+  }
+
+  private static String repeatedAscii(char value, int count) {
+    char[] chars = new char[count];
+    Arrays.fill(chars, value);
+    return new String(chars);
+  }
+
+  private void verifyFrameHandlerFailure(
+      String expectedCauseMessage, MockStreamListener... listeners) throws Exception {
+    for (MockStreamListener listener : listeners) {
+      listener.waitUntilStreamClosed();
+      assertEquals(Code.INTERNAL, listener.status.getCode());
+      assertThat(listener.status.getCause()).isInstanceOf(IOException.class);
+      assertThat(listener.status.getCause()).hasMessageThat().contains(expectedCauseMessage);
+    }
+    assertEquals(0, activeStreamCount());
+    verify(frameWriter, timeout(TIME_OUT_MS))
+        .goAway(eq(0), eq(ErrorCode.PROTOCOL_ERROR), eq(new byte[0]));
+    verify(frameWriter, timeout(TIME_OUT_MS)).close();
+    verify(transportListener, timeout(TIME_OUT_MS)).transportShutdown(
+        isA(Status.class), eq(new GoAwayDisconnectError(GrpcUtil.Http2Error.PROTOCOL_ERROR)));
+    verify(transportListener, timeout(TIME_OUT_MS)).transportTerminated();
+  }
+
   private static List<Header> anyListHeader() {
     return any();
   }
@@ -2536,6 +2833,7 @@ public class OkHttpClientTransportTest {
     private final PipedInputStream outputStreamSink = new PipedInputStream();
     private final PipedOutputStream inputStreamSource = new PipedOutputStream();
     private final PipedInputStream inputStream = new PipedInputStream();
+    @Nullable private volatile Pipe serverToClientPipe;
 
     MockSocket(MockFrameReader frameReader) {
       this.frameReader = frameReader;
@@ -2547,9 +2845,21 @@ public class OkHttpClientTransportTest {
       }
     }
 
+    void setServerToClientPipe(Pipe serverToClientPipe) {
+      this.serverToClientPipe = serverToClientPipe;
+    }
+
     @Override
     public synchronized void close() {
       frameReader.nextFrameAtEndOfStream();
+      Pipe pipe = this.serverToClientPipe;
+      if (pipe != null) {
+        try {
+          pipe.sink().close();
+        } catch (IOException ignored) {
+          // The reader may already have closed the source with unread bytes remaining.
+        }
+      }
     }
 
     @Override
@@ -2715,6 +3025,13 @@ public class OkHttpClientTransportTest {
     frameReader.assertClosed();
   }
 
+  private void shutdownAndVerifyRealReader() throws Exception {
+    clientTransport.shutdown(SHUTDOWN_REASON);
+    assertEquals(0, activeStreamCount());
+    verify(frameWriter, timeout(TIME_OUT_MS)).close();
+    verify(transportListener, timeout(TIME_OUT_MS)).transportTerminated();
+  }
+
   private static TransportStats getTransportStats(InternalInstrumented<SocketStats> obj)
       throws ExecutionException, InterruptedException {
     return obj.getStats().get().data;
@@ -2857,11 +3174,18 @@ public class OkHttpClientTransportTest {
   }
 
   static class FakeVariant implements Variant {
-    private FrameReader frameReader;
+    @Nullable private FrameReader frameReader;
+    @Nullable private BufferedSource realReaderSource;
     private FrameWriter frameWriter;
+    volatile int readerMaxHeaderListSize = -1;
 
     public FakeVariant(FrameReader frameReader, FrameWriter frameWriter) {
       this.frameReader = frameReader;
+      this.frameWriter = frameWriter;
+    }
+
+    public FakeVariant(BufferedSource realReaderSource, FrameWriter frameWriter) {
+      this.realReaderSource = Preconditions.checkNotNull(realReaderSource, "realReaderSource");
       this.frameWriter = frameWriter;
     }
 
@@ -2870,10 +3194,26 @@ public class OkHttpClientTransportTest {
     }
 
     @Override public FrameReader newReader(BufferedSource source, boolean client) {
+      if (realReaderSource != null) {
+        BufferedSource readerSource = realReaderSource;
+        realReaderSource = null;
+        return new Http2().newReader(readerSource, client);
+      }
       Preconditions.checkNotNull(this.frameReader, "frameReader");
       FrameReader frameReader = this.frameReader;
       this.frameReader = null;
       return frameReader;
+    }
+
+    @Override public FrameReader newReader(
+        BufferedSource source, boolean client, int maxHeaderListSize) {
+      readerMaxHeaderListSize = maxHeaderListSize;
+      if (realReaderSource != null) {
+        BufferedSource readerSource = realReaderSource;
+        realReaderSource = null;
+        return new Http2().newReader(readerSource, client, maxHeaderListSize);
+      }
+      return newReader(source, client);
     }
 
     @Override public FrameWriter newWriter(BufferedSink sink, boolean client) {

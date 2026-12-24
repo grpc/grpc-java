@@ -56,6 +56,14 @@ public interface TsiHandshaker {
   default void setDeadline(Deadline deadline) {}
 
   /**
+   * Returns {@code true} if the handshaker waits for bytes from the peer before starting the
+   * handshake (for example, on the server side).
+   */
+  default boolean expectsPeerInitiation() {
+    return false;
+  }
+
+  /**
    * Gets bytes that need to be sent to the peer.
    *
    * @param bytes The buffer to put handshake bytes.

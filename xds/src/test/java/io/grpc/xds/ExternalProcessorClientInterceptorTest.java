@@ -105,6 +105,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.ExternalResource;
+import org.junit.rules.RuleChain;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 import org.mockito.Mockito;
@@ -123,8 +125,29 @@ public class ExternalProcessorClientInterceptorTest {
     System.setProperty("GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_CLIENT", "true");
   }
 
-  @Rule
   public final GrpcCleanupRule grpcCleanup = new GrpcCleanupRule();
+
+  // Executors used by gRPC servers/channels must outlive them, otherwise late callbacks are
+  // rejected and the servers/channels may never terminate. Executors registered here are shut
+  // down only after grpcCleanup has released all gRPC resources.
+  private final List<ExecutorService> executorsToShutdown = new CopyOnWriteArrayList<>();
+
+  @Rule
+  public final RuleChain ruleChain = RuleChain
+      .outerRule(new ExternalResource() {
+        @Override
+        protected void after() {
+          for (ExecutorService executor : executorsToShutdown) {
+            executor.shutdownNow();
+          }
+        }
+      })
+      .around(grpcCleanup);
+
+  private <T extends ExecutorService> T shutdownAfterCleanup(T executor) {
+    executorsToShutdown.add(executor);
+    return executor;
+  }
 
   private MutableHandlerRegistry dataPlaneServiceRegistry;
 
@@ -8804,10 +8827,12 @@ public class ExternalProcessorClientInterceptorTest {
 
     // Wait for drain to be processed
     assertThat(filterSentDrainLatch.await(5, TimeUnit.SECONDS)).isTrue();
-    assertThat(proxyCall.isReady()).isTrue();
 
-    // Verify the data plane call has started
+    // Verify the data plane call has started. The drain_complete message reaches the ext_proc
+    // server before the data plane call is activated, so isReady() is only checked after the
+    // data plane call has started.
     assertThat(dataPlaneCallStartedLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(proxyCall.isReady()).isTrue();
     StreamObserver<String> dataPlaneResponseObserver = dataPlaneResponseObserverRef.get();
     assertThat(dataPlaneResponseObserver).isNotNull();
 
@@ -23694,7 +23719,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     final List<String> receivedPhases = Collections.synchronizedList(new ArrayList<>());
     final CountDownLatch sidecarActionLatch = new CountDownLatch(5);
-    final ExecutorService sidecarResponseExecutor = Executors.newSingleThreadExecutor();
+    final ExecutorService sidecarResponseExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     // External Processor Server
     ExternalProcessorGrpc.ExternalProcessorImplBase extProcImpl;
     extProcImpl = new ExternalProcessorGrpc.ExternalProcessorImplBase() {
@@ -23820,8 +23846,9 @@ public class ExternalProcessorClientInterceptorTest {
         };
       }
     };
-    final ExecutorService testExecutor = Executors.newFixedThreadPool(20);
-    final ExecutorService sidecarExecutor = Executors.newSingleThreadExecutor();
+    final ExecutorService testExecutor = shutdownAfterCleanup(Executors.newFixedThreadPool(20));
+    final ExecutorService sidecarExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
         .addService(extProcImpl).executor(sidecarExecutor).build().start());
 
@@ -23878,7 +23905,8 @@ public class ExternalProcessorClientInterceptorTest {
               .executor(testExecutor)
               .build());
     });
-    ScheduledExecutorService sidecarRealScheduler = Executors.newSingleThreadScheduledExecutor();
+    ScheduledExecutorService sidecarRealScheduler =
+        shutdownAfterCleanup(Executors.newSingleThreadScheduledExecutor());
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
         filterConfig, channelManager, sidecarRealScheduler, FAKE_CONTEXT);
 
@@ -23959,10 +23987,6 @@ public class ExternalProcessorClientInterceptorTest {
     assertThat(serverReceivedBody.get()).isEqualTo("MutatedRequest");
     assertThat(clientReceivedBody.get()).isEqualTo("Ack");
 
-    sidecarRealScheduler.shutdown();
-    sidecarResponseExecutor.shutdown();
-    testExecutor.shutdown();
-    sidecarExecutor.shutdown();
     channelManager.close();
   }
 
@@ -23993,7 +24017,8 @@ public class ExternalProcessorClientInterceptorTest {
 
     final List<String> receivedPhases = Collections.synchronizedList(new ArrayList<>());
     final CountDownLatch sidecarBidiLatch = new CountDownLatch(5);
-    final ExecutorService bidiSidecarResponseExecutor = Executors.newSingleThreadExecutor();
+    final ExecutorService bidiSidecarResponseExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     // External Processor Server
     ExternalProcessorGrpc.ExternalProcessorImplBase bidiExtProcImpl;
     bidiExtProcImpl = new ExternalProcessorGrpc.ExternalProcessorImplBase() {
@@ -24123,8 +24148,9 @@ public class ExternalProcessorClientInterceptorTest {
         };
       }
     };
-    final ExecutorService bidiTestExecutor = Executors.newFixedThreadPool(20);
-    final ExecutorService sidecarExecutor = Executors.newSingleThreadExecutor();
+    final ExecutorService bidiTestExecutor = shutdownAfterCleanup(Executors.newFixedThreadPool(20));
+    final ExecutorService sidecarExecutor =
+        shutdownAfterCleanup(Executors.newSingleThreadExecutor());
     grpcCleanup.register(
         InProcessServerBuilder.forName(uniqueExtProcServerName)
             .addService(bidiExtProcImpl)
@@ -24185,7 +24211,8 @@ public class ExternalProcessorClientInterceptorTest {
               .executor(bidiTestExecutor)
               .build());
     });
-    ScheduledExecutorService bidiRealScheduler = Executors.newSingleThreadScheduledExecutor();
+    ScheduledExecutorService bidiRealScheduler =
+        shutdownAfterCleanup(Executors.newSingleThreadScheduledExecutor());
     ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
         filterConfig, channelManager, bidiRealScheduler, FAKE_CONTEXT);
 
@@ -24266,10 +24293,6 @@ public class ExternalProcessorClientInterceptorTest {
     assertThat(serverReceivedHeaders.get().get(reqKey)).isEqualTo("true");
     assertThat(clientReceivedBody.get()).isEqualTo("MutatedBidiReqEcho");
 
-    bidiRealScheduler.shutdown();
-    bidiSidecarResponseExecutor.shutdown();
-    bidiTestExecutor.shutdown();
-    sidecarExecutor.shutdown();
     channelManager.close();
   }
 
