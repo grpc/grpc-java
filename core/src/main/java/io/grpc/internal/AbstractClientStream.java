@@ -195,6 +195,11 @@ public abstract class AbstractClientStream extends AbstractStream
   }
 
   @Override
+  protected void framingFailed(Throwable cause) {
+    cancel(Status.CANCELLED.withDescription("Unable to frame message").withCause(cause));
+  }
+
+  @Override
   public final void cancel(Status reason) {
     Preconditions.checkArgument(!reason.isOk(), "Should not cancel with OK status");
     cancelled = true;
