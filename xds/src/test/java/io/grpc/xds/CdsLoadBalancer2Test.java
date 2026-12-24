@@ -1032,7 +1032,8 @@ public class CdsLoadBalancer2Test {
         CLUSTER, autoshardingCluster(shardingService())));
     startXdsDepManager();
     ManagedChannel channel = stubResolvingOobChannel();
-    createChannel(childChannelFactory(), clusterGrpcService().getKey());
+    ChannelFactory channelFactory = childChannelFactory();
+    createChannel(channelFactory, clusterGrpcService().getKey());
 
     controlPlaneService.setXdsConfig(ADS_TYPE_URL_CDS, ImmutableMap.of(
         CLUSTER, autoshardingCluster(shardingService()).toBuilder()
@@ -1046,6 +1047,8 @@ public class CdsLoadBalancer2Test {
     ChannelFactory.ChannelLease lease =
         createChannel(childChannelFactory(), clusterGrpcService().getKey());
 
+    // The same factory keeps the child's attributes equal.
+    assertThat(childChannelFactory()).isSameInstanceAs(channelFactory);
     assertThat(lease.channel()).isSameInstanceAs(channel);
     verify(helper).createResolvingOobChannelBuilder(any(), any(ChannelCredentials.class));
   }

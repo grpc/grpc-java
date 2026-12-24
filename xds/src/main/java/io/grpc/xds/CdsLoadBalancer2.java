@@ -45,6 +45,7 @@ import io.grpc.NameResolver;
 import io.grpc.Status;
 import io.grpc.StatusOr;
 import io.grpc.autosharding.AutoShardingAttributes;
+import io.grpc.autosharding.ChannelFactory;
 import io.grpc.internal.GrpcUtil;
 import io.grpc.stub.MetadataUtils;
 import io.grpc.util.ForwardingLoadBalancerHelper;
@@ -101,6 +102,7 @@ final class CdsLoadBalancer2 extends LoadBalancer {
   private final ClusterState clusterState = new ClusterState();
   private final CdsLbHelper cdsLbHelper = new CdsLbHelper();
   private final GrpcServiceChannelFactory channelFactory;
+  private final ChannelFactory childChannelFactory;
   private GracefulSwitchLoadBalancer delegate;
   private boolean addBackendServicePickDetailsLabel;
   // Following fields are effectively final.
@@ -113,6 +115,7 @@ final class CdsLoadBalancer2 extends LoadBalancer {
     this.delegate = new GracefulSwitchLoadBalancer(cdsLbHelper);
     this.channelFactory = new GrpcServiceChannelFactory(
         helper.getSynchronizationContext(), this::createGrpcServiceChannel);
+    this.childChannelFactory = key -> channelFactory.createChannel(key);
     logger = XdsLogger.withLogId(InternalLogId.allocate("cds-lb", helper.getAuthority()));
     logger.log(XdsLogLevel.INFO, "Created");
   }
@@ -188,7 +191,7 @@ final class CdsLoadBalancer2 extends LoadBalancer {
       Attributes.Builder childAttributes = resolvedAddresses.getAttributes().toBuilder()
           .set(NameResolver.ATTR_BACKEND_SERVICE, clusterName);
       if (!grpcServices.isEmpty()) {
-        childAttributes.set(AutoShardingAttributes.ATTR_CHANNEL_FACTORY, channelFactory);
+        childAttributes.set(AutoShardingAttributes.ATTR_CHANNEL_FACTORY, childChannelFactory);
       }
       return delegate.acceptResolvedAddresses(
           resolvedAddresses.toBuilder()
@@ -280,8 +283,8 @@ final class CdsLoadBalancer2 extends LoadBalancer {
       builder.intercept(
           MetadataUtils.newAttachHeadersInterceptor(toMetadata(grpcService.initialMetadata())));
     }
-    // TODO(shivaspeaks): Decide whether the GrpcService's timeout is the deadline of calls on this
-    // channel, which would end the long-lived assignment stream. gRPC languages differ on this.
+    // The GrpcService's timeout is not used: as a deadline, it would end the long-lived
+    // assignment stream.
     return builder.build();
   }
 
