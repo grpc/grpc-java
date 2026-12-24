@@ -2642,7 +2642,7 @@ public class GrpcXdsClientImplDataTest {
         .build();
 
     CdsUpdate update = XdsClusterResource.processCluster(
-        cluster, null, LRS_SERVER_INFO, LoadBalancerRegistry.getDefaultRegistry());
+        cluster, EMPTY_BOOTSTRAP, LRS_SERVER_INFO, LoadBalancerRegistry.getDefaultRegistry());
     assertThat(update.outlierDetection().successRateEjection()).isNotNull();
     assertThat(update.outlierDetection().failurePercentageEjection()).isNull();
   }
