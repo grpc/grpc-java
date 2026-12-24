@@ -17,11 +17,13 @@
 package io.grpc.xds;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 
 import com.github.xds.type.v3.TypedStruct;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.protobuf.Any;
 import com.google.protobuf.BoolValue;
@@ -38,13 +40,17 @@ import io.envoyproxy.envoy.config.cluster.v3.Cluster.RingHashLbConfig;
 import io.envoyproxy.envoy.config.cluster.v3.Cluster.RingHashLbConfig.HashFunction;
 import io.envoyproxy.envoy.config.cluster.v3.LoadBalancingPolicy;
 import io.envoyproxy.envoy.config.cluster.v3.LoadBalancingPolicy.Policy;
+import io.envoyproxy.envoy.config.core.v3.GrpcService;
 import io.envoyproxy.envoy.config.core.v3.TypedExtensionConfig;
+import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.insecure.v3.InsecureCredentials;
+import io.envoyproxy.envoy.extensions.load_balancing_policies.autosharding.v3.Autosharding;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.client_side_weighted_round_robin.v3.ClientSideWeightedRoundRobin;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.least_request.v3.LeastRequest;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.pick_first.v3.PickFirst;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.ring_hash.v3.RingHash;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.round_robin.v3.RoundRobin;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.wrr_locality.v3.WrrLocality;
+import io.grpc.InsecureChannelCredentials;
 import io.grpc.LoadBalancer;
 import io.grpc.LoadBalancer.Helper;
 import io.grpc.LoadBalancerProvider;
@@ -52,8 +58,19 @@ import io.grpc.LoadBalancerRegistry;
 import io.grpc.internal.JsonUtil;
 import io.grpc.internal.ServiceConfigUtil;
 import io.grpc.internal.ServiceConfigUtil.LbConfig;
+import io.grpc.xds.LoadBalancerConfigFactory.ConverterOptions;
+import io.grpc.xds.LoadBalancerConfigFactory.ConverterResult;
+import io.grpc.xds.client.AllowedGrpcServices;
+import io.grpc.xds.client.AllowedGrpcServices.AllowedGrpcService;
+import io.grpc.xds.client.Bootstrapper.BootstrapInfo;
+import io.grpc.xds.client.Bootstrapper.ServerInfo;
+import io.grpc.xds.client.ConfiguredChannelCredentials;
+import io.grpc.xds.client.EnvoyProtoData.Node;
 import io.grpc.xds.client.XdsResourceType.ResourceInvalidException;
+import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -170,6 +187,18 @@ public class LoadBalancerConfigFactoryTest {
   private static final LbConfig VALID_PICK_FIRST_CONFIG = new LbConfig(
       "pick_first",
       ImmutableMap.of("shuffleAddressList", true));
+
+  private static final String SHARDING_SERVICE_TARGET = "dns:///sharding.example.com";
+  private static final Autosharding AUTOSHARDING = Autosharding.newBuilder()
+      .setGrpcService(GrpcService.newBuilder()
+          .setGoogleGrpc(GrpcService.GoogleGrpc.newBuilder()
+              .setTargetUri(SHARDING_SERVICE_TARGET)
+              .addChannelCredentialsPlugin(Any.pack(InsecureCredentials.getDefaultInstance()))))
+      .setAutoshardingTarget("my-service/%s")
+      .setKeyHeaderName("x-shard-key")
+      .setEnableFallback(true)
+      .setInitialAssignmentTimeout(Duration.newBuilder().setSeconds(5).setNanos(500_000_000))
+      .build();
 
   @After
   public void deregisterCustomProvider() {
@@ -394,6 +423,167 @@ public class LoadBalancerConfigFactoryTest {
         "Maximum LB config recursion depth reached");
   }
 
+  @Test
+  public void autosharding_convertsToConfigWithItsGrpcService() throws ResourceInvalidException {
+    ConverterResult result =
+        convert(newCluster(autoshardingPolicy(AUTOSHARDING)), autoshardingOptions(true));
+
+    LbConfig lbConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(result.config());
+    assertThat(lbConfig.getPolicyName()).isEqualTo("autosharding_experimental");
+    String channelFactoryKey =
+        JsonUtil.getString(lbConfig.getRawConfigValue(), "channelFactoryKey");
+    assertThat(lbConfig.getRawConfigValue()).containsExactly(
+        "channelFactoryKey", channelFactoryKey,
+        "autoshardingTarget", "my-service/%s",
+        "keyHeaderName", "x-shard-key",
+        "enableFallback", true,
+        "initialAssignmentTimeout", "5.500s");
+    // The config refers to the parsed GrpcService by its key in the result.
+    assertThat(result.grpcServices().keySet()).containsExactly(channelFactoryKey);
+    GrpcServiceConfig grpcService = result.grpcServices().get(channelFactoryKey);
+    assertThat(grpcService.googleGrpc().target()).isEqualTo(SHARDING_SERVICE_TARGET);
+  }
+
+  @Test
+  public void autosharding_asTheEndpointPickingPolicy_passesItsGrpcServiceUp()
+      throws ResourceInvalidException {
+    ConverterResult result = convert(
+        newCluster(buildWrrPolicy(autoshardingPolicy(AUTOSHARDING))), autoshardingOptions(true));
+
+    LbConfig lbConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(result.config());
+    assertThat(lbConfig.getPolicyName()).isEqualTo("wrr_locality_experimental");
+    LbConfig childConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(
+        JsonUtil.getListOfObjects(lbConfig.getRawConfigValue(), "childPolicy").get(0));
+    assertThat(childConfig.getPolicyName()).isEqualTo("autosharding_experimental");
+    assertThat(result.grpcServices().keySet()).containsExactly(
+        JsonUtil.getString(childConfig.getRawConfigValue(), "channelFactoryKey"));
+  }
+
+  @Test
+  public void autosharding_untrustedServer_usesTheAllowedGrpcServiceCredentials()
+      throws ResourceInvalidException {
+    ConfiguredChannelCredentials allowedCredentials = ConfiguredChannelCredentials.create(
+        InsecureChannelCredentials.create(), () -> "insecure");
+    ConverterOptions options = untrustedServerOptions(ImmutableMap.of(
+        SHARDING_SERVICE_TARGET,
+        AllowedGrpcService.builder().configuredChannelCredentials(allowedCredentials).build()));
+
+    ConverterResult result = convert(newCluster(autoshardingPolicy(AUTOSHARDING)), options);
+
+    // The credentials come from the bootstrap, not from the cluster.
+    GrpcServiceConfig grpcService = Iterables.getOnlyElement(result.grpcServices().values());
+    assertThat(grpcService.googleGrpc().configuredChannelCredentials())
+        .isSameInstanceAs(allowedCredentials);
+  }
+
+  @Test
+  public void autosharding_untrustedServer_targetNotAllowed_isInvalid() {
+    assertResourceInvalidExceptionThrown(
+        newCluster(autoshardingPolicy(AUTOSHARDING)),
+        untrustedServerOptions(ImmutableMap.of()),
+        "allowed_grpc_services");
+  }
+
+  @Test
+  public void autosharding_withoutTimeout_leavesTheDefaultToThePolicy()
+      throws ResourceInvalidException {
+    Autosharding autosharding = AUTOSHARDING.toBuilder().clearInitialAssignmentTimeout().build();
+
+    ConverterResult result =
+        convert(newCluster(autoshardingPolicy(autosharding)), autoshardingOptions(true));
+
+    LbConfig lbConfig = ServiceConfigUtil.unwrapLoadBalancingConfig(result.config());
+    assertThat(lbConfig.getRawConfigValue()).doesNotContainKey("initialAssignmentTimeout");
+  }
+
+  @Test
+  public void autosharding_nonPositiveTimeout_isInvalid() {
+    Autosharding autosharding = AUTOSHARDING.toBuilder()
+        .setInitialAssignmentTimeout(Duration.getDefaultInstance())
+        .build();
+
+    assertResourceInvalidExceptionThrown(
+        newCluster(autoshardingPolicy(autosharding)),
+        autoshardingOptions(true),
+        "initial_assignment_timeout");
+  }
+
+  @Test
+  public void autosharding_negativeTimeout_isInvalid() {
+    Autosharding autosharding = AUTOSHARDING.toBuilder()
+        .setInitialAssignmentTimeout(Duration.newBuilder().setSeconds(-1))
+        .build();
+
+    assertResourceInvalidExceptionThrown(
+        newCluster(autoshardingPolicy(autosharding)),
+        autoshardingOptions(true),
+        "initial_assignment_timeout");
+  }
+
+  @Test
+  public void autosharding_outOfRangeTimeout_isInvalid() {
+    Autosharding autosharding = AUTOSHARDING.toBuilder()
+        .setInitialAssignmentTimeout(Duration.newBuilder().setSeconds(Long.MAX_VALUE))
+        .build();
+
+    assertResourceInvalidExceptionThrown(
+        newCluster(autoshardingPolicy(autosharding)),
+        autoshardingOptions(true),
+        "initial_assignment_timeout");
+  }
+
+  @Test
+  public void autosharding_missingGrpcService_isInvalid() {
+    Autosharding autosharding = AUTOSHARDING.toBuilder().clearGrpcService().build();
+
+    assertResourceInvalidExceptionThrown(
+        newCluster(autoshardingPolicy(autosharding)), autoshardingOptions(true), "grpc_service");
+  }
+
+  @Test
+  public void autosharding_unparseableGrpcService_isInvalid() {
+    // A102 supports only GoogleGrpc.
+    Autosharding autosharding = AUTOSHARDING.toBuilder()
+        .setGrpcService(GrpcService.newBuilder()
+            .setEnvoyGrpc(GrpcService.EnvoyGrpc.newBuilder().setClusterName("sharding")))
+        .build();
+
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class,
+        () -> convert(newCluster(autoshardingPolicy(autosharding)), autoshardingOptions(true)));
+    assertThat(e).hasMessageThat().isEqualTo(
+        "Invalid grpc_service in autosharding LB policy: " + e.getCause().getMessage());
+  }
+
+  @Test
+  public void autosharding_disabled_fallsBackToTheNextPolicy() throws ResourceInvalidException {
+    ConverterResult result = convert(
+        newCluster(autoshardingPolicy(AUTOSHARDING), ROUND_ROBIN_POLICY),
+        autoshardingOptions(false));
+
+    assertThat(ServiceConfigUtil.unwrapLoadBalancingConfig(result.config()).getPolicyName())
+        .isEqualTo("round_robin");
+    assertThat(result.grpcServices()).isEmpty();
+  }
+
+  @Test
+  public void autosharding_notRegistered_fallsBackWithoutItsGrpcService()
+      throws ResourceInvalidException {
+    LoadBalancerRegistry registry = LoadBalancerRegistry.getDefaultRegistry();
+    LoadBalancerProvider autoshardingProvider = registry.getProvider("autosharding_experimental");
+    registry.deregister(autoshardingProvider);
+    try {
+      ConverterResult result = convert(
+          newCluster(autoshardingPolicy(AUTOSHARDING), ROUND_ROBIN_POLICY),
+          autoshardingOptions(true));
+
+      assertThat(ServiceConfigUtil.unwrapLoadBalancingConfig(result.config()).getPolicyName())
+          .isEqualTo("round_robin");
+      assertThat(result.grpcServices()).isEmpty();
+    } finally {
+      registry.register(autoshardingProvider);
+    }
+  }
+
   private Cluster newCluster(Policy... policies) {
     return Cluster.newBuilder().setLoadBalancingPolicy(
         LoadBalancingPolicy.newBuilder().addAllPolicies(Lists.newArrayList(policies))).build();
@@ -408,8 +598,13 @@ public class LoadBalancerConfigFactoryTest {
 
   private LbConfig newLbConfig(Cluster cluster, boolean enableLeastRequest)
       throws ResourceInvalidException {
-    return ServiceConfigUtil.unwrapLoadBalancingConfig(
-        LoadBalancerConfigFactory.newConfig(cluster, enableLeastRequest));
+    return ServiceConfigUtil.unwrapLoadBalancingConfig(LoadBalancerConfigFactory.newConfig(
+        cluster, enableLeastRequest, autoshardingOptions(false)).config());
+  }
+
+  private static ConverterResult convert(Cluster cluster, ConverterOptions options)
+      throws ResourceInvalidException {
+    return LoadBalancerConfigFactory.newConfig(cluster, false, options);
   }
 
   private void assertResourceInvalidExceptionThrown(Cluster cluster, boolean enableLeastRequest,
@@ -421,6 +616,53 @@ public class LoadBalancerConfigFactoryTest {
       return;
     }
     fail("ResourceInvalidException not thrown");
+  }
+
+  private static void assertResourceInvalidExceptionThrown(
+      Cluster cluster, ConverterOptions options, String expectedMessage) {
+    try {
+      convert(cluster, options);
+    } catch (ResourceInvalidException e) {
+      assertThat(e).hasMessageThat().contains(expectedMessage);
+      return;
+    }
+    fail("ResourceInvalidException not thrown");
+  }
+
+  private static Policy autoshardingPolicy(Autosharding autosharding) {
+    return Policy.newBuilder().setTypedExtensionConfig(TypedExtensionConfig.newBuilder()
+        .setTypedConfig(Any.pack(autosharding))).build();
+  }
+
+  /** Options with which the GrpcService of {@link #AUTOSHARDING} parses. */
+  private static ConverterOptions autoshardingOptions(boolean enableAutosharding) {
+    // A trusted server may configure credentials itself, without an allowed_grpc_services entry.
+    ServerInfo serverInfo = ServerInfo.create(
+        "control-plane.example.com", ImmutableMap.of(), false, true, false, false);
+    BootstrapInfo bootstrapInfo = BootstrapInfo.builder()
+        .servers(ImmutableList.of(serverInfo))
+        .node(Node.newBuilder().build())
+        .build();
+    return new ConverterOptions(enableAutosharding, bootstrapInfo, serverInfo);
+  }
+
+  /**
+   * Options for a cluster that an untrusted server sent. The bootstrap also lists a trusted server,
+   * so that only the trust of the server that sent the cluster decides.
+   */
+  private static ConverterOptions untrustedServerOptions(
+      Map<String, AllowedGrpcService> allowedGrpcServices) {
+    ServerInfo trustedServer = ServerInfo.create(
+        "control-plane.example.com", ImmutableMap.of(), false, true, false, false);
+    ServerInfo untrustedServer = ServerInfo.create(
+        "fallback.example.com", ImmutableMap.of(), false, false, false, false);
+    BootstrapInfo bootstrapInfo = BootstrapInfo.builder()
+        .servers(ImmutableList.of(trustedServer, untrustedServer))
+        .node(Node.newBuilder().build())
+        .implSpecificObject(Optional.of(
+            GrpcBootstrapImplConfig.create(AllowedGrpcServices.create(allowedGrpcServices))))
+        .build();
+    return new ConverterOptions(true, bootstrapInfo, untrustedServer);
   }
 
   private static class FakeCustomLoadBalancerProvider extends LoadBalancerProvider {
