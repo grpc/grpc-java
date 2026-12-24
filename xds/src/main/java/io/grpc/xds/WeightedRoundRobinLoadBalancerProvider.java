@@ -24,7 +24,6 @@ import io.grpc.LoadBalancer.Helper;
 import io.grpc.LoadBalancerProvider;
 import io.grpc.NameResolver.ConfigOrError;
 import io.grpc.Status;
-import io.grpc.internal.GrpcUtil;
 import io.grpc.internal.JsonUtil;
 import io.grpc.xds.WeightedRoundRobinLoadBalancer.WeightedRoundRobinLoadBalancerConfig;
 import java.util.List;
@@ -107,8 +106,7 @@ public final class WeightedRoundRobinLoadBalancerProvider extends LoadBalancerPr
     if (errorUtilizationPenalty != null) {
       configBuilder.setErrorUtilizationPenalty(errorUtilizationPenalty.floatValue());
     }
-    if (metricNamesForComputingUtilization != null
-        && GrpcUtil.getFlag("GRPC_EXPERIMENTAL_WRR_CUSTOM_METRICS", false)) {
+    if (metricNamesForComputingUtilization != null) {
       configBuilder.setMetricNamesForComputingUtilization(metricNamesForComputingUtilization);
     }
     return ConfigOrError.fromConfig(configBuilder.build());
