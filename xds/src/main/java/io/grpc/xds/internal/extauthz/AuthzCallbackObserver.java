@@ -22,6 +22,8 @@ import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ClientCall;
 import io.grpc.Context;
+import io.grpc.Contexts;
+import io.grpc.Deadline;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.MetricRecorder;
@@ -33,6 +35,7 @@ import io.grpc.xds.internal.headermutations.HeaderMutations;
 import io.grpc.xds.internal.headermutations.HeaderMutator;
 import io.grpc.xds.internal.headermutations.HeaderValueOption;
 import java.util.concurrent.Executor;
+import javax.annotation.Nullable;
 
 /**
  * A {@link StreamObserver} that handles the response from the external authorization service,
@@ -50,9 +53,13 @@ final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckRe
   private final Executor callExecutor;
   private final CheckResponseHandler responseHandler;
   private final ExtAuthzConfig config;
+  private final Context dataPlaneContext;
   private final Context.CancellableContext authzContext;
   private final MetricRecorder metricRecorder;
   private final String target;
+  // No synchronization needed: gRPC guarantees serial delivery with happens-before between
+  // StreamObserver.onNext() and onCompleted()/onError().
+  @Nullable private CheckResponse pendingResponse;
 
   AuthzCallbackObserver(
       DelayedClientCall<ReqT, RespT> delayedCall,
@@ -62,6 +69,7 @@ final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckRe
       Executor callExecutor,
       CheckResponseHandler responseHandler,
       ExtAuthzConfig config,
+      Context dataPlaneContext,
       Context.CancellableContext authzContext,
       MetricRecorder metricRecorder,
       String target) {
@@ -72,6 +80,7 @@ final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckRe
     this.callExecutor = callExecutor;
     this.responseHandler = responseHandler;
     this.config = config;
+    this.dataPlaneContext = dataPlaneContext;
     this.authzContext = authzContext;
     this.metricRecorder = metricRecorder;
     this.target = target;
@@ -79,34 +88,17 @@ final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckRe
 
   @Override
   public void onNext(CheckResponse value) {
-    try {
-      handleCheckResponse(value);
-    } catch (RuntimeException e) {
-      // A processing failure is not an authz communication failure, so failure_mode_allow
-      // must not apply here.
-      if (setCallAndDrain(new FailingClientCall<>(
-          Status.INTERNAL.withCause(e).withDescription("Failed to process authz response")))) {
-        ExtAuthzMetrics.recordClientFailed(metricRecorder, target);
-        ExtAuthzMetrics.recordClientDenied(metricRecorder, target);
-      }
-    }
+    // Buffer until onCompleted() confirms unary Status.OK so a response followed by a non-OK
+    // close status does not trigger a backend call or conflicting metrics.
+    pendingResponse = value;
   }
 
   private void handleCheckResponse(CheckResponse value) {
     AuthzResponse authzResponse = responseHandler.handleResponse(value);
     if (authzResponse.decision() == AuthzResponse.Decision.ALLOW) {
-      ClientCall<ReqT, RespT> delegate = next.newCall(method, callOptions);
-      ClientCall<ReqT, RespT> finalCall;
-      if (isHeaderMutationsEmpty(authzResponse.requestHeaderMutations())
-          && isHeaderMutationsEmpty(authzResponse.responseHeaderMutations())) {
-        finalCall = delegate;
-      } else {
-        finalCall = new MutatingClientCall<>(
-            delegate,
-            authzResponse.requestHeaderMutations(),
-            authzResponse.responseHeaderMutations(),
-            HeaderMutator.HEADER_MUTATOR);
-      }
+      ClientCall<ReqT, RespT> finalCall = newDownstreamCall(
+          authzResponse.requestHeaderMutations(),
+          authzResponse.responseHeaderMutations());
       if (setCallAndDrain(finalCall)) {
         ExtAuthzMetrics.recordClientAllowed(metricRecorder, target);
       }
@@ -133,55 +125,139 @@ final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckRe
 
   @Override
   public void onError(Throwable t) {
-    if (config.failureModeAllow()) {
-      ClientCall<ReqT, RespT> delegate = next.newCall(method, callOptions);
-      ClientCall<ReqT, RespT> finalCall;
-      if (config.failureModeAllowHeaderAdd()) {
-        HeaderMutations requestMutations = HeaderMutations.create(
-            ImmutableList.of(HeaderValueOption.create(
-                HeaderValue.create(X_ENVOY_AUTH_FAILURE_MODE_ALLOWED.name(), "true"),
-                HeaderValueOption.HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD)),
-            ImmutableList.of());
-        finalCall = new MutatingClientCall<>(
-            delegate, requestMutations, HeaderMutations.EMPTY_MUTATIONS,
-            HeaderMutator.HEADER_MUTATOR);
+    try {
+      if (abortIfDataPlaneCancelled()) {
+        return;
+      }
+      if (config.failureModeAllow()) {
+        HeaderMutations requestMutations = config.failureModeAllowHeaderAdd()
+            ? HeaderMutations.create(
+                ImmutableList.of(HeaderValueOption.create(
+                    HeaderValue.create(X_ENVOY_AUTH_FAILURE_MODE_ALLOWED.name(), "true"),
+                    HeaderValueOption.HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD)),
+                ImmutableList.of())
+            : HeaderMutations.EMPTY_MUTATIONS;
+        ClientCall<ReqT, RespT> finalCall =
+            newDownstreamCall(requestMutations, HeaderMutations.EMPTY_MUTATIONS);
+        if (setCallAndDrain(finalCall)) {
+          ExtAuthzMetrics.recordClientFailed(metricRecorder, target);
+          ExtAuthzMetrics.recordClientAllowed(metricRecorder, target);
+        }
       } else {
-        finalCall = delegate;
+        failAndRecord(config.statusOnError().withCause(t));
       }
-      if (setCallAndDrain(finalCall)) {
-        ExtAuthzMetrics.recordClientFailed(metricRecorder, target);
-        ExtAuthzMetrics.recordClientAllowed(metricRecorder, target);
-      }
-      authzContext.close();
-    } else {
-      Status statusToReturn = config.statusOnError().withCause(t);
-      if (setCallAndDrain(new FailingClientCall<>(statusToReturn))) {
-        ExtAuthzMetrics.recordClientFailed(metricRecorder, target);
-        ExtAuthzMetrics.recordClientDenied(metricRecorder, target);
-      }
+    } finally {
       authzContext.close();
     }
   }
 
   @Override
   public void onCompleted() {
-    // Defensive: if the authz server completed without sending a CheckResponse
-    // (buggy server), resolve the DelayedClientCall with a failure and close
-    // the authzContext. If onNext() already called setCall(), this is a no-op
-    // since DelayedClientCall.setCall() ignores subsequent calls.
-    Status status = config.statusOnError()
-        .withDescription("Authz server completed without sending CheckResponse");
+    try {
+      if (abortIfDataPlaneCancelled()) {
+        return;
+      }
+      if (pendingResponse == null) {
+        failAndRecord(config.statusOnError()
+            .withDescription("Authz server completed without sending CheckResponse"));
+        return;
+      }
+      try {
+        handleCheckResponse(pendingResponse);
+      } catch (RuntimeException e) {
+        // A processing failure is not an authz communication failure, so failure_mode_allow
+        // must not apply here.
+        failAndRecord(
+            Status.INTERNAL.withCause(e).withDescription("Failed to process authz response"));
+      }
+    } finally {
+      authzContext.close();
+    }
+  }
+
+  private void failAndRecord(Status status) {
     if (setCallAndDrain(new FailingClientCall<>(status))) {
       ExtAuthzMetrics.recordClientFailed(metricRecorder, target);
       ExtAuthzMetrics.recordClientDenied(metricRecorder, target);
     }
-    authzContext.close();
+  }
+
+  /**
+   * Checks whether the data-plane RPC was cancelled or its deadline expired while the Check RPC
+   * was in flight, returning {@code true} to skip downstream call creation,
+   * {@code failure_mode_allow}, and metrics. Resolves {@code delayedCall} if
+   * {@code dataPlaneContext} was cancelled or a data-plane deadline expired (since
+   * {@code DelayedClientCall} does not listen to parent {@link Context} cancellations and its
+   * deadline timer may not have fired yet). If only {@code authzContext} is cancelled,
+   * intentionally leaves {@code delayedCall} to {@code ExtAuthzClientCall.cancel()} or
+   * {@code DelayedClientCall}'s deadline timer so the caller's exact status/cause is preserved. Has
+   * no side effects when returning {@code false}.
+   */
+  private boolean abortIfDataPlaneCancelled() {
+    // Read authzContext before dataPlaneContext: Context marks the parent cancelled before
+    // propagating to children, so authzCancelled == true guarantees parent cancellation is
+    // already visible on dataPlaneContext.
+    boolean authzCancelled = authzContext.isCancelled();
+    if (dataPlaneContext.isCancelled()) {
+      // Prefer Contexts.statusFromCancelled() when dataPlaneContext is already cancelled so
+      // caller cancellation or Context deadline TimeoutException cause is preserved.
+      setCallAndDrain(new FailingClientCall<>(Contexts.statusFromCancelled(dataPlaneContext)));
+      return true;
+    }
+    if (isDataPlaneDeadlineExpired()) {
+      setCallAndDrain(new FailingClientCall<>(
+          Status.DEADLINE_EXCEEDED.withDescription(
+              "Deadline exceeded waiting for ExtAuthzClientCall")));
+      return true;
+    }
+    // When only authzContext is cancelled, ExtAuthzClientCall.cancel() or DelayedClientCall's
+    // deadline timer resolves delayedCall with the caller's exact message/cause.
+    return authzCancelled;
+  }
+
+  private boolean isDataPlaneDeadlineExpired() {
+    // Check CallOptions and Context deadlines independently so mismatched Tickers do not throw
+    // AssertionError in Deadline.minimum().
+    Deadline callDeadline = callOptions.getDeadline();
+    if (callDeadline != null && callDeadline.isExpired()) {
+      return true;
+    }
+    Deadline contextDeadline = dataPlaneContext.getDeadline();
+    return contextDeadline != null && contextDeadline.isExpired();
+  }
+
+  /**
+   * Creates the downstream {@link ClientCall} under {@code dataPlaneContext} and wraps it in a
+   * {@link MutatingClientCall} when header mutations are present.
+   *
+   * <p>Callbacks run under {@code authzContext} (which is closed in {@code finally}), whereas
+   * {@link Channel#newCall} captures {@link Context#current()} for the live downstream RPC. If
+   * creating the downstream call throws an unchecked exception, returns a bare
+   * {@link FailingClientCall} with {@link Status#INTERNAL} so deadline-less RPCs do not hang and
+   * response header mutations are not applied to the failure.
+   */
+  private ClientCall<ReqT, RespT> newDownstreamCall(
+      HeaderMutations requestMutations, HeaderMutations responseMutations) {
+    ClientCall<ReqT, RespT> delegate;
+    Context previous = dataPlaneContext.attach();
+    try {
+      delegate = next.newCall(method, callOptions);
+    } catch (RuntimeException e) {
+      return new FailingClientCall<>(
+          Status.INTERNAL.withCause(e).withDescription("Failed to create downstream call"));
+    } finally {
+      dataPlaneContext.detach(previous);
+    }
+    if (isHeaderMutationsEmpty(requestMutations) && isHeaderMutationsEmpty(responseMutations)) {
+      return delegate;
+    }
+    return new MutatingClientCall<>(
+        delegate, requestMutations, responseMutations, HeaderMutator.HEADER_MUTATOR);
   }
 
   private boolean setCallAndDrain(ClientCall<ReqT, RespT> call) {
     Runnable drain = delayedCall.setCall(call);
-    // drain is null if the call was already set (e.g. onCompleted() following onNext())
-    // or if the call was cancelled in-flight.
+    // drain is null if the call was already set or was cancelled/timed out in-flight.
     if (drain != null) {
       callExecutor.execute(drain);
       return true;

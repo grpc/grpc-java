@@ -51,10 +51,16 @@ public final class ExtAuthzClientCall<ReqT, RespT> extends ForwardingClientCall<
   private final MetricRecorder metricRecorder;
   private final String target;
   private final Executor callExecutor;
+  private final Context dataPlaneContext;
   private final Context.CancellableContext authzContext;
 
   private final DelayedAuthzCall<ReqT, RespT> delegate;
 
+  /**
+   * Captures {@link Context#current()} at construction time as the data-plane context (re-attached
+   * when creating the downstream call and used as the parent for the Check RPC's cancellable
+   * context) and arms any {@code callOptions} or {@code Context} deadline timer immediately.
+   */
   public ExtAuthzClientCall(
       Executor executor,
       ScheduledExecutorService scheduler,
@@ -79,8 +85,12 @@ public final class ExtAuthzClientCall<ReqT, RespT> extends ForwardingClientCall<
     this.metricRecorder = metricRecorder;
     this.target = target;
     this.callExecutor = executor;
-    this.authzContext = Context.current().withCancellation();
-    this.delegate = new DelayedAuthzCall<>(executor, scheduler, callOptions.getDeadline());
+    this.dataPlaneContext = Context.current();
+    this.delegate = new DelayedAuthzCall<>(
+        executor, scheduler, callOptions.getDeadline());
+    this.authzContext = callOptions.getDeadline() != null
+        ? this.dataPlaneContext.withDeadline(callOptions.getDeadline(), scheduler)
+        : this.dataPlaneContext.withCancellation();
   }
 
   @Override
@@ -101,15 +111,18 @@ public final class ExtAuthzClientCall<ReqT, RespT> extends ForwardingClientCall<
     authzContext.run(() -> {
       authzStub.check(request, new AuthzCallbackObserver<>(
           delegate, next, method, callOptions, callExecutor, responseHandler,
-          config, authzContext, metricRecorder, target));
+          config, dataPlaneContext, authzContext, metricRecorder, target));
     });
   }
 
   @Override
   public void cancel(
       @Nullable String message, @Nullable Throwable cause) {
-    super.cancel(message, cause);
-    authzContext.cancel(cause);
+    try {
+      super.cancel(message, cause);
+    } finally {
+      authzContext.cancel(cause);
+    }
   }
 
   /**
@@ -122,11 +135,13 @@ public final class ExtAuthzClientCall<ReqT, RespT> extends ForwardingClientCall<
   }
 
   /**
-   * A lightweight package-private DelayedClientCall subclass to expose
-   * the protected constructor.
+   * A local subclass to expose the protected constructor of {@link DelayedClientCall}.
    */
   private static final class DelayedAuthzCall<ReqT, RespT> extends DelayedClientCall<ReqT, RespT> {
-    DelayedAuthzCall(Executor executor, ScheduledExecutorService scheduler, Deadline deadline) {
+    DelayedAuthzCall(
+        Executor executor,
+        ScheduledExecutorService scheduler,
+        @Nullable Deadline deadline) {
       super("ExtAuthzClientCall", executor, scheduler, deadline);
     }
   }

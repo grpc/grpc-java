@@ -17,9 +17,18 @@
 package io.grpc.xds.internal.extauthz;
 
 import static com.google.common.truth.Truth.assertThat;
+import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_ALLOWED;
+import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_DENIED;
+import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_FAILED;
+import static io.grpc.xds.internal.extauthz.ExtAuthzTestHelper.countingChannel;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -33,12 +42,18 @@ import io.envoyproxy.envoy.service.auth.v3.OkHttpResponse;
 import io.envoyproxy.envoy.type.v3.HttpStatus;
 import io.envoyproxy.envoy.type.v3.StatusCode;
 import io.grpc.CallOptions;
+import io.grpc.Channel;
 import io.grpc.ChannelCredentials;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
+import io.grpc.ClientInterceptors;
 import io.grpc.Context;
 import io.grpc.Deadline;
+import io.grpc.LongCounterMetricInstrument;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
-import io.grpc.Server;
+import io.grpc.MethodDescriptor;
+import io.grpc.MetricRecorder;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
@@ -47,7 +62,9 @@ import io.grpc.Status;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.internal.DelayedClientCall;
+import io.grpc.internal.FakeClock;
 import io.grpc.stub.StreamObserver;
+import io.grpc.testing.GrpcCleanupRule;
 import io.grpc.testing.protobuf.SimpleRequest;
 import io.grpc.testing.protobuf.SimpleResponse;
 import io.grpc.testing.protobuf.SimpleServiceGrpc;
@@ -57,8 +74,13 @@ import io.grpc.xds.internal.extauthz.ExtAuthzTestHelper.CapturingListener;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
 import java.util.Optional;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -77,17 +99,19 @@ public class AuthzCallbackObserverTest {
 
   @Rule
   public final MockitoRule mocks = MockitoJUnit.rule();
+  @Rule
+  public final GrpcCleanupRule grpcCleanup = new GrpcCleanupRule();
 
   @Mock
   private AuthorizationGrpc.AuthorizationImplBase authzService;
+  @Mock
+  private MetricRecorder metricRecorder;
 
   private final CheckResponseHandler responseHandler =
       new CheckResponseHandler(new HeaderMutationFilter(Optional.empty()));
-  private final io.grpc.MetricRecorder metricRecorder = new io.grpc.MetricRecorder() {};
   private final ScheduledExecutorService scheduler =
       Executors.newSingleThreadScheduledExecutor();
 
-  private Server server;
   private ManagedChannel channel;
   private volatile Metadata capturedBackendHeaders;
   private volatile SimpleRequest capturedBackendMessage;
@@ -95,7 +119,7 @@ public class AuthzCallbackObserverTest {
   @Before
   public void setUp() throws Exception {
     String serverName = InProcessServerBuilder.generateName();
-    server = InProcessServerBuilder.forName(serverName)
+    grpcCleanup.register(InProcessServerBuilder.forName(serverName)
         .directExecutor()
         .addService(authzService)
         .intercept(new ServerInterceptor() {
@@ -126,19 +150,13 @@ public class AuthzCallbackObserverTest {
                   };
                 })
             .build())
-        .build().start();
-    channel = InProcessChannelBuilder.forName(serverName)
-        .directExecutor().build();
+        .build().start());
+    channel = grpcCleanup.register(InProcessChannelBuilder.forName(serverName)
+        .directExecutor().build());
   }
 
   @After
   public void tearDown() {
-    if (channel != null) {
-      channel.shutdownNow();
-    }
-    if (server != null) {
-      server.shutdownNow();
-    }
     scheduler.shutdownNow();
   }
 
@@ -160,12 +178,7 @@ public class AuthzCallbackObserverTest {
         new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
     Context.CancellableContext authzCtx = Context.current().withCancellation();
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        new AuthzCallbackObserver<>(
-            delayedCall, channel,
-            SimpleServiceGrpc.getUnaryRpcMethod(),
-            CallOptions.DEFAULT,
-            MoreExecutors.directExecutor(),
-            responseHandler, failClosedConfig(), authzCtx, metricRecorder, "test-target");
+        createObserver(delayedCall, failClosedConfig(), authzCtx);
 
     SimpleRequest request =
         SimpleRequest.newBuilder().setRequestMessage("allow-payload").build();
@@ -211,12 +224,7 @@ public class AuthzCallbackObserverTest {
         new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
     Context.CancellableContext authzCtx = Context.current().withCancellation();
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        new AuthzCallbackObserver<>(
-            delayedCall, channel,
-            SimpleServiceGrpc.getUnaryRpcMethod(),
-            CallOptions.DEFAULT,
-            MoreExecutors.directExecutor(),
-            responseHandler, failClosedConfig(), authzCtx, metricRecorder, "test-target");
+        createObserver(delayedCall, failClosedConfig(), authzCtx);
 
     SimpleRequest request =
         SimpleRequest.newBuilder().setRequestMessage("mutated-header-payload").build();
@@ -258,12 +266,7 @@ public class AuthzCallbackObserverTest {
         new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
     Context.CancellableContext authzCtx = Context.current().withCancellation();
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        new AuthzCallbackObserver<>(
-            delayedCall, channel,
-            SimpleServiceGrpc.getUnaryRpcMethod(),
-            CallOptions.DEFAULT,
-            MoreExecutors.directExecutor(),
-            responseHandler, failClosedConfig(), authzCtx, metricRecorder, "test-target");
+        createObserver(delayedCall, failClosedConfig(), authzCtx);
 
     SimpleRequest request =
         SimpleRequest.newBuilder().setRequestMessage("deny-payload").build();
@@ -304,12 +307,7 @@ public class AuthzCallbackObserverTest {
         new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
     Context.CancellableContext authzCtx = Context.current().withCancellation();
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        new AuthzCallbackObserver<>(
-            delayedCall, channel,
-            SimpleServiceGrpc.getUnaryRpcMethod(),
-            CallOptions.DEFAULT,
-            MoreExecutors.directExecutor(),
-            responseHandler, failClosedConfig(), authzCtx, metricRecorder, "test-target");
+        createObserver(delayedCall, failClosedConfig(), authzCtx);
 
     SimpleRequest request =
         SimpleRequest.newBuilder().setRequestMessage("deny-trailers-payload").build();
@@ -345,12 +343,7 @@ public class AuthzCallbackObserverTest {
         new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
     Context.CancellableContext authzCtx = Context.current().withCancellation();
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        new AuthzCallbackObserver<>(
-            delayedCall, channel,
-            SimpleServiceGrpc.getUnaryRpcMethod(),
-            CallOptions.DEFAULT,
-            MoreExecutors.directExecutor(),
-            responseHandler, failClosedConfig(), authzCtx, metricRecorder, "test-target");
+        createObserver(delayedCall, failClosedConfig(), authzCtx);
 
     SimpleRequest request =
         SimpleRequest.newBuilder().setRequestMessage("error-closed-payload").build();
@@ -385,13 +378,7 @@ public class AuthzCallbackObserverTest {
         new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
     Context.CancellableContext authzCtx = Context.current().withCancellation();
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        new AuthzCallbackObserver<>(
-            delayedCall, channel,
-            SimpleServiceGrpc.getUnaryRpcMethod(),
-            CallOptions.DEFAULT,
-            MoreExecutors.directExecutor(),
-            responseHandler,
-            failOpenConfig(/*headerAdd=*/false), authzCtx, metricRecorder, "test-target");
+        createObserver(delayedCall, failOpenConfig(/*headerAdd=*/false), authzCtx);
 
     SimpleRequest request =
         SimpleRequest.newBuilder().setRequestMessage("error-open-payload").build();
@@ -424,13 +411,7 @@ public class AuthzCallbackObserverTest {
         new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
     Context.CancellableContext authzCtx = Context.current().withCancellation();
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        new AuthzCallbackObserver<>(
-            delayedCall, channel,
-            SimpleServiceGrpc.getUnaryRpcMethod(),
-            CallOptions.DEFAULT,
-            MoreExecutors.directExecutor(),
-            responseHandler,
-            failOpenConfig(/*headerAdd=*/true), authzCtx, metricRecorder, "test-target");
+        createObserver(delayedCall, failOpenConfig(/*headerAdd=*/true), authzCtx);
 
     SimpleRequest request =
         SimpleRequest.newBuilder().setRequestMessage("error-header-payload").build();
@@ -465,12 +446,7 @@ public class AuthzCallbackObserverTest {
         new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
     Context.CancellableContext authzCtx = Context.current().withCancellation();
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        new AuthzCallbackObserver<>(
-            delayedCall, channel,
-            SimpleServiceGrpc.getUnaryRpcMethod(),
-            CallOptions.DEFAULT,
-            MoreExecutors.directExecutor(),
-            responseHandler, failClosedConfig(), authzCtx, metricRecorder, "test-target");
+        createObserver(delayedCall, failClosedConfig(), authzCtx);
 
     SimpleRequest request =
         SimpleRequest.newBuilder().setRequestMessage("buggy-server-payload").build();
@@ -513,12 +489,7 @@ public class AuthzCallbackObserverTest {
         new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
     Context.CancellableContext authzCtx = Context.current().withCancellation();
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        new AuthzCallbackObserver<>(
-            delayedCall, channel,
-            SimpleServiceGrpc.getUnaryRpcMethod(),
-            CallOptions.DEFAULT,
-            MoreExecutors.directExecutor(),
-            responseHandler, failClosedConfig(), authzCtx, metricRecorder, "test-target");
+        createObserver(delayedCall, failClosedConfig(), authzCtx);
 
     SimpleRequest request =
         SimpleRequest.newBuilder().setRequestMessage("resp-header-payload").build();
@@ -556,12 +527,7 @@ public class AuthzCallbackObserverTest {
         new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
     Context.CancellableContext authzCtx = Context.current().withCancellation();
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        new AuthzCallbackObserver<>(
-            delayedCall, channel,
-            SimpleServiceGrpc.getUnaryRpcMethod(),
-            CallOptions.DEFAULT,
-            MoreExecutors.directExecutor(),
-            responseHandler, failClosedConfig(), authzCtx, metricRecorder, "test-target");
+        createObserver(delayedCall, failClosedConfig(), authzCtx);
 
     SimpleRequest request =
         SimpleRequest.newBuilder().setRequestMessage("remove-header-payload").build();
@@ -605,12 +571,7 @@ public class AuthzCallbackObserverTest {
 
     Context.CancellableContext authzCtx = Context.current().withCancellation();
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        new AuthzCallbackObserver<>(
-            delayedCall, channel,
-            SimpleServiceGrpc.getUnaryRpcMethod(),
-            CallOptions.DEFAULT,
-            MoreExecutors.directExecutor(),
-            responseHandler, failClosedConfig(), authzCtx, metricRecorder, "test-target");
+        createObserver(delayedCall, failClosedConfig(), authzCtx);
 
     authzCtx.run(() -> {
       AuthorizationGrpc.newStub(channel)
@@ -637,12 +598,7 @@ public class AuthzCallbackObserverTest {
         new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
     Context.CancellableContext authzCtx = Context.current().withCancellation();
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        new AuthzCallbackObserver<>(
-            delayedCall, channel,
-            SimpleServiceGrpc.getUnaryRpcMethod(),
-            CallOptions.DEFAULT,
-            MoreExecutors.directExecutor(),
-            responseHandler, failClosedConfig(), authzCtx, metricRecorder, "test-target");
+        createObserver(delayedCall, failClosedConfig(), authzCtx);
 
     authzCtx.run(() -> {
       AuthorizationGrpc.newStub(channel)
@@ -676,13 +632,7 @@ public class AuthzCallbackObserverTest {
         new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
     Context.CancellableContext authzCtx = Context.current().withCancellation();
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        new AuthzCallbackObserver<>(
-            delayedCall, channel,
-            SimpleServiceGrpc.getUnaryRpcMethod(),
-            CallOptions.DEFAULT,
-            MoreExecutors.directExecutor(),
-            responseHandler,
-            failOpenConfig(/*headerAdd=*/false), authzCtx, metricRecorder, "test-target");
+        createObserver(delayedCall, failOpenConfig(/*headerAdd=*/false), authzCtx);
 
     SimpleRequest request =
         SimpleRequest.newBuilder().setRequestMessage("malformed-header-payload").build();
@@ -702,12 +652,389 @@ public class AuthzCallbackObserverTest {
     assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.INTERNAL);
   }
 
+  @Test
+  public void onError_authzDeadlineExceededWithLiveDataPlaneDeadline_failsOpenAndRecordsMetrics() {
+    Context.CancellableContext dataPlaneCtx =
+        Context.ROOT.withDeadline(Deadline.after(1, TimeUnit.HOURS), scheduler);
+    Context.CancellableContext authzCtx = dataPlaneCtx.withCancellation();
+    try {
+      TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+          new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+      CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+      SimpleRequest request = SimpleRequest.newBuilder().setRequestMessage("timeout-open").build();
+      delayedCall.start(listener, new Metadata());
+      delayedCall.sendMessage(request);
+      delayedCall.halfClose();
+      delayedCall.request(1);
+
+      CallOptions liveDeadlineOptions = CallOptions.DEFAULT.withDeadlineAfter(1, TimeUnit.HOURS);
+      AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
+          delayedCall, channel, liveDeadlineOptions, failOpenConfig(/*headerAdd=*/true),
+          dataPlaneCtx, authzCtx);
+
+      observer.onError(Status.DEADLINE_EXCEEDED.asRuntimeException());
+
+      assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.OK);
+      assertThat(capturedBackendHeaders.get(
+          Metadata.Key.of("x-envoy-auth-failure-mode-allowed", Metadata.ASCII_STRING_MARSHALLER)))
+          .isEqualTo("true");
+      assertThat(capturedBackendMessage).isEqualTo(request);
+      assertThat(authzCtx.isCancelled()).isTrue();
+      verifyMetric(CLIENT_FAILED);
+      verifyMetric(CLIENT_ALLOWED);
+      verifyNoMoreInteractions(metricRecorder);
+    } finally {
+      dataPlaneCtx.cancel(null);
+    }
+  }
+
+  @Test
+  public void onError_callOptionsDeadlineExpired_failOpen_abortsWithoutMetrics() {
+    Context.CancellableContext authzCtx = Context.ROOT.withCancellation();
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    delayedCall.start(listener, new Metadata());
+
+    CallOptions expiredOptions =
+        CallOptions.DEFAULT.withDeadline(Deadline.after(-1, TimeUnit.SECONDS));
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
+        delayedCall, nextChannel, expiredOptions, failOpenConfig(/*headerAdd=*/true),
+        Context.ROOT, authzCtx);
+
+    observer.onError(Status.UNAVAILABLE.asRuntimeException());
+
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+    assertThat(listener.getCloseStatus().getDescription())
+        .isEqualTo("Deadline exceeded waiting for ExtAuthzClientCall");
+    assertThat(authzCtx.isCancelled()).isTrue();
+    assertThat(newCallCount.get()).isEqualTo(0);
+    verifyNoInteractions(metricRecorder);
+  }
+
+  @Test
+  public void onNextAllow_buffersUntilOnCompleted() {
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    Context.CancellableContext authzCtx = Context.ROOT.withCancellation();
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    delayedCall.start(listener, new Metadata());
+    delayedCall.sendMessage(SimpleRequest.getDefaultInstance());
+    delayedCall.halfClose();
+    delayedCall.request(1);
+
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
+        delayedCall, nextChannel, CallOptions.DEFAULT, failClosedConfig(),
+        Context.ROOT, authzCtx);
+
+    observer.onNext(allowResponse());
+
+    assertThat(newCallCount.get()).isEqualTo(0);
+    assertThat(capturedBackendHeaders).isNull();
+    assertThat(authzCtx.isCancelled()).isFalse();
+    verifyNoInteractions(metricRecorder);
+
+    observer.onCompleted();
+
+    assertThat(newCallCount.get()).isEqualTo(1);
+    assertThat(capturedBackendHeaders).isNotNull();
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.OK);
+    assertThat(authzCtx.isCancelled()).isTrue();
+    verifyMetric(CLIENT_ALLOWED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void onCompleted_afterDataPlaneContextCancelled_abortsBufferedAllowWithoutMetrics() {
+    Context.CancellableContext dataPlaneCtx = Context.ROOT.withCancellation();
+    Context.CancellableContext authzCtx = dataPlaneCtx.withCancellation();
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    delayedCall.start(listener, new Metadata());
+
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
+        delayedCall, nextChannel, CallOptions.DEFAULT, failClosedConfig(),
+        dataPlaneCtx, authzCtx);
+
+    observer.onNext(allowResponse());
+    dataPlaneCtx.cancel(null);
+    observer.onCompleted();
+
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
+    assertThat(authzCtx.isCancelled()).isTrue();
+    assertThat(newCallCount.get()).isEqualTo(0);
+    verifyNoInteractions(metricRecorder);
+  }
+
+  @Test
+  public void onCompleted_contextDeadlineExpiredWithDifferentTicker_abortsWithoutMetrics() {
+    // Separate clocks expire contextDeadline without firing dataPlaneCtx's timer task.
+    FakeClock tickerClock = new FakeClock();
+    FakeClock schedulerClock = new FakeClock();
+    Deadline contextDeadline =
+        Deadline.after(10, TimeUnit.SECONDS, tickerClock.getDeadlineTicker());
+    Context.CancellableContext dataPlaneCtx = Context.ROOT.withDeadline(
+        contextDeadline, schedulerClock.getScheduledExecutorService());
+    Context.CancellableContext authzCtx = dataPlaneCtx.withCancellation();
+    try {
+      AtomicInteger newCallCount = new AtomicInteger();
+      Channel nextChannel = countingChannel(channel, newCallCount);
+      TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+          new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+      CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+      delayedCall.start(listener, new Metadata());
+
+      // Pair with a non-expired system-ticker CallOptions deadline to verify cross-Ticker
+      // independence in isDataPlaneDeadlineExpired().
+      CallOptions callOptions = CallOptions.DEFAULT.withDeadlineAfter(1, TimeUnit.HOURS);
+      AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
+          delayedCall, nextChannel, callOptions, failClosedConfig(), dataPlaneCtx, authzCtx);
+
+      observer.onNext(allowResponse());
+      // Expire the Context deadline before the scheduler cancels dataPlaneCtx.
+      tickerClock.forwardTime(11, TimeUnit.SECONDS);
+      assertThat(dataPlaneCtx.isCancelled()).isFalse();
+      observer.onCompleted();
+
+      assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+      assertThat(listener.getCloseStatus().getDescription())
+          .isEqualTo("Deadline exceeded waiting for ExtAuthzClientCall");
+      assertThat(authzCtx.isCancelled()).isTrue();
+      assertThat(newCallCount.get()).isEqualTo(0);
+      verifyNoInteractions(metricRecorder);
+    } finally {
+      dataPlaneCtx.cancel(null);
+    }
+  }
+
+  @Test
+  public void onCompleted_withoutPriorOnNext_failsWithStatusOnErrorAndRecordsMetrics() {
+    Context.CancellableContext authzCtx = Context.ROOT.withCancellation();
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    delayedCall.start(listener, new Metadata());
+
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
+        delayedCall, nextChannel, CallOptions.DEFAULT, failOpenConfig(/*headerAdd=*/true),
+        Context.ROOT, authzCtx);
+
+    observer.onCompleted();
+
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(listener.getCloseStatus().getDescription())
+        .contains("Authz server completed without sending CheckResponse");
+    assertThat(authzCtx.isCancelled()).isTrue();
+    assertThat(newCallCount.get()).isEqualTo(0);
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_DENIED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void onCompleted_responseHandlerThrows_failsInternalAndRecordsMetrics() {
+    CheckResponseHandler throwingHandler = mock(CheckResponseHandler.class);
+    RuntimeException boom = new RuntimeException("handler failed");
+    when(throwingHandler.handleResponse(any(CheckResponse.class))).thenThrow(boom);
+    Context.CancellableContext authzCtx = Context.ROOT.withCancellation();
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    delayedCall.start(listener, new Metadata());
+
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
+        delayedCall, nextChannel, CallOptions.DEFAULT, throwingHandler,
+        failOpenConfig(/*headerAdd=*/true), Context.ROOT, authzCtx);
+
+    observer.onNext(allowResponse());
+    observer.onCompleted();
+
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.INTERNAL);
+    assertThat(listener.getCloseStatus().getCause()).isSameInstanceAs(boom);
+    assertThat(authzCtx.isCancelled()).isTrue();
+    assertThat(newCallCount.get()).isEqualTo(0);
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_DENIED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void onError_failOpen_nextNewCallThrows_failsInternalAndRestoresContext() {
+    Context.Key<String> key = Context.key("ctx-key");
+    Context outerCtx = Context.ROOT.withValue(key, "outer");
+    Context dataPlaneCtx = Context.ROOT.withValue(key, "data-plane");
+    Context.CancellableContext authzCtx = dataPlaneCtx.withCancellation();
+
+    RuntimeException boom = new RuntimeException("fail-open newCall failed");
+    AtomicReference<Context> observedContextDuringNewCall = new AtomicReference<>();
+    Channel throwingNext = throwingChannel(boom, observedContextDuringNewCall);
+
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    Metadata startHeaders = new Metadata();
+    delayedCall.start(listener, startHeaders);
+
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
+        delayedCall, throwingNext, CallOptions.DEFAULT, failOpenConfig(/*headerAdd=*/true),
+        dataPlaneCtx, authzCtx);
+
+    Context prev = outerCtx.attach();
+    try {
+      observer.onError(Status.UNAVAILABLE.asRuntimeException());
+      assertThat(Context.current()).isSameInstanceAs(outerCtx);
+    } finally {
+      outerCtx.detach(prev);
+    }
+
+    assertThat(observedContextDuringNewCall.get()).isSameInstanceAs(dataPlaneCtx);
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.INTERNAL);
+    assertThat(listener.getCloseStatus().getDescription())
+        .isEqualTo("Failed to create downstream call");
+    assertThat(listener.getCloseStatus().getCause()).isSameInstanceAs(boom);
+    assertThat(startHeaders.keys()).isEmpty();
+    assertThat(listener.getHeaders()).isNull();
+    assertThat(listener.getCloseTrailers().keys()).isEmpty();
+    assertThat(authzCtx.isCancelled()).isTrue();
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_ALLOWED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void onCompleted_allow_nextNewCallThrows_failsInternalWithoutResponseMutations() {
+    Context.Key<String> key = Context.key("ctx-key");
+    Context outerCtx = Context.ROOT.withValue(key, "outer");
+    Context dataPlaneCtx = Context.ROOT.withValue(key, "data-plane");
+    Context.CancellableContext authzCtx = dataPlaneCtx.withCancellation();
+
+    RuntimeException boom = new RuntimeException("allow newCall failed");
+    AtomicReference<Context> observedContextDuringNewCall = new AtomicReference<>();
+    Channel throwingNext = throwingChannel(boom, observedContextDuringNewCall);
+
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    Metadata startHeaders = new Metadata();
+    delayedCall.start(listener, startHeaders);
+
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
+        delayedCall, throwingNext, CallOptions.DEFAULT, failClosedConfig(),
+        dataPlaneCtx, authzCtx);
+
+    CheckResponse responseWithMutations = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(0).build())
+        .setOkResponse(OkHttpResponse.newBuilder()
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-req").setValue("req-val")))
+            .addResponseHeadersToAdd(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-resp").setValue("resp-val"))))
+        .build();
+
+    Context prev = outerCtx.attach();
+    try {
+      observer.onNext(responseWithMutations);
+      observer.onCompleted();
+      assertThat(Context.current()).isSameInstanceAs(outerCtx);
+    } finally {
+      outerCtx.detach(prev);
+    }
+
+    assertThat(observedContextDuringNewCall.get()).isSameInstanceAs(dataPlaneCtx);
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.INTERNAL);
+    assertThat(listener.getCloseStatus().getDescription())
+        .isEqualTo("Failed to create downstream call");
+    assertThat(listener.getCloseStatus().getCause()).isSameInstanceAs(boom);
+    assertThat(startHeaders.keys()).isEmpty();
+    assertThat(listener.getHeaders()).isNull();
+    assertThat(listener.getCloseTrailers().keys()).isEmpty();
+    assertThat(authzCtx.isCancelled()).isTrue();
+    verifyMetric(CLIENT_ALLOWED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  private Channel throwingChannel(
+      RuntimeException boom, AtomicReference<Context> observedContext) {
+    return ClientInterceptors.intercept(channel, new ClientInterceptor() {
+      @Override
+      public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+          MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
+        observedContext.set(Context.current());
+        throw boom;
+      }
+    });
+  }
+
+  private AuthzCallbackObserver<SimpleRequest, SimpleResponse> createObserver(
+      TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall,
+      ExtAuthzConfig config,
+      Context.CancellableContext authzCtx) {
+    return createObserver(
+        delayedCall, channel, CallOptions.DEFAULT, config, Context.current(), authzCtx);
+  }
+
+  private AuthzCallbackObserver<SimpleRequest, SimpleResponse> createObserver(
+      TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall,
+      Channel next,
+      CallOptions callOptions,
+      ExtAuthzConfig config,
+      Context dataPlaneContext,
+      Context.CancellableContext authzCtx) {
+    return createObserver(
+        delayedCall, next, callOptions, responseHandler, config, dataPlaneContext, authzCtx);
+  }
+
+  private AuthzCallbackObserver<SimpleRequest, SimpleResponse> createObserver(
+      TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall,
+      Channel next,
+      CallOptions callOptions,
+      CheckResponseHandler handler,
+      ExtAuthzConfig config,
+      Context dataPlaneContext,
+      Context.CancellableContext authzCtx) {
+    return new AuthzCallbackObserver<>(
+        delayedCall,
+        next,
+        SimpleServiceGrpc.getUnaryRpcMethod(),
+        callOptions,
+        MoreExecutors.directExecutor(),
+        handler,
+        config,
+        dataPlaneContext,
+        authzCtx,
+        metricRecorder,
+        "test-target");
+  }
+
+  private void verifyMetric(LongCounterMetricInstrument instrument) {
+    verify(metricRecorder).addLongCounter(
+        eq(instrument), eq(1L), eq(ImmutableList.of("test-target")), eq(ImmutableList.of()));
+  }
+
+  private static CheckResponse allowResponse() {
+    return CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(0).build())
+        .setOkResponse(OkHttpResponse.getDefaultInstance())
+        .build();
+  }
+
   private static final class TestDelayedCall<ReqT, RespT>
       extends DelayedClientCall<ReqT, RespT> {
     TestDelayedCall(
-        java.util.concurrent.Executor executor,
+        Executor executor,
         ScheduledExecutorService scheduler,
-        Deadline deadline) {
+        @Nullable Deadline deadline) {
       super("TestDelayedCall", executor, scheduler, deadline);
     }
   }
