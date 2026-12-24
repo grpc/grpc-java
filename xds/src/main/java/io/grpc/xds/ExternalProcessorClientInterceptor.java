@@ -29,6 +29,7 @@ import static io.grpc.xds.internal.extproc.ExternalProcessorUtil.toHeaderMap;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.math.LongMath;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Struct;
 import io.envoyproxy.envoy.extensions.filters.http.ext_proc.v3.ProcessingMode;
@@ -59,7 +60,6 @@ import io.grpc.MethodDescriptor;
 import io.grpc.MetricInstrumentRegistry;
 import io.grpc.MetricRecorder;
 import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import io.grpc.internal.DelayedClientCall;
 import io.grpc.internal.GrpcUtil;
 import io.grpc.internal.SerializingExecutor;
@@ -69,9 +69,10 @@ import io.grpc.stub.MetadataUtils;
 import io.grpc.xds.ExternalProcessorFilter.ExternalProcessorFilterConfig;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.internal.extproc.DataPlaneCallState;
-import io.grpc.xds.internal.extproc.EventType;
 import io.grpc.xds.internal.extproc.ExtProcStreamState;
 import io.grpc.xds.internal.extproc.KnownLengthInputStream;
+import io.grpc.xds.internal.extproc.RequestPhase;
+import io.grpc.xds.internal.extproc.ResponsePhase;
 import io.grpc.xds.internal.grpcservice.CachedChannelManager;
 import io.grpc.xds.internal.grpcservice.HeaderValue;
 import io.grpc.xds.internal.headermutations.HeaderMutationDisallowedException;
@@ -99,6 +100,8 @@ import javax.annotation.concurrent.GuardedBy;
  * Client-side interceptor for external processing filter.
  */
 final class ExternalProcessorClientInterceptor implements ClientInterceptor {
+
+  private static final String EXT_PROC_STREAM_FAILED_MESSAGE = "External processor stream failed";
 
   @VisibleForTesting
   static DoubleHistogramMetricInstrument clientHeadersDuration;
@@ -287,8 +290,33 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     private final DataPlaneDelayedCall<ReqT, RespT> delayedCall;
     private final ScheduledExecutorService scheduler;
     final Object streamLock = new Object();
-    @Nullable private volatile EventType expectedRequestResponse;
-    @Nullable private volatile EventType expectedResponseResponse;
+    private final AtomicReference<RequestPhase> requestPhase =
+        new AtomicReference<>(RequestPhase.IDLE);
+    private final AtomicReference<ResponsePhase> responsePhase =
+        new AtomicReference<>(ResponsePhase.IDLE);
+
+    /** Moves {@code phase} forward to {@code next}; never moves it backwards. */
+    private static <E extends Enum<E>> void advancePhase(AtomicReference<E> phase, E next) {
+      phase.accumulateAndGet(next, (current, target) ->
+          target.compareTo(current) > 0 ? target : current);
+    }
+
+    private boolean isRequestHeaderConfigured() {
+      ProcessingMode.HeaderSendMode mode = currentProcessingMode.getRequestHeaderMode();
+      return mode == ProcessingMode.HeaderSendMode.SEND
+          || mode == ProcessingMode.HeaderSendMode.DEFAULT;
+    }
+
+    private boolean isResponseHeaderConfigured() {
+      ProcessingMode.HeaderSendMode mode = currentProcessingMode.getResponseHeaderMode();
+      return mode == ProcessingMode.HeaderSendMode.SEND
+          || mode == ProcessingMode.HeaderSendMode.DEFAULT;
+    }
+
+    private boolean isResponseTrailerConfigured() {
+      return currentProcessingMode.getResponseTrailerMode() == ProcessingMode.HeaderSendMode.SEND;
+    }
+
     @Nullable private volatile ClientCallStreamObserver<ProcessingRequest>
         extProcClientCallRequestObserver;
     @GuardedBy("streamLock")
@@ -405,9 +433,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     }
 
     private boolean activateCall() {
-      if ((extProcStreamState.get() == ExtProcStreamState.FAILED
-              && !config.getFailureModeAllow()
-              && !config.getObservabilityMode())
+      if ((extProcStreamState.get() == ExtProcStreamState.FAILED && !shouldFailOpen())
           || !dataPlaneCallState.compareAndSet(
               DataPlaneCallState.IDLE, DataPlaneCallState.ACTIVE)) {
         return false;
@@ -439,8 +465,8 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     /**
      * Validates whether the body response uses unsupported gRPC message compression.
-     * If compression is unsupported, this method will cancel the call, transition the
-     * stream to a failed state, send an error to the external processor, and return false.
+     * If compression is unsupported, the ext_proc stream is treated as failed (see
+     * {@link #internalOnError}) and this method returns false.
      *
      * @param bodyResponse the response to validate
      * @return true if validation passes (compression is supported or not used),
@@ -452,20 +478,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             bodyResponse.getResponse().getBodyMutation();
         if (mutation.hasStreamedResponse()
             && mutation.getStreamedResponse().getGrpcMessageCompressed()) {
-          StatusRuntimeException ex = Status.UNAVAILABLE
-              .withDescription("gRPC message compression not supported in ext_proc")
-              .asRuntimeException();
-          synchronized (streamLock) {
-            if (markExtProcStreamFailed(extProcStreamState)) {
-              if (extProcClientCallRequestObserver != null) {
-                extProcClientCallRequestObserver.onError(ex);
-                extProcClientCallRequestObserver = null;
-              }
-            }
-          }
-          activateCall();
-          cancelDownstream("gRPC message compression not supported in ext_proc", ex);
-          closeExtProcStream();
+          String message = "gRPC message compression not supported in ext_proc";
+          internalOnError(
+              Status.UNAVAILABLE.withDescription(message).asRuntimeException(), message);
           return false;
         }
       }
@@ -504,8 +519,12 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
               boolean wasReady;
               synchronized (streamLock) {
                 wasReady = isReady();
-                downstreamToSidestreamWindow += update.getWindowIncrementDownstreamToSidestream();
-                upstreamToSidestreamWindow += update.getWindowIncrementUpstreamToSidestream();
+                downstreamToSidestreamWindow = LongMath.saturatedAdd(
+                    downstreamToSidestreamWindow,
+                    update.getWindowIncrementDownstreamToSidestream());
+                upstreamToSidestreamWindow = LongMath.saturatedAdd(
+                    upstreamToSidestreamWindow,
+                    update.getWindowIncrementUpstreamToSidestream());
                 drainPendingRequestBodyMessages();
                 drainPendingRequests();
                 if (wrappedListener != null) {
@@ -532,35 +551,88 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             }
 
             if (response.hasRequestHeaders()) {
-              EventType expected = expectedRequestResponse;
-              if (expected == null || expected != EventType.REQUEST_HEADERS) {
+              if (!isRequestHeaderConfigured()) {
                 internalOnError(Status.UNAVAILABLE
-                    .withDescription("Protocol error: received response out of order. Expected: " 
-                        + expected + ", Received: REQUEST_HEADERS")
+                    .withDescription("Protocol error: received response out of order. "
+                        + "Filter is not configured to send client headers.")
                     .asRuntimeException());
                 return;
               }
-              expectedRequestResponse = null;
+              RequestPhase phase = requestPhase.get();
+              if (phase.compareTo(RequestPhase.HEADERS_SENT) < 0) {
+                internalOnError(Status.UNAVAILABLE
+                    .withDescription("Protocol error: received response out of order. "
+                        + "Received request_headers before request_headers was sent.")
+                    .asRuntimeException());
+                return;
+              }
+              if (phase == RequestPhase.END_OF_STREAM_RECEIVED) {
+                internalOnError(Status.UNAVAILABLE
+                    .withDescription("Protocol error: received response out of order. "
+                        + "Received request_headers after end-of-stream in "
+                        + "client-to-server direction.")
+                    .asRuntimeException());
+                return;
+              }
+              if (phase == RequestPhase.HEADERS_RECEIVED) {
+                internalOnError(Status.UNAVAILABLE
+                    .withDescription("Protocol error: received response out of order. "
+                        + "Duplicate request_headers response.")
+                    .asRuntimeException());
+                return;
+              }
+              advancePhase(requestPhase, RequestPhase.HEADERS_RECEIVED);
             } else if (response.hasResponseHeaders()) {
-              EventType expected = expectedResponseResponse;
-              if (expected == null || expected != EventType.RESPONSE_HEADERS) {
+              if (!isResponseHeaderConfigured()) {
                 internalOnError(Status.UNAVAILABLE
-                    .withDescription("Protocol error: received response out of order. Expected: " 
-                        + expected + ", Received: RESPONSE_HEADERS")
+                    .withDescription("Protocol error: received response out of order. "
+                        + "Filter is not configured to send server headers.")
                     .asRuntimeException());
                 return;
               }
-              expectedResponseResponse = null;
+              ResponsePhase phase = responsePhase.get();
+              if (phase.compareTo(ResponsePhase.HEADERS_SENT) < 0) {
+                internalOnError(Status.UNAVAILABLE
+                    .withDescription("Protocol error: received response out of order. "
+                        + "Received response_headers before response_headers was sent.")
+                    .asRuntimeException());
+                return;
+              }
+              if (phase.compareTo(ResponsePhase.HEADERS_RECEIVED) >= 0) {
+                internalOnError(Status.UNAVAILABLE
+                    .withDescription("Protocol error: received response out of order. "
+                        + "Duplicate response_headers response.")
+                    .asRuntimeException());
+                return;
+              }
+              advancePhase(responsePhase, ResponsePhase.HEADERS_RECEIVED);
             } else if (response.hasResponseTrailers()) {
-              EventType expected = expectedResponseResponse;
-              if (expected == null || expected != EventType.RESPONSE_TRAILERS) {
+              if (!isResponseTrailerConfigured()) {
                 internalOnError(Status.UNAVAILABLE
-                    .withDescription("Protocol error: received response out of order. Expected: " 
-                        + expected + ", Received: RESPONSE_TRAILERS")
+                    .withDescription("Protocol error: received response out of order. "
+                        + "Filter is not configured to send server trailers.")
                     .asRuntimeException());
                 return;
               }
-              expectedResponseResponse = null;
+              ResponsePhase phase = responsePhase.get();
+              if (isResponseHeaderConfigured()
+                  && phase.compareTo(ResponsePhase.HEADERS_RECEIVED) < 0) {
+                internalOnError(Status.UNAVAILABLE
+                    .withDescription("Protocol error: received response out of order. "
+                        + "Received response_trailers before response_headers response.")
+                    .asRuntimeException());
+                return;
+              }
+              if (phase != ResponsePhase.TRAILERS_SENT) {
+                internalOnError(Status.UNAVAILABLE
+                    .withDescription("Protocol error: received response out of order. "
+                        + "Received response_trailers before response_trailers was sent.")
+                    .asRuntimeException());
+                return;
+              }
+              // No duplicate/after-end-of-stream check is needed: a response_trailers response
+              // completes the call and the external processor stream (see checkEndOfStream), after
+              // which any further protocol error would be a no-op.
             } else if (response.hasRequestBody()) {
               if (currentProcessingMode.getRequestBodyMode()
                   != ProcessingMode.BodySendMode.GRPC) {
@@ -575,11 +647,19 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                   || (response.getRequestDrainRequests()
                       && !requestEosSent.get()
                       && !requestDrainComplete.get());
-              if (!isRequestDrainActive
-                  && expectedRequestResponse == EventType.REQUEST_HEADERS) {
+              RequestPhase phase = requestPhase.get();
+              if (!isRequestDrainActive && phase == RequestPhase.HEADERS_SENT) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription(
                         "Protocol error: received request_body before request_headers response.")
+                    .asRuntimeException());
+                return;
+              }
+              if (phase == RequestPhase.END_OF_STREAM_RECEIVED) {
+                internalOnError(Status.UNAVAILABLE
+                    .withDescription(
+                        "Protocol error: received request_body after end-of-stream in "
+                            + "client-to-server direction.")
                     .asRuntimeException());
                 return;
               }
@@ -598,7 +678,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                       && !responseTrailersSent.get()
                       && !responseDrainComplete.get());
               if (!isResponseDrainActive
-                  && expectedResponseResponse == EventType.RESPONSE_HEADERS) {
+                  && responsePhase.get() == ResponsePhase.HEADERS_SENT) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription(
                         "Protocol error: received response_body before headers response.")
@@ -724,14 +804,10 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             synchronized (streamLock) {
               extProcClientCallRequestObserver = null;
             }
-            if (config.getObservabilityMode()
-                || (config.getFailureModeAllow() && !bodyMessageSentToExtProc.get())) {
+            if (shouldFailOpen()) {
               handleFailOpen(wrappedListener);
             } else {
-              String message = "External processor stream failed";
-              cancelDownstream(message, t);
-              wrappedListener.failWithError(
-                  Status.INTERNAL.withDescription(message).withCause(t));
+              failClosed(t);
             }
           }
         }
@@ -798,11 +874,11 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         }
         
         if (request.hasRequestHeaders()) {
-          expectedRequestResponse = EventType.REQUEST_HEADERS;
+          advancePhase(requestPhase, RequestPhase.HEADERS_SENT);
         } else if (request.hasResponseHeaders()) {
-          expectedResponseResponse = EventType.RESPONSE_HEADERS;
+          advancePhase(responsePhase, ResponsePhase.HEADERS_SENT);
         } else if (request.hasResponseTrailers()) {
-          expectedResponseResponse = EventType.RESPONSE_TRAILERS;
+          advancePhase(responsePhase, ResponsePhase.TRAILERS_SENT);
         }
 
         ProcessingRequest requestToSend = request;
@@ -863,8 +939,10 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                 .build());
         accumulatedWindowUpdateSidestreamToUpstream -= incrementUpstream;
         accumulatedWindowUpdateSidestreamToDownstream -= incrementDownstream;
-        sidestreamToUpstreamWindow += incrementUpstream;
-        sidestreamToDownstreamWindow += incrementDownstream;
+        sidestreamToUpstreamWindow =
+            LongMath.saturatedAdd(sidestreamToUpstreamWindow, incrementUpstream);
+        sidestreamToDownstreamWindow =
+            LongMath.saturatedAdd(sidestreamToDownstreamWindow, incrementDownstream);
       }
     }
 
@@ -887,8 +965,10 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         if (shouldSend) {
           accumulatedWindowUpdateSidestreamToUpstream -= incrementUpstream;
           accumulatedWindowUpdateSidestreamToDownstream -= incrementDownstream;
-          sidestreamToUpstreamWindow += incrementUpstream;
-          sidestreamToDownstreamWindow += incrementDownstream;
+          sidestreamToUpstreamWindow =
+              LongMath.saturatedAdd(sidestreamToUpstreamWindow, incrementUpstream);
+          sidestreamToDownstreamWindow =
+              LongMath.saturatedAdd(sidestreamToDownstreamWindow, incrementDownstream);
 
           sendToExtProc(ProcessingRequest.newBuilder()
               .setClientWindowUpdate(ProcessingRequest.ClientWindowUpdate.newBuilder()
@@ -950,23 +1030,58 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     }
 
     private void internalOnError(Throwable t) {
+      internalOnError(t, EXT_PROC_STREAM_FAILED_MESSAGE);
+    }
+
+    /**
+     * Treats the ext_proc stream as failed. If failing closed, the data plane RPC fails with
+     * INTERNAL and the given description.
+     */
+    private void internalOnError(Throwable t, String failClosedDescription) {
       if (markExtProcStreamFailed(extProcStreamState)) {
         synchronized (streamLock) {
           if (extProcClientCallRequestObserver != null) {
-            extProcClientCallRequestObserver.onError(t);
+            try {
+              extProcClientCallRequestObserver.onError(t);
+            } catch (Throwable ignored) {
+              // Ignore exception if observer is already closed/completed
+            }
             extProcClientCallRequestObserver = null;
           }
         }
-        if (config.getObservabilityMode()
-            || (config.getFailureModeAllow() && !bodyMessageSentToExtProc.get())) {
+        if (shouldFailOpen()) {
           handleFailOpen(wrappedListener);
         } else {
-          String message = "External processor stream failed";
-          cancelDownstream(message, t);
-          wrappedListener.failWithError(
-              Status.INTERNAL.withDescription(message).withCause(t));
+          failClosed(t, failClosedDescription);
         }
       }
+    }
+
+    /**
+     * Whether an ext_proc stream failure should let the data plane RPC continue. Per gRFC A93,
+     * the RPC fails with INTERNAL unless {@code failure_mode_allow} is set and the filter is in
+     * observability mode or has not yet sent any client or server messages to the ext_proc stream.
+     */
+    private boolean shouldFailOpen() {
+      return config.getFailureModeAllow()
+          && (config.getObservabilityMode() || !bodyMessageSentToExtProc.get());
+    }
+
+    /**
+     * Fails the data plane RPC with INTERNAL because the ext_proc stream failed and the filter is
+     * not allowed to fail open (gRFC A93). The caller is closed directly here rather than via the
+     * upstream {@code onClose}, because the server may already have closed (with its status
+     * buffered while waiting on ext_proc), in which case cancelling upstream produces no further
+     * callback. The caller is closed before cancelling upstream, so the upstream close resulting
+     * from the cancel is a no-op in {@code DataPlaneListener.onClose} (first close wins).
+     */
+    private void failClosed(Throwable cause) {
+      failClosed(cause, EXT_PROC_STREAM_FAILED_MESSAGE);
+    }
+
+    private void failClosed(Throwable cause, String description) {
+      wrappedListener.failWithError(Status.INTERNAL.withDescription(description).withCause(cause));
+      cancelDownstream(description, cause);
     }
 
     private void onReadyNotify() {
@@ -1336,6 +1451,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             }
           }
           if (isEndOfStream) {
+            advancePhase(requestPhase, RequestPhase.END_OF_STREAM_RECEIVED);
             boolean closeNow = false;
             synchronized (streamLock) {
               if (pendingUpstreamBodyMessages.isEmpty()) {
@@ -1479,7 +1595,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
     private void handleImmediateResponse(
         ImmediateResponse immediate, DataPlaneListener<RespT> listener)
         throws HeaderMutationDisallowedException {
-      Status status = Status.fromCodeValue(immediate.getGrpcStatus().getStatus());
+      Status status = immediate.hasGrpcStatus()
+          ? Status.fromCodeValue(immediate.getGrpcStatus().getStatus())
+          : Status.UNKNOWN;
       if (!immediate.getDetails().isEmpty()) {
         status = status.withDescription(immediate.getDetails());
       }
@@ -1606,9 +1724,8 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         } else {
           requestDrainComplete.set(true);
           requestDraining.set(false);
-          if (expectedRequestResponse == EventType.REQUEST_HEADERS) {
-            expectedRequestResponse = null;
-          }
+          // The drain replaces the request_headers response, if one was still outstanding.
+          advancePhase(requestPhase, RequestPhase.HEADERS_RECEIVED);
         }
       }
       if (unexpected) {
@@ -1836,13 +1953,16 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           ByteString bodyByteString = ByteString.readFrom((InputStream) message);
           // TODO: Consider having separate classes handling normal mode and observability mode
           if (dataPlaneClientCall.getConfig().getObservabilityMode()) {
-            sendResponseBodyToExtProc(bodyByteString, false);
+            // Deliver (or buffer) for the app before copying to ext_proc: an ext_proc failure
+            // reported inline during the send may close the call, after which no further
+            // messages may be delivered.
             if (savedHeaders != null) {
               savedMessages.add((RespT) new KnownLengthInputStream(bodyByteString));
             } else {
               dataPlaneClientCall.getCallContext().run(
                   () -> delegate().onMessage((RespT) bodyByteString.newInput()));
             }
+            sendResponseBodyToExtProc(bodyByteString, false);
           } else {
             if (dataPlaneClientCall.upstreamToSidestreamWindow <= 0 || !savedMessages.isEmpty()) {
               savedMessages.add((RespT) new KnownLengthInputStream(bodyByteString));
@@ -1885,25 +2005,17 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     @Override
     public void onClose(Status status, Metadata trailers) {
-      dataPlaneClientCall.setServerTrailersStartNanos(System.nanoTime());
-      ExtProcStreamState extProcStreamState =
-          dataPlaneClientCall.getExtProcStreamState().get();
-      if (extProcStreamState.isFailed()
-          && !dataPlaneClientCall.getConfig().getObservabilityMode()
-          && (!dataPlaneClientCall.getConfig().getFailureModeAllow()
-              || dataPlaneClientCall.bodyMessageSentToExtProc.get())) {
-        if (markDataPlaneCallClosed(dataPlaneClientCall.dataPlaneCallState)) {
-          Status finalStatus = Status.INTERNAL.withCause(status.getCause());
-          if (status.getDescription() != null) {
-            finalStatus = finalStatus.withDescription(status.getDescription());
-          } else {
-            finalStatus = finalStatus.withDescription("External processor stream failed");
-          }
-          proceedWithClose(finalStatus, new Metadata());
-        }
+      if (dataPlaneClientCall.dataPlaneCallState.get() == DataPlaneCallState.CLOSED) {
+        // The caller was already closed, e.g. directly on an ext_proc fail-closed failure. This
+        // is typically the upstream close resulting from cancelling the call.
         return;
       }
-      if (extProcStreamState.isCompleted()) {
+      dataPlaneClientCall.setServerTrailersStartNanos(System.nanoTime());
+      if (dataPlaneClientCall.getExtProcStreamState().get().isCompleted()) {
+        // The ext_proc stream is done, so the close is no longer gated on it. Genuine ext_proc
+        // failures have already closed the caller if failing closed (handled by the early return
+        // above), so a failed stream here means fail-open or an application-initiated cancel;
+        // either way, deliver the upstream close unchanged.
         if (markDataPlaneCallClosed(dataPlaneClientCall.dataPlaneCallState)) {
           proceedWithClose(status, trailers);
         }
@@ -1994,6 +2106,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       dataPlaneClientCall.getCallContext().run(() -> delegate().onHeaders(headers));
     }
 
+    /** Delivers the buffered server close, if any, unless the caller was already closed. */
     void proceedWithClose() {
       if (savedStatus != null) {
         if (markDataPlaneCallClosed(dataPlaneClientCall.dataPlaneCallState)) {
@@ -2080,9 +2193,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         proceedWithHeaders(headersToDeliver);
       }
       synchronized (dataPlaneClientCall.streamLock) {
-        if (dataPlaneClientCall.expectedResponseResponse == EventType.RESPONSE_HEADERS) {
-          dataPlaneClientCall.expectedResponseResponse = null;
-        }
+        // The drain replaces the response_headers response, if one was still outstanding.
+        DataPlaneClientCall.advancePhase(
+            dataPlaneClientCall.responsePhase, ResponsePhase.HEADERS_RECEIVED);
         savedHeaders = null;
       }
       // TODO: Respect remaining downstream request() credit when draining and unblocking after
