@@ -123,6 +123,8 @@ public class TestServiceClient {
   private String customCredentialsType;
   private boolean useTestCa;
   private boolean useOkHttp;
+  @VisibleForTesting
+  boolean useTestFlowControlWindow = true;
   private String defaultServiceAccount;
   private String serviceAccountKeyFile;
   private String oauthScope;
@@ -188,6 +190,8 @@ public class TestServiceClient {
         useTestCa = Boolean.parseBoolean(value);
       } else if ("use_okhttp".equals(key)) {
         useOkHttp = Boolean.parseBoolean(value);
+      } else if ("use_test_flow_control_window".equals(key)) {
+        useTestFlowControlWindow = Boolean.parseBoolean(value);
       } else if ("grpc_version".equals(key)) {
         if (!"2".equals(value)) {
           System.err.println("Only grpc version 2 is supported");
@@ -266,6 +270,10 @@ public class TestServiceClient {
           + "\n                              to have effect. Default " + c.useTestCa
           + "\n  --use_okhttp=true|false     Whether to use OkHttp instead of Netty. Default "
             + c.useOkHttp
+          + "\n  --use_test_flow_control_window=true|false"
+          + "\n                              Whether to override Netty's flow control window with"
+          + "\n                              TEST_FLOW_CONTROL_WINDOW (65 KiB). Default "
+            + c.useTestFlowControlWindow
           + "\n  --default_service_account   Email of GCE default service account. Default "
             + c.defaultServiceAccount
           + "\n  --service_account_key_file  Path to service account json key file."
@@ -323,7 +331,8 @@ public class TestServiceClient {
     tester.setUp();
   }
 
-  private synchronized void tearDown() {
+  @VisibleForTesting
+  synchronized void tearDown() {
     try {
       tester.tearDown();
       if (customBackendMetricsLoadBalancerProvider != null) {
@@ -696,7 +705,9 @@ public class TestServiceClient {
         } else {
           nettyBuilder = NettyChannelBuilder.forAddress(serverHost, serverPort, channelCredentials);
         }
-        nettyBuilder.flowControlWindow(AbstractInteropTest.TEST_FLOW_CONTROL_WINDOW);
+        if (useTestFlowControlWindow) {
+          nettyBuilder.flowControlWindow(AbstractInteropTest.TEST_FLOW_CONTROL_WINDOW);
+        }
         if (serverHostOverride != null) {
           nettyBuilder.overrideAuthority(serverHostOverride);
         }
