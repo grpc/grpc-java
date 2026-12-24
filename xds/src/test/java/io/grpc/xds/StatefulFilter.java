@@ -30,7 +30,6 @@ import io.grpc.ServerInterceptor;
 import java.util.ConcurrentModificationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.IntStream;
 import javax.annotation.Nullable;
@@ -59,18 +58,6 @@ class StatefulFilter implements Filter {
     this.requiresResponsePayloadAccess = requiresResponsePayloadAccess;
   }
 
-  @Override
-  public boolean requiresRequestPayloadAccess(
-      FilterConfig config, @Nullable FilterConfig overrideConfig) {
-    return requiresRequestPayloadAccess;
-  }
-
-  @Override
-  public boolean requiresResponsePayloadAccess(
-      FilterConfig config, @Nullable FilterConfig overrideConfig) {
-    return requiresResponsePayloadAccess;
-  }
-
   public boolean isShutdown() {
     return shutdown.get();
   }
@@ -87,7 +74,8 @@ class StatefulFilter implements Filter {
   @Override
   public ServerInterceptor buildServerInterceptor(
       FilterConfig config,
-      @Nullable FilterConfig overrideConfig) {
+      @Nullable FilterConfig overrideConfig,
+      ServerBuildContext context) {
     Config cfg = (Config) config;
     // TODO(sergiitk): to be replaced when name argument passed to the constructor.
     lastCfg = cfg.getConfig();
@@ -99,7 +87,13 @@ class StatefulFilter implements Filter {
   public ClientInterceptor buildClientInterceptor(
       FilterConfig config,
       @Nullable FilterConfig overrideConfig,
-      ScheduledExecutorService scheduler) {
+      ClientBuildContext context) {
+    if (requiresRequestPayloadAccess) {
+      context.requireRequestPayloadAccess();
+    }
+    if (requiresResponsePayloadAccess) {
+      context.requireResponsePayloadAccess();
+    }
     return new ClientInterceptor() {
       @Override
       public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(

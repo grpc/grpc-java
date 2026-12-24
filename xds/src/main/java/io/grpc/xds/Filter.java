@@ -17,15 +17,22 @@
 package io.grpc.xds;
 
 
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
+
 import com.google.auto.value.AutoValue;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
 import com.google.protobuf.Message;
 import io.grpc.ClientInterceptor;
 import io.grpc.MetricRecorder;
 import io.grpc.ServerInterceptor;
+import io.grpc.xds.FilterRegistry.FilterLookup;
 import io.grpc.xds.client.Bootstrapper.BootstrapInfo;
 import io.grpc.xds.client.Bootstrapper.ServerInfo;
 import java.io.Closeable;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
 import javax.annotation.Nullable;
@@ -82,14 +89,18 @@ interface Filter extends Closeable {
      * <p>For xDS gRPC clients, new filter instances are created per combination of:
      * <ol>
      *   <li><code>XdsNameResolver</code> instance,</li>
-     *   <li>Filter name+typeUrl in HttpConnectionManager (HCM) http_filters.</li>
+     *   <li>Filter name+typeUrl in HttpConnectionManager (HCM) http_filters. Nested filters (e.g.,
+     *       inside {@link CompositeFilter}) share the {@link NamedFilterConfig#filterStateKey()}
+     *       namespace with top-level filters.</li>
      * </ol>
      *
      * <p>For xDS-enabled gRPC servers, new filter instances are created per combination of:
      * <ol>
      *   <li>Server instance,</li>
      *   <li>FilterChain name,</li>
-     *   <li>Filter name+typeUrl in FilterChain's HCM.http_filters.</li>
+     *   <li>Filter name+typeUrl in FilterChain's HCM.http_filters. Nested filters (e.g., inside
+     *       {@link CompositeFilter}) share the {@link NamedFilterConfig#filterStateKey()} namespace
+     *       with top-level filters.</li>
      * </ol>
      */
     Filter newInstance(FilterContext context);
@@ -109,37 +120,124 @@ interface Filter extends Closeable {
         Message rawProtoMessage, FilterConfigParseContext context);
   }
 
+  /**
+   * Per-build context passed to {@link Filter#buildClientInterceptor}. Filters must only call
+   * {@link #requireRequestPayloadAccess()} or {@link #requireResponsePayloadAccess()} when
+   * returning a non-null interceptor, and must not retain a reference to this context after the
+   * build call returns.
+   */
+  final class ClientBuildContext {
+    private final ScheduledExecutorService scheduler;
+    @Nullable private final FilterLookup filterLookup;
+    private boolean requiresRequestPayload;
+    private boolean requiresResponsePayload;
+
+    ClientBuildContext(ScheduledExecutorService scheduler, FilterLookup filterLookup) {
+      this.scheduler = checkNotNull(scheduler, "scheduler");
+      this.filterLookup = checkNotNull(filterLookup, "filterLookup");
+    }
+
+    private ClientBuildContext(ScheduledExecutorService scheduler) {
+      this.scheduler = checkNotNull(scheduler, "scheduler");
+      this.filterLookup = null;
+    }
+
+    @VisibleForTesting
+    static ClientBuildContext forTesting(ScheduledExecutorService scheduler) {
+      return new ClientBuildContext(scheduler);
+    }
+
+    ScheduledExecutorService scheduler() {
+      return scheduler;
+    }
+
+    void requireRequestPayloadAccess() {
+      requiresRequestPayload = true;
+    }
+
+    void requireResponsePayloadAccess() {
+      requiresResponsePayload = true;
+    }
+
+    boolean requiresRequestPayloadAccess() {
+      return requiresRequestPayload;
+    }
+
+    boolean requiresResponsePayloadAccess() {
+      return requiresResponsePayload;
+    }
+
+    ClientInterceptor buildNestedInterceptorChain(List<NamedFilterConfig> nested) {
+      checkNotNull(nested, "nested");
+      List<ClientInterceptor> interceptors = new ArrayList<>(nested.size());
+      for (NamedFilterConfig cfg : nested) {
+        checkNotNull(cfg, "nested element");
+        checkState(
+            filterLookup != null, "No filter lookup configured for %s", cfg.filterStateKey());
+        Filter filter = filterLookup.getOrCreate(cfg);
+        ClientBuildContext childContext = new ClientBuildContext(scheduler, filterLookup);
+        ClientInterceptor interceptor =
+            filter.buildClientInterceptor(cfg.filterConfig, null, childContext);
+        if (interceptor != null) {
+          interceptors.add(interceptor);
+          requiresRequestPayload |= childContext.requiresRequestPayload;
+          requiresResponsePayload |= childContext.requiresResponsePayload;
+        }
+      }
+      return FilterUtils.combineClientInterceptors(interceptors);
+    }
+  }
+
+  /**
+   * Per-build context passed to {@link Filter#buildServerInterceptor}. Filters must not retain a
+   * reference to this context after the build call returns.
+   */
+  final class ServerBuildContext {
+    private static final ServerBuildContext EMPTY = new ServerBuildContext();
+
+    @Nullable private final FilterLookup filterLookup;
+
+    private ServerBuildContext() {
+      this.filterLookup = null;
+    }
+
+    ServerBuildContext(FilterLookup filterLookup) {
+      this.filterLookup = checkNotNull(filterLookup, "filterLookup");
+    }
+
+    static ServerBuildContext empty() {
+      return EMPTY;
+    }
+
+    ServerInterceptor buildNestedInterceptorChain(List<NamedFilterConfig> nested) {
+      checkNotNull(nested, "nested");
+      List<ServerInterceptor> interceptors = new ArrayList<>(nested.size());
+      for (NamedFilterConfig cfg : nested) {
+        checkNotNull(cfg, "nested element");
+        checkState(
+            filterLookup != null, "No filter lookup configured for %s", cfg.filterStateKey());
+        Filter filter = filterLookup.getOrCreate(cfg);
+        ServerInterceptor interceptor = filter.buildServerInterceptor(cfg.filterConfig, null, this);
+        if (interceptor != null) {
+          interceptors.add(interceptor);
+        }
+      }
+      return FilterUtils.combineServerInterceptors(interceptors);
+    }
+  }
+
   /** Uses the FilterConfigs produced above to produce an HTTP filter interceptor for clients. */
   @Nullable
   default ClientInterceptor buildClientInterceptor(
-      FilterConfig config, @Nullable FilterConfig overrideConfig,
-      ScheduledExecutorService scheduler) {
+      FilterConfig config, @Nullable FilterConfig overrideConfig, ClientBuildContext context) {
     return null;
   }
 
   /** Uses the FilterConfigs produced above to produce an HTTP filter interceptor for the server. */
   @Nullable
   default ServerInterceptor buildServerInterceptor(
-      FilterConfig config, @Nullable FilterConfig overrideConfig) {
+      FilterConfig config, @Nullable FilterConfig overrideConfig, ServerBuildContext context) {
     return null;
-  }
-
-  /**
-   * Returns true if this filter requires access to the request message payloads for the given
-   * configuration.
-   */
-  default boolean requiresRequestPayloadAccess(
-      FilterConfig config, @Nullable FilterConfig overrideConfig) {
-    return false;
-  }
-
-  /**
-   * Returns true if this filter requires access to the response message payloads for the given
-   * configuration.
-   */
-  default boolean requiresResponsePayloadAccess(
-      FilterConfig config, @Nullable FilterConfig overrideConfig) {
-    return false;
   }
 
   /**
@@ -153,12 +251,27 @@ interface Filter extends Closeable {
   /** Context carrying dynamic metadata for a filter. */
   @AutoValue
   abstract static class FilterConfigParseContext {
+    /**
+     * Maximum recursion depth permitted when parsing nested HTTP filter configs, per gRFC A103.
+     */
+    static final int MAX_RECURSION_DEPTH = 8;
+
     abstract BootstrapInfo bootstrapInfo();
 
     abstract ServerInfo serverInfo();
 
+    /**
+     * Number of enclosing filter configs surrounding the config currently being parsed (0 at top
+     * level).
+     */
+    abstract int recursionDepth();
+
+    abstract FilterRegistry filterRegistry();
+
+    abstract Builder toBuilder();
+
     static Builder builder() {
-      return new AutoValue_Filter_FilterConfigParseContext.Builder();
+      return new AutoValue_Filter_FilterConfigParseContext.Builder().recursionDepth(0);
     }
 
     @AutoValue.Builder
@@ -166,6 +279,10 @@ interface Filter extends Closeable {
       abstract Builder bootstrapInfo(BootstrapInfo info);
 
       abstract Builder serverInfo(ServerInfo info);
+
+      abstract Builder recursionDepth(int depth);
+
+      abstract Builder filterRegistry(FilterRegistry filterRegistry);
 
       abstract FilterConfigParseContext build();
     }

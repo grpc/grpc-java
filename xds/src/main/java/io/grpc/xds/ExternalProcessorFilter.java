@@ -41,7 +41,6 @@ import io.grpc.xds.internal.headermutations.HeaderMutationRulesParseException;
 import io.grpc.xds.internal.headermutations.HeaderMutationRulesParser;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 
@@ -123,40 +122,22 @@ public class ExternalProcessorFilter implements Filter {
   @Nullable
   @Override
   public ClientInterceptor buildClientInterceptor(FilterConfig filterConfig,
-      @Nullable FilterConfig overrideConfig, ScheduledExecutorService scheduler) {
+      @Nullable FilterConfig overrideConfig, ClientBuildContext buildContext) {
     ExternalProcessorFilterConfig extProcFilterConfig =
         (ExternalProcessorFilterConfig) filterConfig;
     if (overrideConfig != null) {
       extProcFilterConfig = mergeConfigs(extProcFilterConfig,
           (ExternalProcessorFilterOverrideConfig) overrideConfig);
+    }
+    ProcessingMode mode = extProcFilterConfig.getExternalProcessor().getProcessingMode();
+    if (mode.getRequestBodyMode() != ProcessingMode.BodySendMode.NONE) {
+      buildContext.requireRequestPayloadAccess();
+    }
+    if (mode.getResponseBodyMode() != ProcessingMode.BodySendMode.NONE) {
+      buildContext.requireResponsePayloadAccess();
     }
     return new ExternalProcessorClientInterceptor(
-        extProcFilterConfig, cachedChannelManager, scheduler, context);
-  }
-
-  @Override
-  public boolean requiresRequestPayloadAccess(
-      FilterConfig filterConfig, @Nullable FilterConfig overrideConfig) {
-    ProcessingMode mode = getProcessingMode(filterConfig, overrideConfig);
-    return mode.getRequestBodyMode() != ProcessingMode.BodySendMode.NONE;
-  }
-
-  @Override
-  public boolean requiresResponsePayloadAccess(
-      FilterConfig filterConfig, @Nullable FilterConfig overrideConfig) {
-    ProcessingMode mode = getProcessingMode(filterConfig, overrideConfig);
-    return mode.getResponseBodyMode() != ProcessingMode.BodySendMode.NONE;
-  }
-
-  private static ProcessingMode getProcessingMode(
-      FilterConfig filterConfig, @Nullable FilterConfig overrideConfig) {
-    ExternalProcessorFilterConfig extProcFilterConfig =
-        (ExternalProcessorFilterConfig) filterConfig;
-    if (overrideConfig != null) {
-      extProcFilterConfig = mergeConfigs(extProcFilterConfig,
-          (ExternalProcessorFilterOverrideConfig) overrideConfig);
-    }
-    return extProcFilterConfig.getExternalProcessor().getProcessingMode();
+        extProcFilterConfig, cachedChannelManager, buildContext.scheduler(), context);
   }
 
   private static ExternalProcessorFilterConfig mergeConfigs(

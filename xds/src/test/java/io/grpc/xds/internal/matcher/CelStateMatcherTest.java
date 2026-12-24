@@ -103,13 +103,13 @@ public class CelStateMatcherTest {
         .setOnNoMatch(Matcher.OnMatch.newBuilder()
             .setAction(TypedExtensionConfig.newBuilder().setName("no-match")))
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     MatchContext context = MatchContext.newBuilder()
         .setPath("/good")
         .setMetadata(new Metadata())
         .setId("123")
         .build();
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     TypedExtensionConfig action = result.actions.get(result.actions.size() - 1);
     assertThat(action.getName()).isEqualTo("action1");
@@ -189,14 +189,14 @@ public class CelStateMatcherTest {
             .setAction(TypedExtensionConfig.newBuilder().setName("no-match")))
         .build();
 
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     MatchContext context = MatchContext.newBuilder()
         .setPath("not-an-int")
         .setMetadata(new Metadata())
         .setId("1")
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     assertThat(result.actions.get(result.actions.size() - 1).getName()).isEqualTo("no-match");
   }
@@ -261,7 +261,7 @@ public class CelStateMatcherTest {
         .setOnNoMatch(Matcher.OnMatch.newBuilder()
             .setAction(TypedExtensionConfig.newBuilder().setName("no-match")))
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     
     Metadata headers = new Metadata();
     headers.put(Metadata.Key.of("x-test", Metadata.ASCII_STRING_MARSHALLER), "value");
@@ -271,7 +271,7 @@ public class CelStateMatcherTest {
         .setId("123")
         .build();
 
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     TypedExtensionConfig action = result.actions.get(result.actions.size() - 1);
     assertThat(action.getName()).isEqualTo("matched");
   }
@@ -295,7 +295,7 @@ public class CelStateMatcherTest {
         .setOnNoMatch(Matcher.OnMatch.newBuilder()
             .setAction(TypedExtensionConfig.newBuilder().setName("no-match")))
         .build();
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     
     MatchContext context = MatchContext.newBuilder()
         .setPath("/path/without/query")
@@ -303,7 +303,7 @@ public class CelStateMatcherTest {
         .setId("123")
         .build();
     
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
     assertThat(result.matched).isTrue();
     assertThat(result.actions.get(result.actions.size() - 1).getName()).isEqualTo("matched");
   }
@@ -313,7 +313,7 @@ public class CelStateMatcherTest {
     // request.headers == {'a':'1','b':'2','c':'3'} requires entrySet(),
     // which throws UnsupportedOperationException
     // We want to ensure this is caught and treated as a mismatch or error, not a crash.
-    // HeadersWrapper has 3 pseudo headers and 1 host alias by default, so size is 4.
+    // HeadersWrapper has 3 pseudo headers and 1 host alias when populated, so size is 4.
     // We match size to force entrySet check.
     CelMatcher celMatcher = createCelMatcher(
         "request.headers == {'a':'1','b':'2','c':'3','d':'4'}");
@@ -334,11 +334,14 @@ public class CelStateMatcherTest {
             .setAction(TypedExtensionConfig.newBuilder().setName("no-match")))
         .build();
 
-    UnifiedMatcher matcher = UnifiedMatcher.fromProto(proto);
+    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     MatchContext context = MatchContext.newBuilder()
         .setMetadata(new Metadata())
+        .setPath("/")
+        .setMethod("POST")
+        .setHost("h")
         .build();
-    MatchResult result = matcher.match(context);
+    MatchResult<TypedExtensionConfig> result = matcher.match(context);
 
     assertThat(result.matched).isTrue();
     assertThat(result.actions).isNotEmpty();

@@ -56,6 +56,7 @@ import io.grpc.testing.GrpcCleanupRule;
 import io.grpc.testing.protobuf.SimpleRequest;
 import io.grpc.testing.protobuf.SimpleResponse;
 import io.grpc.testing.protobuf.SimpleServiceGrpc;
+import io.grpc.xds.Filter.ClientBuildContext;
 import io.grpc.xds.internal.extauthz.ExtAuthzConfig;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import java.util.concurrent.Executors;
@@ -187,7 +188,8 @@ public class ExtAuthzFilterTest {
     extAuthzConfig = buildExtAuthzConfig();
     ExtAuthzFilter.ExtAuthzFilterConfig filterConfig =
         new ExtAuthzFilter.ExtAuthzFilterConfig(extAuthzConfig);
-    ClientInterceptor created = filter.buildClientInterceptor(filterConfig, null, scheduler);
+    ClientInterceptor created =
+        filter.buildClientInterceptor(filterConfig, null, ClientBuildContext.forTesting(scheduler));
     assertThat(created).isNotNull();
   }
 
@@ -218,7 +220,8 @@ public class ExtAuthzFilterTest {
 
     ExtAuthzFilter.ExtAuthzFilterConfig filterConfig =
         new ExtAuthzFilter.ExtAuthzFilterConfig(configWithTimeout);
-    ClientInterceptor created = filter.buildClientInterceptor(filterConfig, null, scheduler);
+    ClientInterceptor created =
+        filter.buildClientInterceptor(filterConfig, null, ClientBuildContext.forTesting(scheduler));
     assertThat(created).isInstanceOf(ExtAuthzFilter.ExtAuthzClientInterceptor.class);
     ExtAuthzFilter.ExtAuthzClientInterceptor interceptor =
         (ExtAuthzFilter.ExtAuthzClientInterceptor) created;
@@ -233,14 +236,16 @@ public class ExtAuthzFilterTest {
     extAuthzConfig = buildExtAuthzConfig();
     ClientInterceptor interceptor =
         filter.buildClientInterceptor(new ExtAuthzFilter.ExtAuthzFilterConfig(extAuthzConfig),
-            new ExtAuthzFilter.ExtAuthzFilterConfigOverride(), scheduler);
+            new ExtAuthzFilter.ExtAuthzFilterConfigOverride(),
+            ClientBuildContext.forTesting(scheduler));
     assertThat(interceptor).isNull();
   }
 
   @Test
   public void buildClientInterceptor_wrongConfigType_returnsNull() {
     ClientInterceptor interceptor =
-        filter.buildClientInterceptor(mock(Filter.FilterConfig.class), null, scheduler);
+        filter.buildClientInterceptor(
+            mock(Filter.FilterConfig.class), null, ClientBuildContext.forTesting(scheduler));
     assertThat(interceptor).isNull();
   }
 
@@ -248,7 +253,9 @@ public class ExtAuthzFilterTest {
   public void close_shouldShutdownChannel() {
     extAuthzConfig = buildExtAuthzConfig();
     filter.buildClientInterceptor(
-        new ExtAuthzFilter.ExtAuthzFilterConfig(extAuthzConfig), null, scheduler);
+        new ExtAuthzFilter.ExtAuthzFilterConfig(extAuthzConfig),
+        null,
+        ClientBuildContext.forTesting(scheduler));
     filter.close();
     assertThat(channel.isShutdown()).isTrue();
   }
@@ -281,7 +288,8 @@ public class ExtAuthzFilterTest {
 
     ExtAuthzFilter.ExtAuthzFilterConfig filterConfig =
         new ExtAuthzFilter.ExtAuthzFilterConfig(configWithCreds);
-    ClientInterceptor created = filter.buildClientInterceptor(filterConfig, null, scheduler);
+    ClientInterceptor created =
+        filter.buildClientInterceptor(filterConfig, null, ClientBuildContext.forTesting(scheduler));
     assertThat(created).isInstanceOf(ExtAuthzFilter.ExtAuthzClientInterceptor.class);
     ExtAuthzFilter.ExtAuthzClientInterceptor interceptor =
         (ExtAuthzFilter.ExtAuthzClientInterceptor) created;
@@ -310,7 +318,8 @@ public class ExtAuthzFilterTest {
 
     ExtAuthzFilter.ExtAuthzFilterConfig filterConfig =
         new ExtAuthzFilter.ExtAuthzFilterConfig(config);
-    ClientInterceptor interceptor = filter.buildClientInterceptor(filterConfig, null, scheduler);
+    ClientInterceptor interceptor =
+        filter.buildClientInterceptor(filterConfig, null, ClientBuildContext.forTesting(scheduler));
     assertThat(interceptor).isNotNull();
 
     ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
@@ -346,7 +355,8 @@ public class ExtAuthzFilterTest {
 
     ExtAuthzFilter.ExtAuthzFilterConfig filterConfig =
         new ExtAuthzFilter.ExtAuthzFilterConfig(config);
-    ClientInterceptor interceptor = filter.buildClientInterceptor(filterConfig, null, scheduler);
+    ClientInterceptor interceptor =
+        filter.buildClientInterceptor(filterConfig, null, ClientBuildContext.forTesting(scheduler));
     assertThat(interceptor).isNotNull();
 
     // Drive a real RPC through the interceptor — filter is disabled
@@ -386,7 +396,8 @@ public class ExtAuthzFilterTest {
     // Use buildClientInterceptor which creates real internal components
     ExtAuthzFilter.ExtAuthzFilterConfig filterConfig =
         new ExtAuthzFilter.ExtAuthzFilterConfig(extAuthzConfig);
-    ClientInterceptor interceptor = filter.buildClientInterceptor(filterConfig, null, scheduler);
+    ClientInterceptor interceptor =
+        filter.buildClientInterceptor(filterConfig, null, ClientBuildContext.forTesting(scheduler));
     assertThat(interceptor).isNotNull();
 
     ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
@@ -424,7 +435,8 @@ public class ExtAuthzFilterTest {
     // Use buildClientInterceptor which creates real internal components
     ExtAuthzFilter.ExtAuthzFilterConfig filterConfig =
         new ExtAuthzFilter.ExtAuthzFilterConfig(extAuthzConfig);
-    ClientInterceptor interceptor = filter.buildClientInterceptor(filterConfig, null, scheduler);
+    ClientInterceptor interceptor =
+        filter.buildClientInterceptor(filterConfig, null, ClientBuildContext.forTesting(scheduler));
     assertThat(interceptor).isNotNull();
 
     ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
@@ -452,7 +464,8 @@ public class ExtAuthzFilterTest {
     }).when(mockAuthzService).check(any(CheckRequest.class), any());
 
     ClientInterceptor interceptor = filter.buildClientInterceptor(
-        new ExtAuthzFilter.ExtAuthzFilterConfig(buildExtAuthzConfig()), null, scheduler);
+        new ExtAuthzFilter.ExtAuthzFilterConfig(buildExtAuthzConfig()), null,
+        ClientBuildContext.forTesting(scheduler));
     ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
         SimpleServiceGrpc.getUnaryRpcMethod(), callOptions, channel);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
@@ -477,7 +490,7 @@ public class ExtAuthzFilterTest {
 
     ClientInterceptor interceptor = filter.buildClientInterceptor(
         new ExtAuthzFilter.ExtAuthzFilterConfig(buildExtAuthzConfig(100, false)),
-        null, scheduler);
+        null, ClientBuildContext.forTesting(scheduler));
     ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
         SimpleServiceGrpc.getUnaryRpcMethod(), callOptions, channel);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
@@ -500,7 +513,7 @@ public class ExtAuthzFilterTest {
 
     ClientInterceptor interceptor = filter.buildClientInterceptor(
         new ExtAuthzFilter.ExtAuthzFilterConfig(buildExtAuthzConfig(100, false)),
-        null, scheduler);
+        null, ClientBuildContext.forTesting(scheduler));
     ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
         SimpleServiceGrpc.getUnaryRpcMethod(), callOptions, channel);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
@@ -529,7 +542,8 @@ public class ExtAuthzFilterTest {
     }).when(mockAuthzService).check(any(CheckRequest.class), any());
 
     ClientInterceptor interceptor = filter.buildClientInterceptor(
-        new ExtAuthzFilter.ExtAuthzFilterConfig(buildExtAuthzConfig()), null, scheduler);
+        new ExtAuthzFilter.ExtAuthzFilterConfig(buildExtAuthzConfig()), null,
+        ClientBuildContext.forTesting(scheduler));
     ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
         SimpleServiceGrpc.getUnaryRpcMethod(), callOptions, channel);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
@@ -561,7 +575,7 @@ public class ExtAuthzFilterTest {
 
     ClientInterceptor interceptor = filter.buildClientInterceptor(
         new ExtAuthzFilter.ExtAuthzFilterConfig(buildExtAuthzConfig(100, false)),
-        null, scheduler);
+        null, ClientBuildContext.forTesting(scheduler));
     ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
         SimpleServiceGrpc.getUnaryRpcMethod(), callOptions, channel);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
@@ -589,7 +603,8 @@ public class ExtAuthzFilterTest {
     }).when(mockAuthzService).check(any(CheckRequest.class), any());
 
     ClientInterceptor interceptor = filter.buildClientInterceptor(
-        new ExtAuthzFilter.ExtAuthzFilterConfig(buildExtAuthzConfig()), null, scheduler);
+        new ExtAuthzFilter.ExtAuthzFilterConfig(buildExtAuthzConfig()), null,
+        ClientBuildContext.forTesting(scheduler));
     ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
         SimpleServiceGrpc.getUnaryRpcMethod(), callOptions, channel);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
@@ -615,7 +630,8 @@ public class ExtAuthzFilterTest {
     // Use buildClientInterceptor which creates real internal components
     ExtAuthzFilter.ExtAuthzFilterConfig filterConfig =
         new ExtAuthzFilter.ExtAuthzFilterConfig(extAuthzConfig);
-    ClientInterceptor interceptor = filter.buildClientInterceptor(filterConfig, null, scheduler);
+    ClientInterceptor interceptor =
+        filter.buildClientInterceptor(filterConfig, null, ClientBuildContext.forTesting(scheduler));
     assertThat(interceptor).isNotNull();
 
     ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
@@ -651,6 +667,7 @@ public class ExtAuthzFilterTest {
     return Filter.FilterConfigParseContext.builder()
         .bootstrapInfo(dummyBootstrapInfo())
         .serverInfo(dummyServerInfo())
+        .filterRegistry(FilterRegistry.getDefaultRegistry())
         .build();
   }
 

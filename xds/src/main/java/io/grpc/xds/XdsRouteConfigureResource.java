@@ -214,6 +214,7 @@ class XdsRouteConfigureResource extends XdsResourceType<RdsUpdate> {
     Filter.FilterConfigParseContext context = Filter.FilterConfigParseContext.builder()
         .bootstrapInfo(args.getBootstrapInfo())
         .serverInfo(args.getServerInfo())
+        .filterRegistry(filterRegistry)
         .build();
     Map<String, FilterConfig> overrideConfigs = new HashMap<>();
     for (String name : rawFilterConfigMap.keySet()) {
@@ -231,24 +232,16 @@ class XdsRouteConfigureResource extends XdsResourceType<RdsUpdate> {
         }
         isOptional = filterConfig.getIsOptional();
         anyConfig = filterConfig.getConfig();
-        typeUrl = anyConfig.getTypeUrl();
       }
-      Message rawConfig = anyConfig;
+      FilterUtils.UnpackedFilterConfig unpacked;
       try {
-        if (typeUrl.equals(TYPE_URL_TYPED_STRUCT_UDPA)) {
-          TypedStruct typedStruct = anyConfig.unpack(TypedStruct.class);
-          typeUrl = typedStruct.getTypeUrl();
-          rawConfig = typedStruct.getValue();
-        } else if (typeUrl.equals(TYPE_URL_TYPED_STRUCT)) {
-          com.github.xds.type.v3.TypedStruct newTypedStruct =
-              anyConfig.unpack(com.github.xds.type.v3.TypedStruct.class);
-          typeUrl = newTypedStruct.getTypeUrl();
-          rawConfig = newTypedStruct.getValue();
-        }
+        unpacked = FilterUtils.unpackTypedStruct(anyConfig);
       } catch (InvalidProtocolBufferException e) {
         return StructOrError.fromError(
             "FilterConfig [" + name + "] contains invalid proto: " + e);
       }
+      typeUrl = unpacked.typeUrl;
+      Message rawConfig = unpacked.rawConfig;
       Filter.Provider provider = filterRegistry.get(typeUrl);
       if (provider == null) {
         if (isOptional) {

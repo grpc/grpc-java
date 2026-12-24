@@ -18,7 +18,6 @@ package io.grpc.xds.internal.matcher;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 
-import com.github.xds.core.v3.TypedExtensionConfig;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -26,12 +25,12 @@ import java.util.List;
 /**
  * Result of a matching operation.
  */
-final class MatchResult {
-  final List<TypedExtensionConfig> actions;
-  final boolean matched;
+public final class MatchResult<A> {
+  public final List<A> actions;
+  public final boolean matched;
 
   private MatchResult(
-      List<TypedExtensionConfig> actions,
+      List<A> actions,
       boolean matched) {
     this.actions =
         Collections.unmodifiableList(
@@ -42,25 +41,25 @@ final class MatchResult {
   /**
    * Creates a result indicating a successful match with a terminal action.
    */
-  static MatchResult create(List<TypedExtensionConfig> actions) {
-    return new MatchResult(actions, true);
+  static <A> MatchResult<A> create(List<A> actions) {
+    return new MatchResult<>(actions, true);
   }
 
   /**
    * Creates a result indicating a match with a terminal action and no accumulated actions.
    */
-  static MatchResult create(TypedExtensionConfig action) {
-    return new MatchResult(Collections.singletonList(action), true);
+  static <A> MatchResult<A> create(A action) {
+    return new MatchResult<>(Collections.singletonList(action), true);
   }
 
   /**
    * Creates a result indicating no terminal match, but potentially with accumulated actions.
    */
-  static MatchResult noMatch(List<TypedExtensionConfig> actions) {
-    return new MatchResult(actions, false);
+  static <A> MatchResult<A> noMatch(List<A> actions) {
+    return new MatchResult<>(actions, false);
   }
   
-  static MatchResult noMatch() {
-    return new MatchResult(Collections.emptyList(), false);
+  static <A> MatchResult<A> noMatch() {
+    return new MatchResult<>(Collections.emptyList(), false);
   }
 }
