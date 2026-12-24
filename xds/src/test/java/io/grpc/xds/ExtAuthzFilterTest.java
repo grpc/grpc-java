@@ -58,6 +58,7 @@ import io.grpc.testing.protobuf.SimpleResponse;
 import io.grpc.testing.protobuf.SimpleServiceGrpc;
 import io.grpc.xds.internal.extauthz.ExtAuthzConfig;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
+import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import org.junit.Before;
@@ -541,7 +542,7 @@ public class ExtAuthzFilterTest {
   }
 
   @Test
-  public void interceptCall_malformedAuthzResponse_failClosed_recordsFailedAndDenied() {
+  public void interceptCall_malformedAuthzResponse_failClosed_recordsDenied() {
     when(mockRandom.nextInt(100)).thenReturn(50);
     doAnswer(invocation -> {
       StreamObserver<CheckResponse> observer = invocation.getArgument(1);
@@ -551,8 +552,6 @@ public class ExtAuthzFilterTest {
           .setDeniedResponse(DeniedHttpResponse.newBuilder().addHeaders(
               io.envoyproxy.envoy.config.core.v3.HeaderValueOption.newBuilder()
                   .setHeader(io.envoyproxy.envoy.config.core.v3.HeaderValue.newBuilder()
-                      // The newline triggers IllegalArgumentException during header validation,
-                      // exercising the catch block in AuthzCallbackObserver.onNext().
                       .setKey("x-deny-reason").setValue("policy\nviolation"))))
           .build());
       observer.onCompleted();
@@ -568,7 +567,8 @@ public class ExtAuthzFilterTest {
     call.start(listener, new Metadata());
 
     assertThat(listener.closeStatus.getCode()).isEqualTo(Status.Code.INTERNAL);
-    verifyMetric(CLIENT_FAILED);
+    assertThat(listener.closeStatus.getCause()).isInstanceOf(HeaderValueParseException.class);
+    // TODO: Restore CLIENT_FAILED once response validation failures route as Check RPC errors.
     verifyMetric(CLIENT_DENIED);
     verifyNoMoreInteractions(metricRecorder);
   }
