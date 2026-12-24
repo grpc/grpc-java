@@ -26,6 +26,7 @@ import com.google.common.base.MoreObjects;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.protobuf.Duration;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
@@ -141,12 +142,12 @@ class XdsClusterResource extends XdsResourceType<CdsUpdate> {
 
   @VisibleForTesting
   static CdsUpdate processCluster(Cluster cluster,
-                                  @Nullable BootstrapInfo bootstrapInfo,
+                                  BootstrapInfo bootstrapInfo,
                                   ServerInfo serverInfo,
                                   LoadBalancerRegistry loadBalancerRegistry)
       throws ResourceInvalidException {
-    Set<String> certProviderInstances = null;
-    if (bootstrapInfo != null && bootstrapInfo.certProviders() != null) {
+    Set<String> certProviderInstances = ImmutableSet.of();
+    if (bootstrapInfo.certProviders() != null) {
       certProviderInstances = bootstrapInfo.certProviders().keySet();
     }
     StructOrError<CdsUpdate.Builder> structOrError;

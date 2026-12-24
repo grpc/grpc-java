@@ -19,6 +19,7 @@ package io.grpc.xds;
 import static com.google.common.truth.Truth.assertThat;
 import static io.envoyproxy.envoy.config.route.v3.RouteAction.ClusterSpecifierCase.CLUSTER_SPECIFIER_PLUGIN;
 import static io.grpc.xds.XdsEndpointResource.GRPC_EXPERIMENTAL_XDS_DUALSTACK_ENDPOINTS;
+import static io.grpc.xds.XdsTestUtils.EMPTY_BOOTSTRAP;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 
@@ -2367,7 +2368,7 @@ public class GrpcXdsClientImplDataTest {
         .build();
 
     CdsUpdate update = XdsClusterResource.processCluster(
-        cluster, null, LRS_SERVER_INFO,
+        cluster, EMPTY_BOOTSTRAP, LRS_SERVER_INFO,
         LoadBalancerRegistry.getDefaultRegistry());
     assertThat(update.lbPolicyConfig()).isEqualTo(
         GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(Arrays.asList(
@@ -2391,7 +2392,7 @@ public class GrpcXdsClientImplDataTest {
         .build();
 
     CdsUpdate update = XdsClusterResource.processCluster(
-        cluster, null, LRS_SERVER_INFO,
+        cluster, EMPTY_BOOTSTRAP, LRS_SERVER_INFO,
         LoadBalancerRegistry.getDefaultRegistry());
     assertThat(update.lbPolicyConfig()).isEqualTo(
         GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(Arrays.asList(
@@ -2442,7 +2443,7 @@ public class GrpcXdsClientImplDataTest {
                    .build())
               .build();
     CdsUpdate update = XdsClusterResource.processCluster(
-            cluster, null, LRS_SERVER_INFO,
+            cluster, EMPTY_BOOTSTRAP, LRS_SERVER_INFO,
             LoadBalancerRegistry.getDefaultRegistry());
     assertThat(update.lbPolicyConfig()).isEqualTo(
         GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(Arrays.asList(
@@ -2566,7 +2567,7 @@ public class GrpcXdsClientImplDataTest {
         .build();
 
     ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
-            XdsClusterResource.processCluster(cluster, null, LRS_SERVER_INFO,
+            XdsClusterResource.processCluster(cluster, EMPTY_BOOTSTRAP, LRS_SERVER_INFO,
             LoadBalancerRegistry.getDefaultRegistry()));
     assertThat(e).hasMessageThat().isEqualTo(
         "Cluster cluster-foo.googleapis.com: transport-socket-matches not supported.");
@@ -2585,7 +2586,7 @@ public class GrpcXdsClientImplDataTest {
                 .setServiceName("service-foo.googleapis.com"))
         .setLbPolicy(LbPolicy.ROUND_ROBIN)
         .build();
-    XdsClusterResource.processCluster(cluster1, null, LRS_SERVER_INFO,
+    XdsClusterResource.processCluster(cluster1, EMPTY_BOOTSTRAP, LRS_SERVER_INFO,
         LoadBalancerRegistry.getDefaultRegistry());
 
     Cluster cluster2 = Cluster.newBuilder()
@@ -2599,7 +2600,7 @@ public class GrpcXdsClientImplDataTest {
                 .setServiceName("service-foo.googleapis.com"))
         .setLbPolicy(LbPolicy.ROUND_ROBIN)
         .build();
-    XdsClusterResource.processCluster(cluster2, null, LRS_SERVER_INFO,
+    XdsClusterResource.processCluster(cluster2, EMPTY_BOOTSTRAP, LRS_SERVER_INFO,
         LoadBalancerRegistry.getDefaultRegistry());
 
     Cluster cluster3 = Cluster.newBuilder()
@@ -2615,7 +2616,7 @@ public class GrpcXdsClientImplDataTest {
         .build();
 
     ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
-            XdsClusterResource.processCluster(cluster3, null, LRS_SERVER_INFO,
+            XdsClusterResource.processCluster(cluster3, EMPTY_BOOTSTRAP, LRS_SERVER_INFO,
             LoadBalancerRegistry.getDefaultRegistry()));
     assertThat(e).hasMessageThat().isEqualTo(
         "Cluster cluster-foo.googleapis.com: field eds_cluster_config must be set to indicate to"
@@ -2671,7 +2672,7 @@ public class GrpcXdsClientImplDataTest {
         .build();
 
     CdsUpdate update = XdsClusterResource.processCluster(
-        cluster, null, LRS_SERVER_INFO,
+        cluster, EMPTY_BOOTSTRAP, LRS_SERVER_INFO,
         LoadBalancerRegistry.getDefaultRegistry());
 
     ImmutableMap<String, Object> expectedParsedMetadata = ImmutableMap.of(
@@ -2720,7 +2721,7 @@ public class GrpcXdsClientImplDataTest {
         .build();
 
     CdsUpdate update = XdsClusterResource.processCluster(
-        cluster, null, LRS_SERVER_INFO,
+        cluster, EMPTY_BOOTSTRAP, LRS_SERVER_INFO,
         LoadBalancerRegistry.getDefaultRegistry());
 
     ImmutableMap<String, Object> expectedParsedMetadata = ImmutableMap.of(
@@ -2776,7 +2777,7 @@ public class GrpcXdsClientImplDataTest {
         .build();
 
     CdsUpdate update = XdsClusterResource.processCluster(
-        cluster, null, LRS_SERVER_INFO,
+        cluster, EMPTY_BOOTSTRAP, LRS_SERVER_INFO,
         LoadBalancerRegistry.getDefaultRegistry());
 
     ImmutableMap<String, Object> expectedParsedMetadata = ImmutableMap.of(
@@ -2834,7 +2835,7 @@ public class GrpcXdsClientImplDataTest {
         .build();
 
     CdsUpdate update = XdsClusterResource.processCluster(
-        cluster, null, LRS_SERVER_INFO,
+        cluster, EMPTY_BOOTSTRAP, LRS_SERVER_INFO,
         LoadBalancerRegistry.getDefaultRegistry());
 
     ImmutableMap<String, Object> expectedParsedMetadata = ImmutableMap.of(
@@ -2870,7 +2871,7 @@ public class GrpcXdsClientImplDataTest {
         .build();
 
     CdsUpdate result =
-        XdsClusterResource.processCluster(cluster, null, LRS_SERVER_INFO,
+        XdsClusterResource.processCluster(cluster, EMPTY_BOOTSTRAP, LRS_SERVER_INFO,
             LoadBalancerRegistry.getDefaultRegistry());
 
     assertThat(result).isNotNull();
@@ -2900,7 +2901,7 @@ public class GrpcXdsClientImplDataTest {
         .build();
 
     CdsUpdate update = XdsClusterResource.processCluster(
-        cluster, null, LRS_SERVER_INFO, LoadBalancerRegistry.getDefaultRegistry());
+        cluster, EMPTY_BOOTSTRAP, LRS_SERVER_INFO, LoadBalancerRegistry.getDefaultRegistry());
 
     BackendMetricPropagation propagationConfig = update.backendMetricPropagation();
     assertThat(propagationConfig).isNotNull();

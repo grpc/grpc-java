@@ -599,7 +599,7 @@ public class LoadBalancerConfigFactoryTest {
   private LbConfig newLbConfig(Cluster cluster, boolean enableLeastRequest)
       throws ResourceInvalidException {
     return ServiceConfigUtil.unwrapLoadBalancingConfig(LoadBalancerConfigFactory.newConfig(
-        cluster, enableLeastRequest, new ConverterOptions(false, null, null)).config());
+        cluster, enableLeastRequest, autoshardingOptions(false)).config());
   }
 
   private static ConverterResult convert(Cluster cluster, ConverterOptions options)

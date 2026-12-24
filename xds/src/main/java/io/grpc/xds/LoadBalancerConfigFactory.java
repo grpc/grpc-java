@@ -16,6 +16,8 @@
 
 package io.grpc.xds;
 
+import static com.google.common.base.Preconditions.checkNotNull;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -51,7 +53,6 @@ import io.grpc.xds.internal.grpcservice.GrpcServiceParseException;
 import java.io.IOException;
 import java.util.Map;
 import java.util.function.Function;
-import javax.annotation.Nullable;
 
 /**
  * Creates service config JSON  load balancer config objects for a given xDS Cluster message.
@@ -146,8 +147,8 @@ class LoadBalancerConfigFactory {
   /** What converting a cluster's LB policy needs beyond the policy config itself. */
   static final class ConverterOptions {
     private final boolean enableAutosharding;
-    @Nullable private final BootstrapInfo bootstrapInfo;
-    @Nullable private final ServerInfo serverInfo;
+    private final BootstrapInfo bootstrapInfo;
+    private final ServerInfo serverInfo;
 
     /**
      * Creates the options.
@@ -159,11 +160,11 @@ class LoadBalancerConfigFactory {
      */
     ConverterOptions(
         boolean enableAutosharding,
-        @Nullable BootstrapInfo bootstrapInfo,
-        @Nullable ServerInfo serverInfo) {
+        BootstrapInfo bootstrapInfo,
+        ServerInfo serverInfo) {
       this.enableAutosharding = enableAutosharding;
-      this.bootstrapInfo = bootstrapInfo;
-      this.serverInfo = serverInfo;
+      this.bootstrapInfo = checkNotNull(bootstrapInfo, "bootstrapInfo");
+      this.serverInfo = checkNotNull(serverInfo, "serverInfo");
     }
   }
 
