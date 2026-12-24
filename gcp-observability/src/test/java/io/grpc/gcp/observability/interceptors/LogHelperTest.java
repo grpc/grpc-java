@@ -596,6 +596,17 @@ public class LogHelperTest {
   }
 
   @Test
+  public void neverLoggedMetadata_authorization() {
+    Metadata.Key<String> key = Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
+    Metadata metadata = new Metadata();
+    metadata.put(key, "value");
+    PayloadBuilderHelper<Payload.Builder> pair =
+        LogHelper.createMetadataProto(metadata, Integer.MAX_VALUE);
+    assertThat(pair.payloadBuilder.getMetadataMap()).isEmpty();
+    assertThat(pair.truncated).isFalse();
+  }
+
+  @Test
   public void logRpcMessage() {
     long seqId = 1;
     String serviceName = "service";

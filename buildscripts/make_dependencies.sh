@@ -3,7 +3,7 @@
 # Build protoc
 set -evux -o pipefail
 
-PROTOBUF_VERSION=36.0
+PROTOBUF_VERSION=36.2
 ABSL_VERSION=20250512.1
 
 # ARCH is x86_64 bit unless otherwise specified.

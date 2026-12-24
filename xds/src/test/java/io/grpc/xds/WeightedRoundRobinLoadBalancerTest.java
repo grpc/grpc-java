@@ -1578,6 +1578,84 @@ public class WeightedRoundRobinLoadBalancerTest {
         any());
   }
 
+  @Test
+  public void customMetric_perRpcDynamicConfigUpdate() {
+    List<EquivalentAddressGroup> oneServer = servers.subList(0, 1);
+    Map<String, Double> namedMetrics = ImmutableMap.of("cost", 0.5, "score", 0.25);
+
+    acceptCustomMetricConfig(oneServer, ImmutableList.of());
+    getSubchannelStateListener(subchannels.values().iterator().next())
+        .onSubchannelState(ConnectivityStateInfo.forNonError(ConnectivityState.READY));
+
+    // Initially no custom metrics configured: CPU=0.1 -> weight 10.0.
+    verify(helper, times(1)).updateBalancingState(
+        eq(ConnectivityState.READY), pickerCaptor.capture());
+    SubchannelPicker initialPicker = pickerCaptor.getValue();
+    reportLoadOnRpc(initialPicker.pickSubchannel(mockArgs), 0.1, 0, 0.1, 1, 0, namedMetrics);
+    reset(mockMetricRecorder);
+    assertThat(fakeClock.forwardTime(1, TimeUnit.SECONDS)).isEqualTo(1);
+    verify(mockMetricRecorder).recordDoubleHistogram(
+        argThat(instr -> instr.getName().equals("grpc.lb.wrr.endpoint_weights")),
+        eq(10.0), any(), any());
+
+    // Dynamically enable named_metrics.cost=0.5 with unchanged endpoints -> weight 2.0.
+    acceptCustomMetricConfig(oneServer, ImmutableList.of("named_metrics.cost"));
+    verify(helper, times(2)).updateBalancingState(
+        eq(ConnectivityState.READY), pickerCaptor.capture());
+    SubchannelPicker costPicker = pickerCaptor.getValue();
+    assertThat(costPicker).isNotSameInstanceAs(initialPicker);
+    reportLoadOnRpc(costPicker.pickSubchannel(mockArgs), 0.1, 0, 0.1, 1, 0, namedMetrics);
+    reset(mockMetricRecorder);
+    assertThat(fakeClock.forwardTime(1, TimeUnit.SECONDS)).isEqualTo(1);
+    verify(mockMetricRecorder).recordDoubleHistogram(
+        argThat(instr -> instr.getName().equals("grpc.lb.wrr.endpoint_weights")),
+        eq(2.0), any(), any());
+
+    // Re-applying an equivalent custom-metric config must not publish a new picker.
+    acceptCustomMetricConfig(oneServer, ImmutableList.of("named_metrics.cost"));
+    verify(helper, times(2)).updateBalancingState(eq(ConnectivityState.READY), any());
+
+    // Dynamically switch to named_metrics.score=0.25 -> weight 4.0.
+    acceptCustomMetricConfig(oneServer, ImmutableList.of("named_metrics.score"));
+    verify(helper, times(3)).updateBalancingState(
+        eq(ConnectivityState.READY), pickerCaptor.capture());
+    SubchannelPicker scorePicker = pickerCaptor.getValue();
+    assertThat(scorePicker).isNotSameInstanceAs(costPicker);
+    reportLoadOnRpc(scorePicker.pickSubchannel(mockArgs), 0.1, 0, 0.1, 1, 0, namedMetrics);
+    reset(mockMetricRecorder);
+    assertThat(fakeClock.forwardTime(1, TimeUnit.SECONDS)).isEqualTo(1);
+    verify(mockMetricRecorder).recordDoubleHistogram(
+        argThat(instr -> instr.getName().equals("grpc.lb.wrr.endpoint_weights")),
+        eq(4.0), any(), any());
+
+    // Dynamically clear custom metrics (rollback) -> weight reverts to CPU-driven 10.0.
+    acceptCustomMetricConfig(oneServer, ImmutableList.of());
+    verify(helper, times(4)).updateBalancingState(
+        eq(ConnectivityState.READY), pickerCaptor.capture());
+    SubchannelPicker rollbackPicker = pickerCaptor.getValue();
+    assertThat(rollbackPicker).isNotSameInstanceAs(scorePicker);
+    reportLoadOnRpc(rollbackPicker.pickSubchannel(mockArgs), 0.1, 0, 0.1, 1, 0, namedMetrics);
+    reset(mockMetricRecorder);
+    assertThat(fakeClock.forwardTime(1, TimeUnit.SECONDS)).isEqualTo(1);
+    verify(mockMetricRecorder).recordDoubleHistogram(
+        argThat(instr -> instr.getName().equals("grpc.lb.wrr.endpoint_weights")),
+        eq(10.0), any(), any());
+  }
+
+  private void acceptCustomMetricConfig(
+      List<EquivalentAddressGroup> addresses, List<String> metricNames) {
+    WeightedRoundRobinLoadBalancerConfig config =
+        WeightedRoundRobinLoadBalancerConfig.newBuilder()
+            .setBlackoutPeriodNanos(0)
+            .setMetricNamesForComputingUtilization(metricNames)
+            .build();
+    syncContext.execute(() -> wrr.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
+        .setAddresses(addresses)
+        .setLoadBalancingPolicyConfig(config)
+        .setAttributes(affinity)
+        .build()));
+  }
+
   // Verifies that the MetricRecorder has been called to record a long counter value of 1 for the
   // given metric name, the given number of times
   private void verifyLongCounterRecord(String name, int times, long value) {
@@ -1626,6 +1704,24 @@ public class WeightedRoundRobinLoadBalancerTest {
       double memoryUtilization,
       double qps,
       double eps) {
+    reportLoadOnRpc(
+        pickResult,
+        cpuUtilization,
+        applicationUtilization,
+        memoryUtilization,
+        qps,
+        eps,
+        Collections.emptyMap());
+  }
+
+  private static void reportLoadOnRpc(
+      PickResult pickResult,
+      double cpuUtilization,
+      double applicationUtilization,
+      double memoryUtilization,
+      double qps,
+      double eps,
+      Map<String, Double> namedMetrics) {
     ClientStreamTracer childTracer = pickResult.getStreamTracerFactory()
         .newClientStreamTracer(STREAM_INFO, new Metadata());
     Metadata trailer = new Metadata();
@@ -1637,6 +1733,7 @@ public class WeightedRoundRobinLoadBalancerTest {
           .setMemUtilization(memoryUtilization)
           .setRpsFractional(qps)
           .setEps(eps)
+          .putAllNamedMetrics(namedMetrics)
           .build());
     childTracer.inboundTrailers(trailer);
   }

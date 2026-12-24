@@ -37,6 +37,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.SettableFuture;
 import io.envoyproxy.envoy.config.core.v3.SocketAddress.Protocol;
 import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.CertificateValidationContext;
+import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.CommonTlsContext;
 import io.envoyproxy.envoy.type.matcher.v3.StringMatcher;
 import io.grpc.Attributes;
 import io.grpc.EquivalentAddressGroup;
@@ -521,6 +522,51 @@ public class XdsSecurityClientServerTest {
     }
   }
 
+  /**
+   * Istio 1.24 - 1.28 STRICT mTLS: client CA only in the deprecated CombinedValidationContext
+   * field 4. A client without a certificate must be rejected.
+   */
+  @Test
+  public void requireClientAuth_deprecatedCombinedRootField_noClientCert_expectException()
+      throws Exception {
+    buildServerWithTlsContext(
+        buildDeprecatedRootFieldDownstreamTlsContext());
+
+    UpstreamTlsContext upstreamTlsContext = setBootstrapInfoAndBuildUpstreamTlsContext(
+        CLIENT_KEY_FILE, CLIENT_PEM_FILE, null, /* hasIdentityCert= */ false);
+
+    SimpleServiceGrpc.SimpleServiceBlockingStub blockingStub =
+        getBlockingStub(upstreamTlsContext, /* overrideAuthority= */ OVERRIDE_AUTHORITY);
+    try {
+      unaryRpc(/* requestMessage= */ "buddy", blockingStub);
+      fail("exception expected");
+    } catch (StatusRuntimeException sre) {
+      if (sre.getCause() instanceof SSLHandshakeException) {
+        assertThat(sre).hasCauseThat().isInstanceOf(SSLHandshakeException.class);
+        assertThat(sre).hasCauseThat().hasMessageThat().contains("HANDSHAKE_FAILURE");
+      } else {
+        // Client cert verification is after handshake in TLSv1.3
+        assertThat(sre).hasCauseThat().hasCauseThat().isInstanceOf(SSLException.class);
+        assertThat(sre).hasCauseThat().hasMessageThat().contains("CERTIFICATE_REQUIRED");
+      }
+    }
+  }
+
+  /** Same config as above: a client presenting a trusted certificate is served. */
+  @Test
+  public void requireClientAuth_deprecatedCombinedRootField_withClientCert_passes()
+      throws Exception {
+    buildServerWithTlsContext(
+        buildDeprecatedRootFieldDownstreamTlsContext());
+
+    UpstreamTlsContext upstreamTlsContext = setBootstrapInfoAndBuildUpstreamTlsContext(
+        CLIENT_KEY_FILE, CLIENT_PEM_FILE, null, /* hasIdentityCert= */ true);
+
+    SimpleServiceGrpc.SimpleServiceBlockingStub blockingStub =
+        getBlockingStub(upstreamTlsContext, /* overrideAuthority= */ OVERRIDE_AUTHORITY);
+    assertThat(unaryRpc(/* requestMessage= */ "buddy", blockingStub)).isEqualTo("Hello buddy");
+  }
+
   @Test
   public void noClientAuth_sendBadClientCert_passes() throws Exception {
     DownstreamTlsContext downstreamTlsContext =
@@ -691,6 +737,31 @@ public class XdsSecurityClientServerTest {
             cert1, CA_PEM_FILE, certInstanceName2, privateKey2, cert2, trustCa2, spiffeFile);
     return CommonTlsContextTestsUtil.buildDownstreamTlsContext(
         "google_cloud_private_spiffe-server", hasRootCert, requireClientCertificate);
+  }
+
+  /**
+   * Builds the DownstreamTlsContext that Istio 1.24 - 1.28 sends for STRICT mTLS: identity in the
+   * deprecated CommonTlsContext field 11 and the client CA only in the deprecated
+   * CombinedValidationContext field 4, with require_client_certificate set.
+   */
+  @SuppressWarnings("deprecation")
+  private DownstreamTlsContext buildDeprecatedRootFieldDownstreamTlsContext() {
+    String instanceName = "google_cloud_private_spiffe-server";
+    bootstrapInfoForServer = CommonBootstrapperTestUtils
+        .buildBootstrapInfo(instanceName, SERVER_1_KEY_FILE, SERVER_1_PEM_FILE, CA_PEM_FILE,
+            null, null, null, null, null);
+    CommonTlsContext commonTlsContext = CommonTlsContext.newBuilder()
+        .setTlsCertificateCertificateProviderInstance(
+            CommonTlsContext.CertificateProviderInstance.newBuilder()
+                .setInstanceName(instanceName).setCertificateName("default"))
+        .setCombinedValidationContext(
+            CommonTlsContext.CombinedCertificateValidationContext.newBuilder()
+                .setDefaultValidationContext(CertificateValidationContext.getDefaultInstance())
+                .setValidationContextCertificateProviderInstance(
+                    CommonTlsContext.CertificateProviderInstance.newBuilder()
+                        .setInstanceName(instanceName).setCertificateName("ROOTCA")))
+        .build();
+    return new DownstreamTlsContext(commonTlsContext, /* requireClientCertificate= */ true);
   }
 
   private UpstreamTlsContext setBootstrapInfoAndBuildUpstreamTlsContext(String clientKeyFile,

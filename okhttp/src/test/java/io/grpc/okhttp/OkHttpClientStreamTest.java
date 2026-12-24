@@ -151,6 +151,31 @@ public class OkHttpClientStreamTest {
 
   @Test
   @SuppressWarnings("GuardedBy")
+  public void transportReportStatus_halfClosedPendingStream_doesNotThrow() {
+    final AtomicReference<Status> statusRef = new AtomicReference<>();
+    stream.start(new BaseClientStreamListener() {
+      @Override
+      public void closed(
+          Status status, RpcProgress rpcProgress, Metadata trailers) {
+        statusRef.set(status);
+      }
+    });
+    stream.halfClose();
+
+    // The stream is still pending (transportState().start(int) was never called), so the outbound
+    // flow state has not been created yet.
+    synchronized (lock) {
+      stream.transportState().transportReportStatus(
+          Status.UNAVAILABLE, true, new Metadata());
+    }
+
+    assertEquals(Status.Code.UNAVAILABLE, statusRef.get().getCode());
+    verify(transport).finishStream(
+        stream.transportState().id(), null, PROCESSED, false, null, null);
+  }
+
+  @Test
+  @SuppressWarnings("GuardedBy")
   public void start_alreadyCancelled() {
     stream.start(new BaseClientStreamListener());
     stream.cancel(Status.CANCELLED);

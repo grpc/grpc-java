@@ -46,6 +46,7 @@ import io.envoyproxy.envoy.config.cluster.v3.Cluster.DiscoveryType;
 import io.envoyproxy.envoy.config.cluster.v3.Cluster.EdsClusterConfig;
 import io.envoyproxy.envoy.config.cluster.v3.Cluster.LbPolicy;
 import io.envoyproxy.envoy.config.cluster.v3.LoadBalancingPolicy;
+import io.envoyproxy.envoy.config.cluster.v3.OutlierDetection;
 import io.envoyproxy.envoy.config.core.v3.Address;
 import io.envoyproxy.envoy.config.core.v3.AggregatedConfigSource;
 import io.envoyproxy.envoy.config.core.v3.CidrRange;
@@ -2624,6 +2625,29 @@ public class GrpcXdsClientImplDataTest {
   }
 
   @Test
+  public void parseCluster_outlierDetection_enforcingFailurePercentageUnset()
+      throws ResourceInvalidException {
+    Cluster cluster = Cluster.newBuilder()
+        .setName("cluster-foo.googleapis.com")
+        .setType(DiscoveryType.EDS)
+        .setEdsClusterConfig(
+            EdsClusterConfig.newBuilder()
+                .setEdsConfig(
+                    ConfigSource.newBuilder()
+                        .setAds(AggregatedConfigSource.getDefaultInstance()))
+                .setServiceName("service-foo.googleapis.com"))
+        .setLbPolicy(LbPolicy.ROUND_ROBIN)
+        .setOutlierDetection(
+            OutlierDetection.newBuilder().setFailurePercentageThreshold(UInt32Value.of(50)))
+        .build();
+
+    CdsUpdate update = XdsClusterResource.processCluster(
+        cluster, null, LRS_SERVER_INFO, LoadBalancerRegistry.getDefaultRegistry());
+    assertThat(update.outlierDetection().successRateEjection()).isNotNull();
+    assertThat(update.outlierDetection().failurePercentageEjection()).isNull();
+  }
+
+  @Test
   public void processCluster_parsesMetadata()
       throws ResourceInvalidException, InvalidProtocolBufferException {
     MetadataRegistry metadataRegistry = MetadataRegistry.getInstance();
@@ -3751,6 +3775,163 @@ public class GrpcXdsClientImplDataTest {
             ImmutableSet.of("")));
     assertThat(e).hasMessageThat().isEqualTo(
         "downstream-tls-context with ocsp_staple_policy value STRICT_STAPLING is not supported");
+  }
+
+  private static final String REQUIRE_CLIENT_CERT_NO_CA_ERROR =
+      "require_client_certificate is true but no ca_certificate_provider_instance is "
+          + "specified to validate client certificates in downstream-tls-context";
+
+  private static DownstreamTlsContext buildDownstreamTlsContextRequiringClientCert(
+      CommonTlsContext.Builder commonTlsContext, boolean requireClientCert) {
+    if (!commonTlsContext.hasTlsCertificateProviderInstance()) {
+      commonTlsContext.setTlsCertificateProviderInstance(
+          CertificateProviderPluginInstance.newBuilder().setInstanceName("cert1"));
+    }
+    return DownstreamTlsContext.newBuilder()
+        .setCommonTlsContext(commonTlsContext)
+        .setRequireClientCertificate(BoolValue.of(requireClientCert))
+        .build();
+  }
+
+  /** Istio 1.24 - 1.28 STRICT mTLS: identity in field 11 and client CA only in field 4. */
+  @Test
+  @SuppressWarnings("deprecation")
+  public void validateDownstreamTlsContext_requireClientCert_deprecatedRootField_accepted()
+      throws ResourceInvalidException {
+    DownstreamTlsContext downstreamTlsContext = DownstreamTlsContext.newBuilder()
+        .setCommonTlsContext(CommonTlsContext.newBuilder()
+            .setTlsCertificateCertificateProviderInstance(
+                CommonTlsContext.CertificateProviderInstance.newBuilder()
+                    .setInstanceName("cert1").setCertificateName("default"))
+            .setCombinedValidationContext(CombinedCertificateValidationContext.newBuilder()
+                .setDefaultValidationContext(CertificateValidationContext.getDefaultInstance())
+                .setValidationContextCertificateProviderInstance(
+                    CommonTlsContext.CertificateProviderInstance.newBuilder()
+                        .setInstanceName("root1").setCertificateName("ROOTCA"))))
+        .setRequireClientCertificate(BoolValue.of(true))
+        .build();
+    assertThat(XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1", "root1")))
+        .isSameInstanceAs(downstreamTlsContext);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_trustedCaOnly_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setValidationContext(CertificateValidationContext.newBuilder()
+                .setTrustedCa(DataSource.newBuilder().setFilename("/path/to/ca.pem"))),
+        /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  /** CA named only by the deprecated top-level CommonTlsContext field 12, which is unsupported. */
+  @Test
+  @SuppressWarnings("deprecation")
+  public void validateDownstreamTlsContext_requireClientCert_deprecatedField12Only_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setValidationContextCertificateProviderInstance(
+                CommonTlsContext.CertificateProviderInstance.newBuilder()
+                    .setInstanceName("root1")),
+        /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1", "root1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_certHashOnly_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setValidationContext(CertificateValidationContext.newBuilder()
+                .addVerifyCertificateHash(
+                    "0000000000000000000000000000000000000000000000000000000000000000")),
+        /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_noValidationContext_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder(), /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_combinedContextWithoutCa_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setCombinedValidationContext(CombinedCertificateValidationContext.newBuilder()
+                .setDefaultValidationContext(CertificateValidationContext.getDefaultInstance())),
+        /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_systemRootCerts_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setValidationContext(CertificateValidationContext.newBuilder()
+                .setSystemRootCerts(
+                    CertificateValidationContext.SystemRootCerts.getDefaultInstance())),
+        /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_combinedSystemRootCerts_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setCombinedValidationContext(CombinedCertificateValidationContext.newBuilder()
+                .setDefaultValidationContext(CertificateValidationContext.newBuilder()
+                    .setSystemRootCerts(
+                        CertificateValidationContext.SystemRootCerts.getDefaultInstance()))),
+        /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_caCertProviderInstance_accepted()
+      throws ResourceInvalidException {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setValidationContext(CertificateValidationContext.newBuilder()
+                .setCaCertificateProviderInstance(
+                    CertificateProviderPluginInstance.newBuilder().setInstanceName("root1"))),
+        /* requireClientCert= */ true);
+    assertThat(XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1", "root1")))
+        .isSameInstanceAs(downstreamTlsContext);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_clientCertNotRequired_noValidationContext_accepted()
+      throws ResourceInvalidException {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder(), /* requireClientCert= */ false);
+    assertThat(XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")))
+        .isSameInstanceAs(downstreamTlsContext);
   }
 
   @Test

@@ -553,33 +553,11 @@ class XdsClusterResource extends XdsResourceType<CdsUpdate> {
     return instanceName;
   }
 
-  private static String getRootCertInstanceName(CommonTlsContext commonTlsContext) {
-    if (commonTlsContext.hasValidationContext()) {
-      if (commonTlsContext.getValidationContext().hasCaCertificateProviderInstance()) {
-        return commonTlsContext.getValidationContext().getCaCertificateProviderInstance()
-            .getInstanceName();
-      }
-    } else if (commonTlsContext.hasCombinedValidationContext()) {
-      CommonTlsContext.CombinedCertificateValidationContext combinedCertificateValidationContext
-          = commonTlsContext.getCombinedValidationContext();
-      if (combinedCertificateValidationContext.hasDefaultValidationContext()
-          && combinedCertificateValidationContext.getDefaultValidationContext()
-          .hasCaCertificateProviderInstance()) {
-        return combinedCertificateValidationContext.getDefaultValidationContext()
-            .getCaCertificateProviderInstance().getInstanceName();
-      }
-      // Fall back to deprecated field (field 4) in CombinedValidationContext
-      @SuppressWarnings("deprecation")
-      String instanceName = combinedCertificateValidationContext
-          .hasValidationContextCertificateProviderInstance()
-          ? combinedCertificateValidationContext.getValidationContextCertificateProviderInstance()
-              .getInstanceName()
-          : null;
-      if (instanceName != null) {
-        return instanceName;
-      }
-    }
-    return null;
+  @Nullable
+  static String getRootCertInstanceName(CommonTlsContext commonTlsContext) {
+    CommonTlsContext.CertificateProviderInstance rootCertInstance =
+        CommonTlsContextUtil.getRootCertProviderInstance(commonTlsContext);
+    return rootCertInstance != null ? rootCertInstance.getInstanceName() : null;
   }
 
   /** xDS resource update for cluster-level configuration. */
