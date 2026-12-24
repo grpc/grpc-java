@@ -222,6 +222,31 @@ public class CachingRlsLbClientTest {
     return responseSettableFuture.get(5, TimeUnit.SECONDS);
   }
 
+  /**
+   * Waits until the RLS channel reaches {@code expectedState}. The channel state listener
+   * notifies on every state change, so a single {@code wait()} can wake up for an
+   * intermediate state (e.g. CONNECTING on the way to READY); loop until the expected
+   * state is observed or the deadline passes. The deadline is generous because recovery
+   * waits out the channel reconnect backoff, which can take well over a second on a
+   * loaded CI machine.
+   */
+  private static void waitForChannelState(
+      Runnable channelStateListener, ConnectivityState[] rlsChannelState,
+      ConnectivityState expectedState) throws InterruptedException {
+    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    synchronized (channelStateListener) {
+      while (rlsChannelState[0] != expectedState) {
+        long remainingMillis =
+            TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+        if (remainingMillis <= 0) {
+          break;
+        }
+        channelStateListener.wait(remainingMillis);
+      }
+    }
+    assertThat(rlsChannelState[0]).isEqualTo(expectedState);
+  }
+
   @Test
   public void get_noError_lifeCycle() throws Exception {
     setUpRlsLbClient();
@@ -600,6 +625,285 @@ public class CachingRlsLbClientTest {
         io.grpc.lookup.v1.RouteLookupRequest.Reason.REASON_MISS);
   }
 
+  private RlsProtoData.RouteLookupRequestKey populateCacheWithStaleEntry() throws Exception {
+    RlsProtoData.RouteLookupRequestKey routeLookupRequestKey =
+        RlsProtoData.RouteLookupRequestKey.create(
+            ImmutableMap.of(
+                "server", "bigtable.googleapis.com", "service-key", "foo", "method-key", "bar"));
+    rlsServerImpl.setLookupTable(
+        ImmutableMap.of(
+            routeLookupRequestKey,
+            RouteLookupResponse.create(ImmutableList.of("target"), "header")));
+    CachedRouteLookupResponse resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.isPending()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    // Entry becomes stale but is well within maxAge.
+    fakeClock.forwardTime(ROUTE_LOOKUP_CONFIG.staleAgeInNanos(), TimeUnit.NANOSECONDS);
+    return routeLookupRequestKey;
+  }
+
+  @Test
+  public void staleRefreshFails_keepsServingCachedDataUntilMaxAge() throws Exception {
+    setUpRlsLbClient();
+    RlsProtoData.RouteLookupRequestKey routeLookupRequestKey = populateCacheWithStaleEntry();
+
+    // Stale refresh will fail: server no longer knows the key.
+    rlsServerImpl.setLookupTable(ImmutableMap.of());
+    fakeBackoffProvider.nextPolicy = createBackoffPolicy(10, TimeUnit.SECONDS);
+
+    CachedRouteLookupResponse resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    assertThat(rlsServerImpl.routeLookupReason).isEqualTo(
+        io.grpc.lookup.v1.RouteLookupRequest.Reason.REASON_STALE);
+
+    // Refresh failed, but cached data is still within maxAge and must keep being served
+    // instead of falling back.
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    assertThat(resp.getHeaderData()).isEqualTo("header");
+
+    // No new refresh is attempted while in the backoff period.
+    int numRequests = rlsServerImpl.numRequests;
+    fakeClock.forwardTime(5, TimeUnit.SECONDS);
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    assertThat(rlsServerImpl.numRequests).isEqualTo(numRequests);
+
+    // After the backoff period, the refresh is retried as REASON_STALE with header data,
+    // and its failure still does not evict the cached data.
+    fakeClock.forwardTime(6, TimeUnit.SECONDS);
+    rlsServerImpl.routeLookupReason = null;
+    rlsServerImpl.routeLookupStaleHeaderData = null;
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    assertThat(rlsServerImpl.numRequests).isEqualTo(numRequests + 1);
+    assertThat(rlsServerImpl.routeLookupReason).isEqualTo(
+        io.grpc.lookup.v1.RouteLookupRequest.Reason.REASON_STALE);
+    assertThat(rlsServerImpl.routeLookupStaleHeaderData).isEqualTo("header");
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    assertThat(resp.getHeaderData()).isEqualTo("header");
+  }
+
+  @Test
+  public void staleRefreshThrottled_keepsServingCachedData() throws Exception {
+    setUpRlsLbClient();
+    RlsProtoData.RouteLookupRequestKey routeLookupRequestKey = populateCacheWithStaleEntry();
+
+    fakeThrottler.nextResult = true;
+    fakeBackoffProvider.nextPolicy = createBackoffPolicy(10, TimeUnit.SECONDS);
+
+    // Throttled stale refresh must not replace the cached data with an error.
+    CachedRouteLookupResponse resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    assertThat(resp.getHeaderData()).isEqualTo("header");
+
+    // Within the backoff period no further refresh is attempted.
+    int numRequests = rlsServerImpl.numRequests;
+    fakeClock.forwardTime(5, TimeUnit.SECONDS);
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    assertThat(rlsServerImpl.numRequests).isEqualTo(numRequests);
+
+    // After the backoff period the refresh goes through.
+    fakeClock.forwardTime(6, TimeUnit.SECONDS);
+    fakeThrottler.nextResult = false;
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    assertThat(rlsServerImpl.numRequests).isEqualTo(numRequests + 1);
+    assertThat(rlsServerImpl.routeLookupReason).isEqualTo(
+        io.grpc.lookup.v1.RouteLookupRequest.Reason.REASON_STALE);
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+  }
+
+  @Test
+  public void staleRefreshFails_backoffPolicyRetainedAndAdvances() throws Exception {
+    setUpRlsLbClient();
+    RlsProtoData.RouteLookupRequestKey routeLookupRequestKey = populateCacheWithStaleEntry();
+    rlsServerImpl.setLookupTable(ImmutableMap.of());
+
+    // Backoff delays advance on each consecutive failure: 10s, then 20s.
+    final long[] delaysSeconds = {10, 20, 40};
+    final int[] nextDelayIndex = {0};
+    fakeBackoffProvider.nextPolicy = new BackoffPolicy() {
+      @Override
+      public long nextBackoffNanos() {
+        return TimeUnit.SECONDS.toNanos(delaysSeconds[nextDelayIndex[0]++]);
+      }
+    };
+
+    CachedRouteLookupResponse resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    int numRequests = rlsServerImpl.numRequests;
+
+    // First backoff is 10s; retry after it fails again and backs off for 20s.
+    fakeClock.forwardTime(11, TimeUnit.SECONDS);
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    assertThat(rlsServerImpl.numRequests).isEqualTo(numRequests + 1);
+
+    // 11s into the second (20s) backoff: still no retry, proving the same policy advanced
+    // instead of a fresh policy restarting at 10s.
+    fakeClock.forwardTime(11, TimeUnit.SECONDS);
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    assertThat(rlsServerImpl.numRequests).isEqualTo(numRequests + 1);
+
+    // After the full 20s backoff the retry happens.
+    fakeClock.forwardTime(10, TimeUnit.SECONDS);
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    assertThat(rlsServerImpl.numRequests).isEqualTo(numRequests + 2);
+  }
+
+  @Test
+  public void maxAgeExpiresDuringBackoff_returnsErrorThenRetriesAfterBackoff() throws Exception {
+    setUpRlsLbClient();
+    RlsProtoData.RouteLookupRequestKey routeLookupRequestKey = populateCacheWithStaleEntry();
+    rlsServerImpl.setLookupTable(ImmutableMap.of());
+    // Backoff (120s) outlives the remaining maxAge window (60s after staleAge).
+    fakeBackoffProvider.nextPolicy = createBackoffPolicy(120, TimeUnit.SECONDS);
+
+    CachedRouteLookupResponse resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+
+    // Past maxAge but still in backoff: cached data must no longer be served.
+    fakeClock.forwardTime(61, TimeUnit.SECONDS);
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasError()).isTrue();
+    assertThat(resp.hasData()).isFalse();
+    assertThat(resp.getStatus()).isNotNull();
+    assertThat(resp.getStatus().getCode()).isEqualTo(Status.Code.UNKNOWN);
+
+    // After the backoff period a new lookup is attempted and can succeed.
+    rlsServerImpl.setLookupTable(
+        ImmutableMap.of(
+            routeLookupRequestKey,
+            RouteLookupResponse.create(ImmutableList.of("target"), "header2")));
+    fakeClock.forwardTime(60, TimeUnit.SECONDS);
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.isPending()).isTrue();
+    // A second get while the post-maxAge lookup is in flight returns the pending entry
+    // instead of starting another lookup or serving the expired data.
+    int numRequests = rlsServerImpl.numRequests;
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.isPending()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    assertThat(rlsServerImpl.numRequests).isEqualTo(numRequests + 1);
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    assertThat(resp.getHeaderData()).isEqualTo("header2");
+  }
+
+  @Test
+  public void closeDuringStaleBackoff_releasesChildPolicyOnce() throws Exception {
+    setUpRlsLbClient();
+    RlsProtoData.RouteLookupRequestKey routeLookupRequestKey = populateCacheWithStaleEntry();
+    rlsServerImpl.setLookupTable(ImmutableMap.of());
+    fakeBackoffProvider.nextPolicy = createBackoffPolicy(10, TimeUnit.SECONDS);
+
+    CachedRouteLookupResponse resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+
+    rlsLbClient.close();
+    rlsLbClient = null;
+    // All child load balancers are shut down exactly once, and the pending backoff timer
+    // does not fire into the closed client.
+    assertThat(lbProvider.loadBalancers).isEmpty();
+    fakeClock.forwardTime(30, TimeUnit.SECONDS);
+    assertThat(lbProvider.loadBalancers).isEmpty();
+  }
+
+  @Test
+  public void controlPlaneTransientToReady_staleBackoffCanceledAndRefreshRetried()
+      throws Exception {
+    setUpRlsLbClient();
+    RlsProtoData.RouteLookupRequestKey routeLookupRequestKey = populateCacheWithStaleEntry();
+    rlsServerImpl.setLookupTable(ImmutableMap.of());
+    fakeBackoffProvider.nextPolicy = createBackoffPolicy(10, TimeUnit.SECONDS);
+
+    // Stale refresh fails; cached data is kept with a pending backoff timer.
+    CachedRouteLookupResponse resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+    resp = getInSyncContext(routeLookupRequestKey);
+    assertThat(resp.hasData()).isTrue();
+    int numRequests = rlsServerImpl.numRequests;
+
+    final ConnectivityState[] rlsChannelState = new ConnectivityState[1];
+    Runnable channelStateListener = new Runnable() {
+      @Override
+      public void run() {
+        rlsChannelState[0] = fakeHelper.oobChannel.getState(false);
+        fakeHelper.oobChannel.notifyWhenStateChanged(rlsChannelState[0], this);
+        synchronized (this) {
+          notify();
+        }
+      }
+    };
+    fakeHelper.oobChannel.notifyWhenStateChanged(fakeHelper.oobChannel.getState(false),
+        channelStateListener);
+
+    fakeHelper.server.shutdown();
+    try {
+      if (!fakeHelper.server.awaitTermination(10, TimeUnit.SECONDS)) {
+        fakeHelper.server.shutdownNow();
+      }
+    } catch (InterruptedException e) {
+      fakeHelper.server.shutdownNow();
+    }
+    // Drive the RLS channel into TRANSIENT_FAILURE with a new key.
+    RlsProtoData.RouteLookupRequestKey otherKey =
+        RlsProtoData.RouteLookupRequestKey.create(ImmutableMap.of(
+            "server", "bigtable.googleapis.com", "service-key", "foo2", "method-key", "bar"));
+    assertThat(getInSyncContext(otherKey).isPending()).isTrue();
+    waitForChannelState(
+        channelStateListener, rlsChannelState, ConnectivityState.TRANSIENT_FAILURE);
+
+    // Control plane recovers: the stale entry's backoff timer is canceled, so the next
+    // get retries the refresh immediately instead of waiting out the backoff.
+    rlsServerImpl.setLookupTable(
+        ImmutableMap.of(
+            routeLookupRequestKey,
+            RouteLookupResponse.create(ImmutableList.of("target"), "header2")));
+    fakeHelper.createServerAndRegister("service1");
+    waitForChannelState(channelStateListener, rlsChannelState, ConnectivityState.READY);
+
+    // The recovery handler cancels the backoff asynchronously, so poll until the retried
+    // refresh lands instead of assuming it has already run. Each iteration advances the
+    // fake clock only by the server latency, so the total fake time stays well within
+    // the 10s backoff period and cannot expire it naturally.
+    for (int i = 0; i < 100; i++) {
+      resp = getInSyncContext(routeLookupRequestKey);
+      assertThat(resp.hasData()).isTrue();
+      if ("header2".equals(resp.getHeaderData())) {
+        break;
+      }
+      fakeClock.forwardTime(SERVER_LATENCY_MILLIS, TimeUnit.MILLISECONDS);
+      Thread.sleep(50);
+    }
+    assertThat(rlsServerImpl.numRequests).isGreaterThan(numRequests);
+    assertThat(resp.getHeaderData()).isEqualTo("header2");
+  }
+
   @Test
   public void controlPlaneTransientToReady_backOffEntriesRemovedAndPickerUpdated()
       throws Exception {
@@ -634,7 +938,8 @@ public class CachingRlsLbClientTest {
     // Rls channel will go to TRANSIENT_FAILURE (connection back-off).
     CachedRouteLookupResponse resp = getInSyncContext(routeLookupRequestKey);
     assertThat(resp.isPending()).isTrue();
-    assertThat(rlsChannelState[0]).isEqualTo(ConnectivityState.TRANSIENT_FAILURE);
+    waitForChannelState(
+        channelStateListener, rlsChannelState, ConnectivityState.TRANSIENT_FAILURE);
     // Throttle the next rpc call.
     fakeThrottler.nextResult = true;
     fakeBackoffProvider.nextPolicy = createBackoffPolicy(10, TimeUnit.MILLISECONDS);
@@ -655,10 +960,7 @@ public class CachingRlsLbClientTest {
 
     fakeHelper.createServerAndRegister("service1");
     // Wait for Rls control plane channel back-off expiry and its moving to READY
-    synchronized (channelStateListener) {
-      channelStateListener.wait(2000);
-    }
-    assertThat(rlsChannelState[0]).isEqualTo(ConnectivityState.READY);
+    waitForChannelState(channelStateListener, rlsChannelState, ConnectivityState.READY);
     final ObjectPool<? extends Executor> defaultExecutorPool =
         SharedResourcePool.forResource(GrpcUtil.SHARED_CHANNEL_EXECUTOR);
     AtomicBoolean isSuccess = new AtomicBoolean(false);
@@ -1275,6 +1577,7 @@ public class CachingRlsLbClientTest {
         ImmutableMap.of();
     io.grpc.lookup.v1.RouteLookupRequest.Reason routeLookupReason;
     String routeLookupStaleHeaderData;
+    int numRequests;
 
     public StaticFixedDelayRlsServerImpl(
         long responseDelayNano, ScheduledExecutorService scheduledExecutorService) {
@@ -1297,6 +1600,7 @@ public class CachingRlsLbClientTest {
               new Runnable() {
                 @Override
                 public void run() {
+                  numRequests++;
                   routeLookupReason = request.getReason();
                   routeLookupStaleHeaderData = request.getStaleHeaderData();
                   RouteLookupResponse response =
