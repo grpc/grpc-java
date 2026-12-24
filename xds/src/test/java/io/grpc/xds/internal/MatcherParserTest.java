@@ -77,6 +77,18 @@ public class MatcherParserTest {
   }
 
   @Test
+  public void parseFractionMatcher_aboveHundredPercent_isCapped() {
+    Matchers.FractionMatcher hundred = MatcherParser.parseFractionMatcher(FractionalPercent
+        .newBuilder().setNumerator(101).setDenominator(DenominatorType.HUNDRED).build());
+    assertThat(hundred.numerator()).isEqualTo(100);
+
+    // The numerator is a uint32: 0xFFFFFFFF is a large value, not -1.
+    Matchers.FractionMatcher million = MatcherParser.parseFractionMatcher(FractionalPercent
+        .newBuilder().setNumerator(-1).setDenominator(DenominatorType.MILLION).build());
+    assertThat(million.numerator()).isEqualTo(1_000_000);
+  }
+
+  @Test
   public void parseFractionMatcher_unknownDenominatorThrows() {
     FractionalPercent unknownProto =
         FractionalPercent.newBuilder().setDenominatorValue(999).build();
