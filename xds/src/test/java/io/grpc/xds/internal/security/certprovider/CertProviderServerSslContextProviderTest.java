@@ -31,6 +31,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.envoyproxy.envoy.config.core.v3.DataSource;
 import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.CertificateValidationContext;
+import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.CommonTlsContext;
 import io.envoyproxy.envoy.type.matcher.v3.StringMatcher;
 import io.grpc.xds.EnvoyServerProtoData;
 import io.grpc.xds.client.Bootstrapper;
@@ -38,7 +39,9 @@ import io.grpc.xds.client.CommonBootstrapperTestUtils;
 import io.grpc.xds.internal.security.CommonTlsContextTestsUtil;
 import io.grpc.xds.internal.security.CommonTlsContextTestsUtil.TestCallback;
 import io.grpc.xds.internal.security.certprovider.CertProviderClientSslContextProviderTest.QueuedExecutor;
+import io.netty.buffer.ByteBufAllocator;
 import java.util.Arrays;
+import javax.net.ssl.SSLEngine;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -226,6 +229,59 @@ public class CertProviderServerSslContextProviderTest {
     assertThat(provider.getSslContextAndTrustManager()).isNotNull();
     testCallback1 = CommonTlsContextTestsUtil.getValueThruCallback(provider);
     assertThat(testCallback1.updatedSslContext).isNotSameInstanceAs(testCallback.updatedSslContext);
+  }
+
+  /**
+   * Istio 1.24 - 1.28 STRICT mTLS: identity in deprecated field 11 and client CA only in the
+   * deprecated CombinedValidationContext field 4. The provider must treat this as mTLS and require
+   * client certificates, not fall back to server-only TLS.
+   */
+  @Test
+  @SuppressWarnings("deprecation")
+  public void testProviderForServer_mtls_deprecatedCombinedRootField_requiresClientCert()
+      throws Exception {
+    final CertificateProvider.DistributorWatcher[] watcherCaptor =
+        new CertificateProvider.DistributorWatcher[1];
+    TestCertificateProvider.createAndRegisterProviderProvider(
+        certificateProviderRegistry, watcherCaptor, "testca", 0);
+    CommonTlsContext commonTlsContext = CommonTlsContext.newBuilder()
+        .setTlsCertificateCertificateProviderInstance(
+            CommonTlsContext.CertificateProviderInstance.newBuilder()
+                .setInstanceName("gcp_id").setCertificateName("default"))
+        .setCombinedValidationContext(
+            CommonTlsContext.CombinedCertificateValidationContext.newBuilder()
+                .setDefaultValidationContext(CertificateValidationContext.getDefaultInstance())
+                .setValidationContextCertificateProviderInstance(
+                    CommonTlsContext.CertificateProviderInstance.newBuilder()
+                        .setInstanceName("gcp_id").setCertificateName("ROOTCA")))
+        .build();
+    Bootstrapper.BootstrapInfo bootstrapInfo = CommonBootstrapperTestUtils.getTestBootstrapInfo();
+    CertProviderServerSslContextProvider provider =
+        (CertProviderServerSslContextProvider)
+            certProviderServerSslContextProviderFactory.getProvider(
+                new EnvoyServerProtoData.DownstreamTlsContext(
+                    commonTlsContext, /* requireClientCertificate= */ true),
+                bootstrapInfo.node().toEnvoyProtoNode(),
+                bootstrapInfo.certProviders());
+
+    assertThat(provider.rootCertInstance).isNotNull();
+    assertThat(provider.rootCertInstance.getInstanceName()).isEqualTo("gcp_id");
+    assertThat(provider.isMtls()).isTrue();
+
+    // Identity cert alone must not produce an SslContext: mTLS waits for the trusted roots.
+    watcherCaptor[0].updateCertificate(
+        CommonCertProviderTestUtils.getPrivateKey(SERVER_0_KEY_FILE),
+        ImmutableList.of(getCertFromResourceName(SERVER_0_PEM_FILE)));
+    assertThat(provider.getSslContextAndTrustManager()).isNull();
+
+    watcherCaptor[0].updateTrustedRoots(ImmutableList.of(getCertFromResourceName(CA_PEM_FILE)));
+    assertThat(provider.getSslContextAndTrustManager()).isNotNull();
+
+    TestCallback testCallback = CommonTlsContextTestsUtil.getValueThruCallback(provider);
+    doChecksOnSslContext(true, testCallback.updatedSslContext, /* expectedApnProtos= */ null);
+    SSLEngine sslEngine =
+        testCallback.updatedSslContext.getKey().newEngine(ByteBufAllocator.DEFAULT);
+    assertThat(sslEngine.getNeedClientAuth()).isTrue();
   }
 
   @Test
