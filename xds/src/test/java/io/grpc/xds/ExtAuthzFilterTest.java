@@ -33,6 +33,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.google.protobuf.ByteString;
 import io.envoyproxy.envoy.service.auth.v3.AuthorizationGrpc;
 import io.envoyproxy.envoy.service.auth.v3.CheckRequest;
 import io.envoyproxy.envoy.service.auth.v3.CheckResponse;
@@ -58,8 +59,10 @@ import io.grpc.testing.protobuf.SimpleResponse;
 import io.grpc.testing.protobuf.SimpleServiceGrpc;
 import io.grpc.xds.internal.extauthz.ExtAuthzConfig;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
+import io.grpc.xds.internal.grpcservice.HeaderValue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -287,6 +290,57 @@ public class ExtAuthzFilterTest {
         (ExtAuthzFilter.ExtAuthzClientInterceptor) created;
     assertThat(interceptor.getAuthzStubForTest().getCallOptions().getCredentials())
         .isSameInstanceAs(fakeCallCreds);
+  }
+
+  @Test
+  public void interceptCall_initialMetadata_sentToAuthzServiceOnly() {
+    when(mockRandom.nextInt(100)).thenReturn(50);
+    ExtAuthzConfig baseConfig = buildExtAuthzConfig();
+    extAuthzConfig = ExtAuthzConfig.builder()
+        .grpcService(GrpcServiceConfig.builder()
+            .googleGrpc(baseConfig.grpcService().googleGrpc())
+            .initialMetadata(ImmutableList.of(
+                HeaderValue.create("x-authz-token", "first"),
+                HeaderValue.create("x-authz-token", "second"),
+                HeaderValue.create("x-authz-bin", ByteString.copyFrom(new byte[] {1, -1}))))
+            .build())
+        .includePeerCertificate(true)
+        .failureModeAllow(false)
+        .failureModeAllowHeaderAdd(false)
+        .denyAtDisable(false)
+        .build();
+    AtomicReference<Metadata> authzHeaders = new AtomicReference<>();
+    doAnswer(invocation -> {
+      // The backend has not been called yet, so these are the headers of the Check RPC.
+      authzHeaders.set(lastBackendHeaders);
+      StreamObserver<CheckResponse> observer = invocation.getArgument(1);
+      observer.onNext(CheckResponse.newBuilder()
+          .setStatus(com.google.rpc.Status.newBuilder().setCode(com.google.rpc.Code.OK_VALUE))
+          .build());
+      observer.onCompleted();
+      return null;
+    }).when(mockAuthzService).check(any(CheckRequest.class), any());
+
+    ClientInterceptor interceptor = filter.buildClientInterceptor(
+        new ExtAuthzFilter.ExtAuthzFilterConfig(extAuthzConfig), null, scheduler);
+    ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
+        SimpleServiceGrpc.getUnaryRpcMethod(), callOptions, channel);
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    call.start(listener, new Metadata());
+    call.halfClose();
+    call.request(1);
+
+    assertThat(listener.closeStatus.getCode()).isEqualTo(Status.Code.OK);
+    Metadata.Key<String> tokenKey =
+        Metadata.Key.of("x-authz-token", Metadata.ASCII_STRING_MARSHALLER);
+    Metadata.Key<byte[]> binaryKey =
+        Metadata.Key.of("x-authz-bin", Metadata.BINARY_BYTE_MARSHALLER);
+    assertThat(authzHeaders.get().getAll(tokenKey)).containsExactly("first", "second").inOrder();
+    assertThat(authzHeaders.get().get(binaryKey)).isEqualTo(new byte[] {1, -1});
+    // The data plane RPC must not carry the headers meant for the authorization server.
+    assertThat(lastBackendHeaders).isNotSameInstanceAs(authzHeaders.get());
+    assertThat(lastBackendHeaders.containsKey(tokenKey)).isFalse();
+    assertThat(lastBackendHeaders.containsKey(binaryKey)).isFalse();
   }
 
   // ==========================================================================

@@ -16,6 +16,7 @@
 
 package io.grpc.xds;
 
+import com.google.common.collect.ImmutableList;
 import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
@@ -27,10 +28,12 @@ import io.grpc.ClientCall;
 import io.grpc.ClientInterceptor;
 import io.grpc.Grpc;
 import io.grpc.ManagedChannel;
+import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.MetricRecorder;
 import io.grpc.Status;
 import io.grpc.internal.GrpcUtil;
+import io.grpc.stub.MetadataUtils;
 import io.grpc.xds.ThreadSafeRandom.ThreadSafeRandomImpl;
 import io.grpc.xds.internal.Matchers.FractionMatcher;
 import io.grpc.xds.internal.extauthz.CheckRequestBuilder;
@@ -41,7 +44,12 @@ import io.grpc.xds.internal.extauthz.ExtAuthzMetrics;
 import io.grpc.xds.internal.extauthz.ExtAuthzParseException;
 import io.grpc.xds.internal.extauthz.FailingClientCall;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
+import io.grpc.xds.internal.grpcservice.HeaderValue;
 import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
+import io.grpc.xds.internal.headermutations.HeaderMutations;
+import io.grpc.xds.internal.headermutations.HeaderMutator;
+import io.grpc.xds.internal.headermutations.HeaderValueOption;
+import io.grpc.xds.internal.headermutations.HeaderValueOption.HeaderAppendAction;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import javax.annotation.Nullable;
@@ -221,11 +229,27 @@ final class ExtAuthzFilter implements Filter {
       stub = stub.withCallCredentials(
           extAuthzConfig.grpcService().googleGrpc().callCredentials().get());
     }
+    if (!extAuthzConfig.grpcService().initialMetadata().isEmpty()) {
+      stub = stub.withInterceptors(MetadataUtils.newAttachHeadersInterceptor(
+          toMetadata(extAuthzConfig.grpcService().initialMetadata())));
+    }
     return new ExtAuthzClientInterceptor(extAuthzConfig, stub, random,
         new CheckRequestBuilder(extAuthzConfig),
         new CheckResponseHandler(
             new HeaderMutationFilter(extAuthzConfig.decoderHeaderMutationRules())),
         scheduler, metricRecorder);
+  }
+
+  private static Metadata toMetadata(ImmutableList<HeaderValue> headerValues) {
+    ImmutableList.Builder<HeaderValueOption> headers = ImmutableList.builder();
+    for (HeaderValue headerValue : headerValues) {
+      headers.add(HeaderValueOption.create(
+          headerValue, HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD));
+    }
+    Metadata metadata = new Metadata();
+    HeaderMutator.HEADER_MUTATOR.applyMutations(
+        HeaderMutations.create(headers.build(), ImmutableList.of()), metadata);
+    return metadata;
   }
 
   @Override
