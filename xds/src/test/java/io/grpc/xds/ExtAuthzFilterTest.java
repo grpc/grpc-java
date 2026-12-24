@@ -100,12 +100,19 @@ public class ExtAuthzFilterTest {
   private CallOptions callOptions =
       CallOptions.DEFAULT.withExecutor(MoreExecutors.directExecutor());
   private volatile Metadata lastBackendHeaders;
+  private volatile ServerCallHandler<SimpleRequest, SimpleResponse> backendHandler;
 
   private ExtAuthzFilter filter;
   private ExtAuthzConfig extAuthzConfig;
 
   @Before
   public void setUp() throws Exception {
+    backendHandler = (call, headers) -> {
+      call.sendHeaders(new Metadata());
+      call.sendMessage(SimpleResponse.getDefaultInstance());
+      call.close(Status.OK, new Metadata());
+      return new io.grpc.ServerCall.Listener<SimpleRequest>() {};
+    };
     // Single in-process server hosting both authz and backend services
     String serverName = InProcessServerBuilder.generateName();
     grpcCleanup.register(InProcessServerBuilder
@@ -127,12 +134,7 @@ public class ExtAuthzFilterTest {
         .addService(ServerServiceDefinition.builder(
             SimpleServiceGrpc.getUnaryRpcMethod().getServiceName())
             .addMethod(SimpleServiceGrpc.getUnaryRpcMethod(),
-                (ServerCallHandler<SimpleRequest, SimpleResponse>) (call, headers) -> {
-                  call.sendHeaders(new Metadata());
-                  call.sendMessage(SimpleResponse.getDefaultInstance());
-                  call.close(Status.OK, new Metadata());
-                  return new io.grpc.ServerCall.Listener<SimpleRequest>() {};
-                })
+                (call, headers) -> backendHandler.startCall(call, headers))
             .build())
         .build()
         .start());
@@ -604,6 +606,56 @@ public class ExtAuthzFilterTest {
     verifyNoMoreInteractions(metricRecorder);
   }
 
+  @Test
+  public void interceptCall_authzAllowsWithResponseHeaders_trailersOnly_appliesToTrailers() {
+    Metadata.Key<String> serverTrailerKey =
+        Metadata.Key.of("x-server-trailer", Metadata.ASCII_STRING_MARSHALLER);
+    Metadata.Key<String> authzRespKey =
+        Metadata.Key.of("x-authz-resp", Metadata.ASCII_STRING_MARSHALLER);
+    backendHandler = (call, headers) -> {
+      Metadata serverTrailers = new Metadata();
+      serverTrailers.put(serverTrailerKey, "from-backend");
+      call.close(Status.PERMISSION_DENIED.withDescription("backend denied"), serverTrailers);
+      return new io.grpc.ServerCall.Listener<SimpleRequest>() {};
+    };
+    CheckResponse response = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(com.google.rpc.Code.OK_VALUE))
+        .setOkResponse(OkHttpResponse.newBuilder()
+            .addResponseHeadersToAdd(headerOption("x-authz-resp", "added-by-authz")))
+        .build();
+
+    CapturingListener<SimpleResponse> listener =
+        startCallWithAuthzResponse(response, buildExtAuthzConfig());
+
+    assertThat(listener.headers).isNull();
+    assertThat(listener.closeStatus.getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(listener.closeStatus.getDescription()).isEqualTo("backend denied");
+    assertThat(listener.closeTrailers.get(serverTrailerKey)).isEqualTo("from-backend");
+    assertThat(listener.closeTrailers.get(authzRespKey)).isEqualTo("added-by-authz");
+    verifyMetric(CLIENT_ALLOWED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void interceptCall_authzAllowsWithResponseHeaders_appliesToHeadersOnly() {
+    Metadata.Key<String> authzRespKey =
+        Metadata.Key.of("x-authz-resp", Metadata.ASCII_STRING_MARSHALLER);
+    CheckResponse response = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(com.google.rpc.Code.OK_VALUE))
+        .setOkResponse(OkHttpResponse.newBuilder()
+            .addResponseHeadersToAdd(headerOption("x-authz-resp", "added-by-authz")))
+        .build();
+
+    CapturingListener<SimpleResponse> listener =
+        startCallWithAuthzResponse(response, buildExtAuthzConfig());
+
+    assertThat(listener.closeStatus.getCode()).isEqualTo(Status.Code.OK);
+    assertThat(listener.headers.get(authzRespKey)).isEqualTo("added-by-authz");
+    assertThat(listener.closeTrailers.get(authzRespKey)).isNull();
+    verifyMetric(CLIENT_ALLOWED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
   private CapturingListener<SimpleResponse> startCallWithAuthzResponse(
       CheckResponse response, ExtAuthzConfig config) {
     lastBackendHeaders = null;
@@ -867,11 +919,19 @@ public class ExtAuthzFilterTest {
   }
 
   private static class CapturingListener<T> extends ClientCall.Listener<T> {
+    volatile Metadata headers;
     volatile Status closeStatus;
+    volatile Metadata closeTrailers;
+
+    @Override
+    public void onHeaders(Metadata headers) {
+      this.headers = headers;
+    }
 
     @Override
     public void onClose(Status status, Metadata trailers) {
       this.closeStatus = status;
+      this.closeTrailers = trailers;
     }
   }
 }
