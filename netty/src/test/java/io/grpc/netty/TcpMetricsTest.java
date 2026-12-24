@@ -69,7 +69,7 @@ public class TcpMetricsTest {
 
   @After
   public void tearDown() throws Exception {
-    TcpMetrics.epollInfo = TcpMetrics.loadEpollInfo();
+    TcpMetrics.setEpollInfo(TcpMetrics.loadEpollInfo());
   }
 
   @Test
@@ -112,13 +112,13 @@ public class TcpMetricsTest {
   @Test
   public void tracker_recordTcpInfo_reflectionSuccess() throws Exception {
     MetricRecorder recorder = mock(MetricRecorder.class);
-    TcpMetrics.epollInfo = new TcpMetrics.EpollInfo(
+    TcpMetrics.setEpollInfo(new TcpMetrics.EpollInfo(
         ConfigurableFakeWithTcpInfo.class,
         FakeEpollTcpInfo.class.getConstructor(),
         ConfigurableFakeWithTcpInfo.class.getMethod("tcpInfo", FakeEpollTcpInfo.class),
         FakeEpollTcpInfo.class.getMethod("totalRetrans"),
         FakeEpollTcpInfo.class.getMethod("retrans"),
-        FakeEpollTcpInfo.class.getMethod("rtt"));
+        FakeEpollTcpInfo.class.getMethod("rtt")));
     TcpMetrics tracker = new TcpMetrics(recorder);
 
     FakeEpollTcpInfo infoSource = new FakeEpollTcpInfo();
@@ -142,13 +142,13 @@ public class TcpMetricsTest {
   @Test
   public void tracker_periodicRecord_doesNotRecordRecurringRetransmits() throws Exception {
     MetricRecorder recorder = mock(MetricRecorder.class);
-    TcpMetrics.epollInfo = new TcpMetrics.EpollInfo(
+    TcpMetrics.setEpollInfo(new TcpMetrics.EpollInfo(
         ConfigurableFakeWithTcpInfo.class,
         FakeEpollTcpInfo.class.getConstructor(),
         ConfigurableFakeWithTcpInfo.class.getMethod("tcpInfo", FakeEpollTcpInfo.class),
         FakeEpollTcpInfo.class.getMethod("totalRetrans"),
         FakeEpollTcpInfo.class.getMethod("retrans"),
-        FakeEpollTcpInfo.class.getMethod("rtt"));
+        FakeEpollTcpInfo.class.getMethod("rtt")));
     TcpMetrics tracker = new TcpMetrics(recorder);
 
     FakeEpollTcpInfo infoSource = new FakeEpollTcpInfo();
@@ -180,13 +180,13 @@ public class TcpMetricsTest {
   @Test
   public void tracker_channelInactive_recordsRecurringRetransmits_raw_notDelta() throws Exception {
     MetricRecorder recorder = mock(MetricRecorder.class);
-    TcpMetrics.epollInfo = new TcpMetrics.EpollInfo(
+    TcpMetrics.setEpollInfo(new TcpMetrics.EpollInfo(
         ConfigurableFakeWithTcpInfo.class,
         FakeEpollTcpInfo.class.getConstructor(),
         ConfigurableFakeWithTcpInfo.class.getMethod("tcpInfo", FakeEpollTcpInfo.class),
         FakeEpollTcpInfo.class.getMethod("totalRetrans"),
         FakeEpollTcpInfo.class.getMethod("retrans"),
-        FakeEpollTcpInfo.class.getMethod("rtt"));
+        FakeEpollTcpInfo.class.getMethod("rtt")));
     TcpMetrics tracker = new TcpMetrics(recorder);
 
     FakeEpollTcpInfo infoSource = new FakeEpollTcpInfo();
@@ -224,13 +224,13 @@ public class TcpMetricsTest {
   @Test
   public void tracker_periodicRecord_reportsDeltaForTotalRetrans() throws Exception {
     MetricRecorder recorder = mock(MetricRecorder.class);
-    TcpMetrics.epollInfo = new TcpMetrics.EpollInfo(
+    TcpMetrics.setEpollInfo(new TcpMetrics.EpollInfo(
         ConfigurableFakeWithTcpInfo.class,
         FakeEpollTcpInfo.class.getConstructor(),
         ConfigurableFakeWithTcpInfo.class.getMethod("tcpInfo", FakeEpollTcpInfo.class),
         FakeEpollTcpInfo.class.getMethod("totalRetrans"),
         FakeEpollTcpInfo.class.getMethod("retrans"),
-        FakeEpollTcpInfo.class.getMethod("rtt"));
+        FakeEpollTcpInfo.class.getMethod("rtt")));
     TcpMetrics tracker = new TcpMetrics(recorder);
 
     FakeEpollTcpInfo infoSource = new FakeEpollTcpInfo();
@@ -278,13 +278,13 @@ public class TcpMetricsTest {
   @Test
   public void tracker_periodicRecord_doesNotReportZeroDeltaForTotalRetrans() throws Exception {
     MetricRecorder recorder = mock(MetricRecorder.class);
-    TcpMetrics.epollInfo = new TcpMetrics.EpollInfo(
+    TcpMetrics.setEpollInfo(new TcpMetrics.EpollInfo(
         ConfigurableFakeWithTcpInfo.class,
         FakeEpollTcpInfo.class.getConstructor(),
         ConfigurableFakeWithTcpInfo.class.getMethod("tcpInfo", FakeEpollTcpInfo.class),
         FakeEpollTcpInfo.class.getMethod("totalRetrans"),
         FakeEpollTcpInfo.class.getMethod("retrans"),
-        FakeEpollTcpInfo.class.getMethod("rtt"));
+        FakeEpollTcpInfo.class.getMethod("rtt")));
     TcpMetrics tracker = new TcpMetrics(recorder);
 
     FakeEpollTcpInfo infoSource = new FakeEpollTcpInfo();
@@ -366,13 +366,13 @@ public class TcpMetricsTest {
   public void tracker_reportsDeltas_correctly() throws Exception {
     MetricRecorder recorder = mock(MetricRecorder.class);
 
-    TcpMetrics.epollInfo = new TcpMetrics.EpollInfo(
+    TcpMetrics.setEpollInfo(new TcpMetrics.EpollInfo(
         ConfigurableFakeWithTcpInfo.class,
         FakeEpollTcpInfo.class.getConstructor(),
         ConfigurableFakeWithTcpInfo.class.getMethod("tcpInfo", FakeEpollTcpInfo.class),
         FakeEpollTcpInfo.class.getMethod("totalRetrans"),
         FakeEpollTcpInfo.class.getMethod("retrans"),
-        FakeEpollTcpInfo.class.getMethod("rtt"));
+        FakeEpollTcpInfo.class.getMethod("rtt")));
     TcpMetrics tracker = new TcpMetrics(recorder);
 
     FakeEpollTcpInfo infoSource = new FakeEpollTcpInfo();
@@ -428,7 +428,7 @@ public class TcpMetricsTest {
   public void tracker_recordTcpInfo_reflectionFailure() {
     MetricRecorder recorder = mock(MetricRecorder.class);
 
-    TcpMetrics.epollInfo = null;
+    TcpMetrics.setEpollInfo(null);
     TcpMetrics tracker = new TcpMetrics(recorder);
 
     io.netty.channel.embedded.EmbeddedChannel channel = new
@@ -552,13 +552,13 @@ public class TcpMetricsTest {
 
   @Test
   public void channelActive_schedulesReportTimer() throws Exception {
-    TcpMetrics.epollInfo = new TcpMetrics.EpollInfo(
+    TcpMetrics.setEpollInfo(new TcpMetrics.EpollInfo(
         ConfigurableFakeWithTcpInfo.class,
         FakeEpollTcpInfo.class.getConstructor(),
         ConfigurableFakeWithTcpInfo.class.getMethod("tcpInfo", FakeEpollTcpInfo.class),
         FakeEpollTcpInfo.class.getMethod("totalRetrans"),
         FakeEpollTcpInfo.class.getMethod("retrans"),
-        FakeEpollTcpInfo.class.getMethod("rtt"));
+        FakeEpollTcpInfo.class.getMethod("rtt")));
 
     metrics = new TcpMetrics(metricRecorder);
 
@@ -591,13 +591,13 @@ public class TcpMetricsTest {
 
   @Test
   public void channelInactive_cancelsReportTimer() throws Exception {
-    TcpMetrics.epollInfo = new TcpMetrics.EpollInfo(
+    TcpMetrics.setEpollInfo(new TcpMetrics.EpollInfo(
         ConfigurableFakeWithTcpInfo.class,
         FakeEpollTcpInfo.class.getConstructor(),
         ConfigurableFakeWithTcpInfo.class.getMethod("tcpInfo", FakeEpollTcpInfo.class),
         FakeEpollTcpInfo.class.getMethod("totalRetrans"),
         FakeEpollTcpInfo.class.getMethod("retrans"),
-        FakeEpollTcpInfo.class.getMethod("rtt"));
+        FakeEpollTcpInfo.class.getMethod("rtt")));
 
     metrics = new TcpMetrics(metricRecorder);
 

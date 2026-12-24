@@ -923,7 +923,7 @@ public class NettyClientTransportTest {
     assume().that(Utils.isEpollAvailable()).isTrue();
 
     startServer();
-    EventLoopGroup epollGroup = Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP.create();
+    EventLoopGroup epollGroup = Utils.defaultWorkerEventLoopGroup().create();
     int keepAliveTimeMillis = 12345670;
     int keepAliveTimeoutMillis = 1234567;
     try {
@@ -931,7 +931,7 @@ public class NettyClientTransportTest {
           GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE, null /* user agent */, true /* keep alive */,
           TimeUnit.MILLISECONDS.toNanos(keepAliveTimeMillis),
           TimeUnit.MILLISECONDS.toNanos(keepAliveTimeoutMillis),
-          new ReflectiveChannelFactory<>(Utils.DEFAULT_CLIENT_CHANNEL_TYPE), epollGroup);
+          new ReflectiveChannelFactory<>(Utils.defaultClientChannelType()), epollGroup);
 
       callMeMaybe(transport.start(clientTransportListener));
 
@@ -950,14 +950,14 @@ public class NettyClientTransportTest {
     assume().that(Utils.isEpollAvailable()).isTrue();
 
     startServer();
-    EventLoopGroup epollGroup = Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP.create();
+    EventLoopGroup epollGroup = Utils.defaultWorkerEventLoopGroup().create();
     int keepAliveTimeMillis = 12345670;
     try {
       long keepAliveTimeNanos = TimeUnit.MILLISECONDS.toNanos(keepAliveTimeMillis);
       NettyClientTransport transport = newTransport(newNegotiator(), DEFAULT_MAX_MESSAGE_SIZE,
           GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE, null /* user agent */, false /* keep alive */,
           keepAliveTimeNanos, keepAliveTimeNanos,
-          new ReflectiveChannelFactory<>(Utils.DEFAULT_CLIENT_CHANNEL_TYPE), epollGroup);
+          new ReflectiveChannelFactory<>(Utils.defaultClientChannelType()), epollGroup);
 
       callMeMaybe(transport.start(clientTransportListener));
 
