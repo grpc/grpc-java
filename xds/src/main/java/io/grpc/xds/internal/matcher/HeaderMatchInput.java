@@ -24,6 +24,7 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput;
 import io.grpc.Metadata;
 import java.util.Locale;
+import javax.annotation.Nullable;
 
 /**
  * MatchInput for extracting HTTP headers.
@@ -31,8 +32,8 @@ import java.util.Locale;
 final class HeaderMatchInput implements MatchInput {
   private static final BaseEncoding BASE64 = BaseEncoding.base64();
   private final String headerName;
-  private final Metadata.Key<byte[]> binaryKey;
-  private final Metadata.Key<String> stringKey;
+  @Nullable private final Metadata.Key<byte[]> binaryKey;
+  @Nullable private final Metadata.Key<String> stringKey;
 
   static final String TYPE_URL =
       "type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput";
@@ -46,21 +47,25 @@ final class HeaderMatchInput implements MatchInput {
     if (!headerName.equals(headerName.toLowerCase(Locale.ROOT))) {
       throw new IllegalArgumentException("Header name must be lowercase: " + headerName);
     }
+    String keyName = headerName.startsWith(":") ? headerName.substring(1) : headerName;
+    boolean binary = keyName.endsWith(Metadata.BINARY_HEADER_SUFFIX);
     try {
-      if (headerName.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
-        this.binaryKey = Metadata.Key.of(headerName, Metadata.BINARY_BYTE_MARSHALLER);
-        this.stringKey = null;
-      } else {
-        this.binaryKey = null;
-        this.stringKey = Metadata.Key.of(headerName, Metadata.ASCII_STRING_MARSHALLER);
-      }
+      binaryKey = binary ? Metadata.Key.of(keyName, Metadata.BINARY_BYTE_MARSHALLER) : null;
+      stringKey = binary ? null : Metadata.Key.of(keyName, Metadata.ASCII_STRING_MARSHALLER);
     } catch (IllegalArgumentException e) {
       throw new IllegalArgumentException("Invalid header name: " + headerName, e);
     }
   }
-    
+
   @Override
+  @Nullable
   public String apply(MatchContext context) {
+    if ("content-type".equals(headerName)) {
+      return "application/grpc";
+    }
+    if (headerName.startsWith(":") || "host".equals(headerName)) {
+      return HeadersWrapper.getReservedHeader(context, headerName);
+    }
     if ("te".equals(headerName)) {
       return null;
     }
@@ -80,8 +85,7 @@ final class HeaderMatchInput implements MatchInput {
       }
       return sb.toString();
     }
-    Metadata metadata = context.getMetadata();
-    Iterable<String> values = metadata.getAll(stringKey);
+    Iterable<String> values = context.getMetadata().getAll(stringKey);
     if (values == null) {
       return null;
     }
