@@ -545,7 +545,10 @@ class XdsListenerResource extends XdsResourceType<LdsUpdate> {
         throw new ResourceInvalidException("A terminal HttpFilter must be the last filter: "
             + filterName);
       }
-      filterConfigs.add(new Filter.NamedFilterConfig(filterName, filterConfig.getStruct()));
+      boolean disabled =
+          XdsRouteConfigureResource.enableFilterDisabledField && httpFilter.getDisabled();
+      filterConfigs.add(
+          new Filter.NamedFilterConfig(filterName, filterConfig.getStruct(), disabled));
     }
 
     // Parse inlined RouteConfiguration or RDS.

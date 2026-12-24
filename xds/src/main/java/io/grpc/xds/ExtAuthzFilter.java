@@ -85,7 +85,7 @@ final class ExtAuthzFilter implements Filter {
     }
   }
 
-  // Placeholder for the external authorization filter's override config.
+  // The external authorization filter's override config.  Its fields are ignored.
   @Immutable
   static final class ExtAuthzFilterConfigOverride implements Filter.FilterConfig {
     @Override
@@ -207,9 +207,8 @@ final class ExtAuthzFilter implements Filter {
   @Override
   public ClientInterceptor buildClientInterceptor(FilterConfig config,
       @Nullable FilterConfig overrideConfig, ScheduledExecutorService scheduler) {
-    if (overrideConfig != null) {
-      return null;
-    }
+    // Per gRFC A92, the fields of the override config are ignored.  An override config that
+    // disables the filter is handled before this method is called.
     if (!(config instanceof ExtAuthzFilterConfig)) {
       return null;
     }

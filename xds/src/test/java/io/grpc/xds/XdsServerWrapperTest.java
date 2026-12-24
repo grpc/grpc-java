@@ -1522,10 +1522,14 @@ public class XdsServerWrapperTest {
         ImmutableMap.<String, FilterConfig>of());
     VirtualHost virtualHost  = VirtualHost.create(
         "v1", Collections.singletonList("foo.google.com"), Arrays.asList(route),
-        ImmutableMap.of("filter-config-name-0", f0Override));
+        ImmutableMap.of(
+            "filter-config-name-0", f0Override,
+            "disabled-in-virtual-host", Filter.DisabledFilterConfig.INSTANCE));
     HttpConnectionManager hcmVirtual = HttpConnectionManager.forVirtualHosts(
         0L, Collections.singletonList(virtualHost),
         Arrays.asList(new NamedFilterConfig("filter-config-name-0", f0),
+            new NamedFilterConfig("disabled-in-virtual-host", f0),
+            new NamedFilterConfig("disabled-in-hcm", f0, true),
             new NamedFilterConfig("filter-config-name-1", f0)));
     EnvoyServerProtoData.FilterChain filterChain = createFilterChain("filter-chain-0", hcmVirtual);
     xdsClient.deliverLdsUpdate(Collections.singletonList(filterChain), null);
