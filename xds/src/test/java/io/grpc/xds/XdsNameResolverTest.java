@@ -44,6 +44,7 @@ import com.google.common.base.MoreObjects;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
+import com.google.protobuf.Message;
 import com.google.protobuf.util.Durations;
 import com.google.re2j.Pattern;
 import io.grpc.CallOptions;
@@ -95,6 +96,7 @@ import io.grpc.xds.ClusterSpecifierPlugin.NamedPluginConfig;
 import io.grpc.xds.FaultConfig.FaultAbort;
 import io.grpc.xds.FaultConfig.FaultDelay;
 import io.grpc.xds.Filter.FilterConfig;
+import io.grpc.xds.Filter.FilterConfigParseContext;
 import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.Filter.NamedFilterConfig;
 import io.grpc.xds.RouteLookupServiceClusterSpecifierPlugin.RlsPluginConfig;
@@ -131,8 +133,12 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Before;
@@ -1807,6 +1813,88 @@ public class XdsNameResolverTest {
     assertThat(lds1Filter2.isShutdown()).isFalse();
   }
 
+  private FakeXdsClient startResolver(FilterRegistry registry, NameResolver.Listener2 listener) {
+    resolver = new XdsNameResolver(targetUri, null, AUTHORITY, null, serviceConfigParser,
+        syncContext, scheduler, xdsClientPoolFactory, mockRandom, registry, rawBootstrap,
+        metricRecorder, nameResolverArgs);
+    resolver.start(listener);
+    return (FakeXdsClient) resolver.getXdsClient();
+  }
+
+  @Test
+  public void filterState_postSwapClose_onValidUpdateAndError() {
+    String typeUrl = "type.googleapis.com/grpc.test.PostSwapRecording";
+    RecordingFilterProvider provider = new RecordingFilterProvider(typeUrl);
+    List<String> invoked = new ArrayList<>();
+    provider.onClientBuild = f -> new ClientInterceptor() {
+      @Override
+      public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+          MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next) {
+        invoked.add(f.name);
+        return next.newCall(method, callOptions);
+      }
+    };
+    FilterRegistry registry = FilterRegistry.newRegistry()
+        .register(provider, ROUTER_FILTER_PROVIDER);
+    AtomicReference<Consumer<ResolutionResult>> onResult2Callback = new AtomicReference<>();
+    FakeXdsClient xdsClient = startResolver(registry, new NameResolver.Listener2() {
+      @Override
+      public Status onResult2(ResolutionResult resolutionResult) {
+        Consumer<ResolutionResult> cb = onResult2Callback.get();
+        if (cb != null) {
+          cb.accept(resolutionResult);
+        }
+        return Status.OK;
+      }
+
+      @Override
+      public void onResult(ResolutionResult resolutionResult) {
+        onResult2(resolutionResult);
+      }
+
+      @Override
+      public void onError(Status error) {
+        throw new AssertionError("Unexpected onError: " + error);
+      }
+    });
+
+    NamedFilterConfig cfg1 = new NamedFilterConfig(STATEFUL_1, new RecordingFilterConfig(typeUrl));
+    NamedFilterConfig cfg2 = new NamedFilterConfig(STATEFUL_2, new RecordingFilterConfig(typeUrl));
+    NamedFilterConfig routerCfg =
+        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
+    VirtualHost vhost = filterStateTestVhost();
+    xdsClient.deliverLdsUpdateWithFilters(vhost, ImmutableList.of(cfg1, cfg2, routerCfg));
+    createAndDeliverClusterUpdates(xdsClient, cluster1);
+    RecordingFilter filter1 = provider.instances.get(0);
+    RecordingFilter filter2 = provider.instances.get(1);
+
+    AtomicBoolean closedDuringUpdate = new AtomicBoolean(true);
+    onResult2Callback.set(result -> {
+      closedDuringUpdate.set(filter2.closedCount.get() > 0);
+      InternalConfigSelector selector = result.getAttributes().get(InternalConfigSelector.KEY);
+      verifyRpcSucceeded(
+          startNewCall(call1.methodDescriptor, selector, Collections.emptyMap(),
+              CallOptions.DEFAULT));
+    });
+    xdsClient.deliverLdsUpdateWithFilters(vhost, ImmutableList.of(cfg1, routerCfg));
+    assertThat(closedDuringUpdate.get()).isFalse();
+    assertThat(invoked).containsExactly(STATEFUL_1);
+    assertThat(filter2.closedCount.get()).isEqualTo(1);
+    assertThat(filter1.closedCount.get()).isEqualTo(0);
+
+    AtomicBoolean closedDuringError = new AtomicBoolean(true);
+    onResult2Callback.set(result -> {
+      closedDuringError.set(filter1.closedCount.get() > 0);
+      InternalConfigSelector selector = result.getAttributes().get(InternalConfigSelector.KEY);
+      assertThat(selector.selectConfig(
+          newPickSubchannelArgs(call1.methodDescriptor, new Metadata(), CallOptions.DEFAULT))
+          .getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    });
+    xdsClient.deliverLdsResourceNotFound();
+    assertThat(closedDuringError.get()).isFalse();
+    assertThat(filter1.closedCount.get()).isEqualTo(1);
+  }
+
   private StatefulFilter.Provider filterStateTestSetupResolver() {
     return filterStateTestSetupResolver(false, false);
   }
@@ -3473,5 +3561,240 @@ public class XdsNameResolverTest {
         .isNotSameInstanceAs(call1.methodDescriptor.getRequestMarshaller());
     assertThat(testCall.methodDescriptor.getResponseMarshaller())
         .isNotSameInstanceAs(call1.methodDescriptor.getResponseMarshaller());
+  }
+
+  @Test
+  public void filterOverride_typeMismatch_bothDirectionsFallbackAndNullProvider() {
+    String typeA = "type.googleapis.com/grpc.test.ClientOverrideA";
+    String typeB = "type.googleapis.com/grpc.test.ClientOverrideB";
+    RecordingFilterProvider providerA = new RecordingFilterProvider(typeA);
+    RecordingFilterProvider providerB = new RecordingFilterProvider(typeB);
+    RbacFilter.Provider rbacProvider = new RbacFilter.Provider();
+    FilterRegistry registry = FilterRegistry.newRegistry().register(
+        FAULT_FILTER_PROVIDER, providerA, providerB, rbacProvider, ROUTER_FILTER_PROVIDER);
+    RecordingFilterConfig unregistered = new RecordingFilterConfig("type.googleapis.com/unknown");
+    assertThat(registry.findOverride(
+        new NamedFilterConfig("f", unregistered), null, ImmutableMap.of(),
+        ImmutableMap.of("f", unregistered)))
+        .isNull();
+
+    RecordingFilterConfig baseA = new RecordingFilterConfig(typeA);
+    RecordingFilterConfig ovAVh = new RecordingFilterConfig(typeA);
+    RecordingFilterConfig ovARoute = new RecordingFilterConfig(typeA);
+    RecordingFilterConfig ovAWeight = new RecordingFilterConfig(typeA);
+    // Registered filter with null weightOverrides falls back to route, then virtual host.
+    assertThat(registry.findOverride(
+        new NamedFilterConfig("f", baseA), null, ImmutableMap.of("f", ovARoute),
+        ImmutableMap.of("f", ovAVh)))
+        .isSameInstanceAs(ovARoute);
+    assertThat(registry.findOverride(
+        new NamedFilterConfig("f", baseA), null, ImmutableMap.of(),
+        ImmutableMap.of("f", ovAVh)))
+        .isSameInstanceAs(ovAVh);
+    // Multi-typeUrl provider (base RBAC + override RBACPerRoute share the same Filter.Provider).
+    RecordingFilterConfig rbacBase = new RecordingFilterConfig(rbacProvider.typeUrls()[0]);
+    RecordingFilterConfig rbacOverride = new RecordingFilterConfig(rbacProvider.typeUrls()[1]);
+    assertThat(registry.findOverride(
+        new NamedFilterConfig("rbac", rbacBase), null, ImmutableMap.of("rbac", rbacOverride),
+        ImmutableMap.of()))
+        .isSameInstanceAs(rbacOverride);
+    RecordingFilterConfig baseB = new RecordingFilterConfig(typeB);
+    RecordingFilterConfig ovB = new RecordingFilterConfig(typeB);
+    FaultConfig faultAbortCfg = FaultConfig.create(null,
+        FaultAbort.forStatus(Status.INTERNAL, FaultConfig.FractionalPercent.perMillion(1_000_000)),
+        null);
+    NamedFilterConfig routerCfg =
+        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
+
+    FakeXdsClient xdsClient = startResolver(registry, mockListener);
+    Route rFallbackVhost = Route.forAction(RouteMatch.withPathExactOnly("/svc/r1"),
+        RouteAction.forWeightedClusters(ImmutableList.of(
+            ClusterWeight.create(cluster1, 100, ImmutableMap.of("f", ovB))),
+            NO_HASH_POLICIES, null, null, false),
+        ImmutableMap.of("f", faultAbortCfg, "b", ovARoute));
+    Route rFallbackRoute = Route.forAction(RouteMatch.withPathExactOnly("/svc/r2"),
+        RouteAction.forWeightedClusters(ImmutableList.of(
+            ClusterWeight.create(cluster1, 100, ImmutableMap.of("f", ovB))),
+            NO_HASH_POLICIES, null, null, false),
+        ImmutableMap.of("f", ovARoute));
+    Route rWeightMatch = Route.forAction(RouteMatch.withPathExactOnly("/svc/r3"),
+        RouteAction.forWeightedClusters(ImmutableList.of(
+            ClusterWeight.create(cluster1, 100, ImmutableMap.of("f", ovAWeight))),
+            NO_HASH_POLICIES, null, null, false),
+        ImmutableMap.of("f", ovARoute));
+    VirtualHost vhost = VirtualHost.create("vh", ImmutableList.of(expectedLdsResourceName),
+        ImmutableList.of(rFallbackVhost, rFallbackRoute, rWeightMatch),
+        ImmutableMap.of("f", ovAVh, "b", ovB));
+    xdsClient.deliverLdsUpdateWithFilters(vhost, ImmutableList.of(
+        new NamedFilterConfig("f", baseA), new NamedFilterConfig("b", baseB), routerCfg));
+    createAndDeliverClusterUpdates(xdsClient, cluster1);
+    assertThat(providerA.instances.get(0).seenOverrides)
+        .containsExactly(ovAVh, ovARoute, ovAWeight).inOrder();
+    assertThat(providerB.instances.get(0).seenOverrides)
+        .containsExactly(ovB, ovB, ovB).inOrder();
+
+    verify(mockListener, atLeast(1)).onResult2(resolutionResultCaptor.capture());
+    InternalConfigSelector selector =
+        resolutionResultCaptor.getValue().getAttributes().get(InternalConfigSelector.KEY);
+    MethodDescriptor<Void, Void> m1 =
+        TestMethodDescriptors.voidMethod().toBuilder().setFullMethodName("svc/r1").build();
+    verifyRpcSucceeded(startNewCall(m1, selector, Collections.emptyMap(), CallOptions.DEFAULT));
+
+    // Reverse direction: HCM switches "f" to FaultFilter while route carries mismatched override.
+    Route rReverse = Route.forAction(RouteMatch.withPathExactOnly("/svc/rev"),
+        RouteAction.forCluster(cluster1, NO_HASH_POLICIES, null, null, false),
+        ImmutableMap.of("f", ovARoute));
+    xdsClient.deliverLdsUpdateWithFilters(
+        VirtualHost.create("vh-rev", ImmutableList.of(expectedLdsResourceName),
+            ImmutableList.of(rReverse), NO_FILTER_OVERRIDES),
+        ImmutableList.of(new NamedFilterConfig("f", faultAbortCfg), routerCfg));
+    MethodDescriptor<Void, Void> mRev =
+        TestMethodDescriptors.voidMethod().toBuilder().setFullMethodName("svc/rev").build();
+    verifyRpcFailed(startNewCall(mRev, selector, Collections.emptyMap(), CallOptions.DEFAULT),
+        Status.INTERNAL.withDescription("RPC terminated due to fault injection"));
+  }
+
+  @Test
+  public void filterState_reentrantShutdownInsideOnResult2_finalAndEarlyUpdate() {
+    String typeUrl = "type.googleapis.com/grpc.test.ReentrantShutdown";
+    NamedFilterConfig routerCfg =
+        new NamedFilterConfig(ROUTER_FILTER_INSTANCE_NAME, RouterFilter.ROUTER_CONFIG);
+    for (String nextCluster : Arrays.asList(cluster1, cluster2)) {
+      RecordingFilterProvider provider = new RecordingFilterProvider(typeUrl);
+      FilterRegistry registry = FilterRegistry.newRegistry()
+          .register(provider, ROUTER_FILTER_PROVIDER);
+      AtomicBoolean shutdownOnNext = new AtomicBoolean();
+      AtomicInteger onResult2AfterArm = new AtomicInteger();
+      AtomicReference<String> selectedClusterAtShutdown = new AtomicReference<>();
+      FakeXdsClient xdsClient = startResolver(registry, new NameResolver.Listener2() {
+        @Override
+        public Status onResult2(ResolutionResult resolutionResult) {
+          if (shutdownOnNext.get()) {
+            onResult2AfterArm.incrementAndGet();
+            InternalConfigSelector selector =
+                resolutionResult.getAttributes().get(InternalConfigSelector.KEY);
+            ClientCall.Listener<Void> callListener = startNewCall(
+                call1.methodDescriptor, selector, Collections.emptyMap(), CallOptions.DEFAULT);
+            selectedClusterAtShutdown.set(
+                testCall.callOptions.getOption(XdsNameResolver.CLUSTER_SELECTION_KEY));
+            verifyRpcSucceeded(callListener);
+            resolver.shutdown();
+          }
+          return Status.OK;
+        }
+
+        @Override
+        public void onResult(ResolutionResult resolutionResult) {
+          onResult2(resolutionResult);
+        }
+
+        @Override
+        public void onError(Status error) {
+          throw new AssertionError("Unexpected onError: " + error);
+        }
+      });
+
+      xdsClient.deliverLdsUpdateWithFilters(filterStateTestVhost(), ImmutableList.of(
+          new NamedFilterConfig("f1", new RecordingFilterConfig(typeUrl)), routerCfg));
+      createAndDeliverClusterUpdates(xdsClient, cluster1);
+      RecordingFilter f1 = provider.instances.get(0);
+
+      shutdownOnNext.set(true);
+      Route route2 = Route.forAction(RouteMatch.withPathExactOnly(call1.getFullMethodNameForPath()),
+          RouteAction.forCluster(nextCluster, NO_HASH_POLICIES, null, null, true),
+          NO_FILTER_OVERRIDES);
+      xdsClient.deliverLdsUpdateWithFilters(
+          VirtualHost.create("vh2", ImmutableList.of(expectedLdsResourceName),
+              ImmutableList.of(route2), NO_FILTER_OVERRIDES),
+          ImmutableList.of(
+              new NamedFilterConfig("f2", new RecordingFilterConfig(typeUrl)), routerCfg));
+      if (!nextCluster.equals(cluster1)) {
+        createAndDeliverClusterUpdates(xdsClient, nextCluster);
+      }
+      assertThat(onResult2AfterArm.get()).isEqualTo(1);
+      assertThat(selectedClusterAtShutdown.get()).isEqualTo("cluster:" + cluster1);
+      assertThat(provider.instances).hasSize(2);
+      RecordingFilter f2 = provider.instances.get(1);
+      assertThat(f1.closedCount.get()).isEqualTo(1);
+      assertThat(f2.closedCount.get()).isEqualTo(1);
+    }
+  }
+
+  private static final class RecordingFilterConfig implements FilterConfig {
+    private final String typeUrl;
+
+    RecordingFilterConfig(String typeUrl) {
+      this.typeUrl = typeUrl;
+    }
+
+    @Override
+    public String typeUrl() {
+      return typeUrl;
+    }
+  }
+
+  private static final class RecordingFilter implements Filter {
+    final String name;
+    final AtomicInteger closedCount = new AtomicInteger();
+    final List<FilterConfig> seenOverrides = new ArrayList<>();
+    private final RecordingFilterProvider provider;
+
+    RecordingFilter(String name, RecordingFilterProvider provider) {
+      this.name = name;
+      this.provider = provider;
+    }
+
+    @Nullable
+    @Override
+    public ClientInterceptor buildClientInterceptor(
+        FilterConfig config, @Nullable FilterConfig overrideConfig,
+        ScheduledExecutorService scheduler) {
+      seenOverrides.add(overrideConfig);
+      return provider.onClientBuild != null ? provider.onClientBuild.apply(this) : null;
+    }
+
+    @Override
+    public void close() {
+      closedCount.incrementAndGet();
+    }
+  }
+
+  private static final class RecordingFilterProvider implements Filter.Provider {
+    private final String typeUrl;
+    final List<RecordingFilter> instances = new ArrayList<>();
+    @Nullable Function<RecordingFilter, ClientInterceptor> onClientBuild;
+
+    RecordingFilterProvider(String typeUrl) {
+      this.typeUrl = typeUrl;
+    }
+
+    @Override
+    public String[] typeUrls() {
+      return new String[] {typeUrl};
+    }
+
+    @Override
+    public boolean isClientFilter() {
+      return true;
+    }
+
+    @Override
+    public Filter newInstance(FilterContext context) {
+      RecordingFilter filter = new RecordingFilter(context.filterName(), this);
+      instances.add(filter);
+      return filter;
+    }
+
+    @Override
+    public io.grpc.xds.ConfigOrError<RecordingFilterConfig> parseFilterConfig(
+        Message rawProtoMessage, FilterConfigParseContext context) {
+      return io.grpc.xds.ConfigOrError.fromConfig(new RecordingFilterConfig(typeUrl));
+    }
+
+    @Override
+    public io.grpc.xds.ConfigOrError<RecordingFilterConfig> parseFilterConfigOverride(
+        Message rawProtoMessage, FilterConfigParseContext context) {
+      return io.grpc.xds.ConfigOrError.fromConfig(new RecordingFilterConfig(typeUrl));
+    }
   }
 }
