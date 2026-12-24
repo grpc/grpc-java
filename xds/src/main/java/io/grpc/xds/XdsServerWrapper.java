@@ -16,6 +16,7 @@
 
 package io.grpc.xds;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static io.grpc.xds.client.Bootstrapper.XDSTP_SCHEME;
@@ -680,21 +681,23 @@ final class XdsServerWrapper extends Server {
       return routingConfigRef;
     }
 
-    private ImmutableMap<Route, ServerInterceptor> generatePerRouteInterceptors(
+    private ImmutableList<ImmutableList<ServerInterceptor>> generatePerRouteInterceptors(
         @Nullable List<NamedFilterConfig> filterConfigs,
         List<VirtualHost> virtualHosts,
         Map<String, Filter> chainFilters) {
       syncContext.throwIfNotInThisSynchronizationContext();
 
       checkNotNull(chainFilters, "chainFilters");
-      ImmutableMap.Builder<Route, ServerInterceptor> perRouteInterceptors =
-          new ImmutableMap.Builder<>();
+      ImmutableList.Builder<ImmutableList<ServerInterceptor>> perVhostInterceptors =
+          ImmutableList.builderWithExpectedSize(virtualHosts.size());
 
       for (VirtualHost virtualHost : virtualHosts) {
+        ImmutableList.Builder<ServerInterceptor> perRouteInterceptors =
+            ImmutableList.builderWithExpectedSize(virtualHost.routes().size());
         for (Route route : virtualHost.routes()) {
           // Short circuit.
           if (filterConfigs == null) {
-            perRouteInterceptors.put(route, noopInterceptor);
+            perRouteInterceptors.add(noopInterceptor);
             continue;
           }
 
@@ -723,11 +726,12 @@ final class XdsServerWrapper extends Server {
 
           // Combine interceptors produced by different filters into a single one that executes
           // them sequentially. The order is preserved.
-          perRouteInterceptors.put(route, combineInterceptors(interceptors));
+          perRouteInterceptors.add(combineInterceptors(interceptors));
         }
+        perVhostInterceptors.add(perRouteInterceptors.build());
       }
 
-      return perRouteInterceptors.buildOrThrow();
+      return perVhostInterceptors.build();
     }
 
     private ServerInterceptor combineInterceptors(final List<ServerInterceptor> interceptors) {
@@ -873,8 +877,9 @@ final class XdsServerWrapper extends Server {
             updatedRoutingConfig = ServerRoutingConfig.FAILING_ROUTING_CONFIG;
           } else {
             HashMap<String, Filter> chainFilters = activeFilters.get(filterChain.name());
-            ImmutableMap<Route, ServerInterceptor> interceptors = generatePerRouteInterceptors(
-                hcm.httpFilterConfigs(), savedVirtualHosts, chainFilters);
+            ImmutableList<ImmutableList<ServerInterceptor>> interceptors =
+                generatePerRouteInterceptors(
+                    hcm.httpFilterConfigs(), savedVirtualHosts, chainFilters);
             updatedRoutingConfig = ServerRoutingConfig.create(savedVirtualHosts, interceptors);
           }
 
@@ -899,14 +904,6 @@ final class XdsServerWrapper extends Server {
 
   @VisibleForTesting
   final class ConfigApplyingInterceptor implements ServerInterceptor {
-    private final ServerInterceptor noopInterceptor = new ServerInterceptor() {
-      @Override
-      public <ReqT, RespT> Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
-          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
-        return next.startCall(call, headers);
-      }
-    };
-
     @Override
     public <ReqT, RespT> Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
         Metadata headers, ServerCallHandler<ReqT, RespT> next) {
@@ -920,20 +917,25 @@ final class XdsServerWrapper extends Server {
         return new Listener<ReqT>() {};
       }
       List<VirtualHost> virtualHosts = routingConfig.virtualHosts();
-      VirtualHost virtualHost = RoutingUtils.findVirtualHostForHostName(
+      int vhostIndex = RoutingUtils.findVirtualHostIndexForHostName(
           virtualHosts, call.getAuthority());
-      if (virtualHost == null) {
+      if (vhostIndex == -1) {
         call.close(
             Status.UNAVAILABLE.withDescription("Could not find xDS virtual host matching RPC"),
             new Metadata());
         return new Listener<ReqT>() {};
       }
+      VirtualHost virtualHost = virtualHosts.get(vhostIndex);
       Route selectedRoute = null;
+      int selectedRouteIndex = -1;
       MethodDescriptor<ReqT, RespT> method = call.getMethodDescriptor();
-      for (Route route : virtualHost.routes()) {
+      List<Route> routes = virtualHost.routes();
+      for (int i = 0; i < routes.size(); i++) {
+        Route route = routes.get(i);
         if (RoutingUtils.matchRoute(
             route.routeMatch(), "/" + method.getFullMethodName(), headers, random)) {
           selectedRoute = route;
+          selectedRouteIndex = i;
           break;
         }
       }
@@ -947,11 +949,8 @@ final class XdsServerWrapper extends Server {
             + "route: only Route.non_forwarding_action should be allowed."), new Metadata());
         return new ServerCall.Listener<ReqT>() {};
       }
-      ServerInterceptor routeInterceptor = noopInterceptor;
-      Map<Route, ServerInterceptor> perRouteInterceptors = routingConfig.interceptors();
-      if (perRouteInterceptors != null && perRouteInterceptors.get(selectedRoute) != null) {
-        routeInterceptor = perRouteInterceptors.get(selectedRoute);
-      }
+      ServerInterceptor routeInterceptor =
+          routingConfig.interceptors().get(vhostIndex).get(selectedRouteIndex);
       return routeInterceptor.interceptCall(call, headers, next);
     }
   }
@@ -963,21 +962,35 @@ final class XdsServerWrapper extends Server {
   abstract static class ServerRoutingConfig {
     @VisibleForTesting
     static final ServerRoutingConfig FAILING_ROUTING_CONFIG = ServerRoutingConfig.create(
-        ImmutableList.<VirtualHost>of(), ImmutableMap.<Route, ServerInterceptor>of());
+        ImmutableList.<VirtualHost>of(), ImmutableList.<ImmutableList<ServerInterceptor>>of());
 
     abstract ImmutableList<VirtualHost> virtualHosts();
 
-    // Prebuilt per route server interceptors from http filter configs.
-    abstract ImmutableMap<Route, ServerInterceptor> interceptors();
+    // Prebuilt per route server interceptors from http filter configs,
+    // indexed by [virtualHostIndex][routeIndex].
+    abstract ImmutableList<ImmutableList<ServerInterceptor>> interceptors();
 
     /**
      * Server routing configuration.
      * */
     public static ServerRoutingConfig create(
         ImmutableList<VirtualHost> virtualHosts,
-        ImmutableMap<Route, ServerInterceptor> interceptors) {
+        ImmutableList<ImmutableList<ServerInterceptor>> interceptors) {
       checkNotNull(virtualHosts, "virtualHosts");
       checkNotNull(interceptors, "interceptors");
+      checkArgument(
+          interceptors.size() == virtualHosts.size(),
+          "interceptors size (%s) does not match virtualHosts size (%s)",
+          interceptors.size(),
+          virtualHosts.size());
+      for (int i = 0; i < virtualHosts.size(); i++) {
+        checkArgument(
+            interceptors.get(i).size() == virtualHosts.get(i).routes().size(),
+            "interceptors[%s] size (%s) does not match routes size (%s)",
+            i,
+            interceptors.get(i).size(),
+            virtualHosts.get(i).routes().size());
+      }
       return new AutoValue_XdsServerWrapper_ServerRoutingConfig(virtualHosts, interceptors);
     }
   }

@@ -21,6 +21,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static io.grpc.xds.XdsServerWrapper.ATTR_SERVER_ROUTING_CONFIG;
 import static io.grpc.xds.XdsServerWrapper.RETRY_DELAY_NANOS;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -133,7 +134,7 @@ public class XdsServerWrapperTest {
   private FilterRegistry filterRegistry = FilterRegistry.getDefaultRegistry();
   private XdsServerWrapper xdsServerWrapper;
   private ServerRoutingConfig noopConfig = ServerRoutingConfig.create(
-      ImmutableList.<VirtualHost>of(), ImmutableMap.<Route, ServerInterceptor>of());
+      ImmutableList.<VirtualHost>of(), ImmutableList.<ImmutableList<ServerInterceptor>>of());
 
   @Before
   public void setup() {
@@ -609,7 +610,7 @@ public class XdsServerWrapperTest {
     ServerRoutingConfig realConfig =
         selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(filterChain).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(httpConnectionManager.virtualHosts());
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
     verify(listener).onServing();
     verify(mockServer).start();
   }
@@ -884,13 +885,13 @@ public class XdsServerWrapperTest {
         selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(f0).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-0")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
     assertThat(selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().size())
         .isEqualTo(2);
     realConfig = selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(f2).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-1")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
     realConfig = selectorManager.getSelectorToUpdateSelector().getDefaultRoutingConfig().get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-2")));
@@ -930,17 +931,17 @@ public class XdsServerWrapperTest {
         selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(f0).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-0")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
 
     realConfig = selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(f1).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-0")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
 
     realConfig = selectorManager.getSelectorToUpdateSelector().getDefaultRoutingConfig().get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-0")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
     assertThat(selectorManager.getSelectorToUpdateSelector().getDefaultSslContextProviderSupplier())
         .isSameInstanceAs(f2.sslContextProviderSupplier());
 
@@ -960,16 +961,16 @@ public class XdsServerWrapperTest {
     realConfig = selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(f5).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-1")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
     realConfig = selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(f3).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-0")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
 
     realConfig = selectorManager.getSelectorToUpdateSelector().getDefaultRoutingConfig().get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-1")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
 
     assertThat(selectorManager.getSelectorToUpdateSelector().getDefaultSslContextProviderSupplier())
         .isSameInstanceAs(f4.sslContextProviderSupplier());
@@ -1014,20 +1015,20 @@ public class XdsServerWrapperTest {
 
     realConfig = selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(f0).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(hcmVirtual.virtualHosts());
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
 
     xdsClient.deliverRdsUpdate("r0",
             Collections.singletonList(createVirtualHost("virtual-host-1")));
     realConfig = selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(f1).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-1")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
 
     xdsClient.rdsWatchers.get("r0").onAmbientError(Status.CANCELLED);
     realConfig = selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(f1).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-1")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
 
     Status notFoundStatus = Status.NOT_FOUND.withDescription("Resource r0 does not exist");
     xdsClient.rdsWatchers.get("r0").onResourceChanged(StatusOr.fromStatus(notFoundStatus));
@@ -1099,7 +1100,7 @@ public class XdsServerWrapperTest {
         selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(filterChain1).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-1")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
 
     // xds update after start
     xdsClient.deliverRdsUpdate("rds",
@@ -1115,7 +1116,7 @@ public class XdsServerWrapperTest {
         .get(filterChain1).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-2")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
 
     assertThat(sslSupplier1.isShutdown()).isFalse();
 
@@ -1157,7 +1158,7 @@ public class XdsServerWrapperTest {
         .get(filterChain2).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-1")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
 
     assertThat(executor.numPendingTasks()).isEqualTo(1);
     xdsClient.ldsWatcher.onResourceChanged(StatusOr.fromStatus(notFoundStatus));
@@ -1186,7 +1187,7 @@ public class XdsServerWrapperTest {
         .get(filterChain3).get();
     assertThat(realConfig.virtualHosts()).isEqualTo(
         Collections.singletonList(createVirtualHost("virtual-host-1")));
-    assertThat(realConfig.interceptors()).isEqualTo(ImmutableMap.of());
+    assertThat(realConfig.interceptors()).isEqualTo(ImmutableList.of(ImmutableList.of()));
 
     xdsServerWrapper.shutdown();
     verify(mockServer, times(5)).shutdown();
@@ -1233,7 +1234,7 @@ public class XdsServerWrapperTest {
       }
     };
     ServerRoutingConfig realConfig = ServerRoutingConfig.create(
-        ImmutableList.of(virtualHost), ImmutableMap.of(route, interceptor0));
+        ImmutableList.of(virtualHost), ImmutableList.of(ImmutableList.of(interceptor0)));
     ServerCall<Void, Void> serverCall = mock(ServerCall.class);
     when(serverCall.getMethodDescriptor()).thenReturn(createMethod("FooService/barMethod"));
     when(serverCall.getAttributes()).thenReturn(
@@ -1286,7 +1287,8 @@ public class XdsServerWrapperTest {
     };
     ServerRoutingConfig routingConfig = ServerRoutingConfig.create(
         ImmutableList.of(prefixVhost, suffixVhost),
-        ImmutableMap.of(prefixRoute, prefixInterceptor, suffixRoute, suffixInterceptor));
+        ImmutableList.of(
+            ImmutableList.of(prefixInterceptor), ImmutableList.of(suffixInterceptor)));
     ServerCall<Void, Void> serverCall = mock(ServerCall.class);
     when(serverCall.getMethodDescriptor()).thenReturn(createMethod("FooService/barMethod"));
     when(serverCall.getAttributes()).thenReturn(
@@ -1534,7 +1536,7 @@ public class XdsServerWrapperTest {
     assertThat(selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().size())
         .isEqualTo(1);
     ServerInterceptor realInterceptor = selectorManager.getSelectorToUpdateSelector()
-        .getRoutingConfigs().get(filterChain).get().interceptors().get(route);
+        .getRoutingConfigs().get(filterChain).get().interceptors().get(0).get(0);
     assertThat(realInterceptor).isNotNull();
 
     ServerCall<Void, Void> serverCall = mock(ServerCall.class);
@@ -1613,7 +1615,7 @@ public class XdsServerWrapperTest {
     assertThat(selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().size())
         .isEqualTo(1);
     ServerInterceptor realInterceptor = selectorManager.getSelectorToUpdateSelector()
-        .getRoutingConfigs().get(filterChain).get().interceptors().get(route);
+        .getRoutingConfigs().get(filterChain).get().interceptors().get(0).get(0);
     assertThat(realInterceptor).isNotNull();
 
     ServerCall<Void, Void> serverCall = mock(ServerCall.class);
@@ -1629,7 +1631,7 @@ public class XdsServerWrapperTest {
          ImmutableMap.<String, FilterConfig>of());
     xdsClient.deliverRdsUpdate("r0", Collections.singletonList(virtualHost));
     realInterceptor = selectorManager.getSelectorToUpdateSelector().getRoutingConfigs()
-        .get(filterChain).get().interceptors().get(route);
+        .get(filterChain).get().interceptors().get(0).get(0);
     assertThat(realInterceptor).isNotNull();
     interceptorTrace.clear();
     realInterceptor.interceptCall(serverCall, new Metadata(), mockNext);
@@ -1640,6 +1642,345 @@ public class XdsServerWrapperTest {
     xdsClient.rdsWatchers.get("r0").onResourceChanged(StatusOr.fromStatus(notFoundStatus));
     assertThat(selectorManager.getSelectorToUpdateSelector().getRoutingConfigs()
         .get(filterChain).get()).isEqualTo(noopConfig);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void buildInterceptor_identicalRoutesAcrossVirtualHosts_inline() throws Exception {
+    ArgumentCaptor<ConfigApplyingInterceptor> interceptorCaptor =
+        ArgumentCaptor.forClass(ConfigApplyingInterceptor.class);
+    final SettableFuture<Server> start = SettableFuture.create();
+    Executors.newSingleThreadExecutor().execute(new Runnable() {
+      @Override
+      public void run() {
+        try {
+          start.set(xdsServerWrapper.start());
+        } catch (Exception ex) {
+          start.setException(ex);
+        }
+      }
+    });
+    xdsClient.ldsResource.get(5, TimeUnit.SECONDS);
+    verify(mockBuilder).intercept(interceptorCaptor.capture());
+    ConfigApplyingInterceptor configInterceptor = interceptorCaptor.getValue();
+
+    Filter filter = mock(Filter.class);
+    Filter.Provider filterProvider = mock(Filter.Provider.class);
+    when(filterProvider.typeUrls()).thenReturn(new String[]{"filter-type-url"});
+    when(filterProvider.isServerFilter()).thenReturn(true);
+    when(filterProvider.newInstance(any(FilterContext.class))).thenReturn(filter);
+    filterRegistry.register(filterProvider);
+
+    FilterConfig f0 = mock(FilterConfig.class);
+    FilterConfig f0Override1 = mock(FilterConfig.class);
+    FilterConfig f0Override2 = mock(FilterConfig.class);
+    when(f0.typeUrl()).thenReturn("filter-type-url");
+    final List<Integer> interceptorTrace = new ArrayList<>();
+    ServerInterceptor interceptor1 = new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
+          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        interceptorTrace.add(1);
+        return next.startCall(call, headers);
+      }
+    };
+    ServerInterceptor interceptor2 = new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
+          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        interceptorTrace.add(2);
+        return next.startCall(call, headers);
+      }
+    };
+    when(filter.buildServerInterceptor(f0, f0Override1)).thenReturn(interceptor1);
+    when(filter.buildServerInterceptor(f0, f0Override2)).thenReturn(interceptor2);
+
+    RouteMatch routeMatch =
+        RouteMatch.create(
+            PathMatcher.fromPrefix("/", true),
+            Collections.<HeaderMatcher>emptyList(), null);
+    Route route1 = Route.forNonForwardingAction(
+        routeMatch, ImmutableMap.<String, FilterConfig>of());
+    Route route2 = Route.forNonForwardingAction(
+        routeMatch, ImmutableMap.<String, FilterConfig>of());
+    VirtualHost vhost1 = VirtualHost.create(
+        "v1", Collections.singletonList("a.google.com"), Collections.singletonList(route1),
+        ImmutableMap.of("filter-config-name-0", f0Override1));
+    VirtualHost vhost2 = VirtualHost.create(
+        "v2", Collections.singletonList("b.google.com"), Collections.singletonList(route2),
+        ImmutableMap.of("filter-config-name-0", f0Override2));
+    HttpConnectionManager hcmVirtual = HttpConnectionManager.forVirtualHosts(
+        0L, Arrays.asList(vhost1, vhost2),
+        Collections.singletonList(new NamedFilterConfig("filter-config-name-0", f0)));
+    EnvoyServerProtoData.FilterChain filterChain = createFilterChain("filter-chain-0", hcmVirtual);
+    xdsClient.deliverLdsUpdate(Collections.singletonList(filterChain), null);
+
+    start.get(5000, TimeUnit.MILLISECONDS);
+    verify(mockServer).start();
+
+    AtomicReference<ServerRoutingConfig> routingConfigRef =
+        selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(filterChain);
+    ServerCallHandler<Void, Void> mockNext = mock(ServerCallHandler.class);
+
+    ServerCall<Void, Void> callA = mock(ServerCall.class);
+    when(callA.getMethodDescriptor()).thenReturn(createMethod("FooService/barMethod"));
+    when(callA.getAttributes()).thenReturn(
+        Attributes.newBuilder().set(ATTR_SERVER_ROUTING_CONFIG, routingConfigRef).build());
+    when(callA.getAuthority()).thenReturn("a.google.com");
+    configInterceptor.interceptCall(callA, new Metadata(), mockNext);
+    assertThat(interceptorTrace).containsExactly(1);
+
+    interceptorTrace.clear();
+    ServerCall<Void, Void> callB = mock(ServerCall.class);
+    when(callB.getMethodDescriptor()).thenReturn(createMethod("FooService/barMethod"));
+    when(callB.getAttributes()).thenReturn(
+        Attributes.newBuilder().set(ATTR_SERVER_ROUTING_CONFIG, routingConfigRef).build());
+    when(callB.getAuthority()).thenReturn("b.google.com");
+    configInterceptor.interceptCall(callB, new Metadata(), mockNext);
+    assertThat(interceptorTrace).containsExactly(2);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void buildInterceptor_identicalRoutesAcrossVirtualHosts_rdsUpdate() throws Exception {
+    ArgumentCaptor<ConfigApplyingInterceptor> interceptorCaptor =
+        ArgumentCaptor.forClass(ConfigApplyingInterceptor.class);
+    final SettableFuture<Server> start = SettableFuture.create();
+    Executors.newSingleThreadExecutor().execute(new Runnable() {
+      @Override
+      public void run() {
+        try {
+          start.set(xdsServerWrapper.start());
+        } catch (Exception ex) {
+          start.setException(ex);
+        }
+      }
+    });
+    xdsClient.ldsResource.get(5, TimeUnit.SECONDS);
+    verify(mockBuilder).intercept(interceptorCaptor.capture());
+    ConfigApplyingInterceptor configInterceptor = interceptorCaptor.getValue();
+
+    Filter filter = mock(Filter.class);
+    Filter.Provider filterProvider = mock(Filter.Provider.class);
+    when(filterProvider.typeUrls()).thenReturn(new String[]{"filter-type-url"});
+    when(filterProvider.isServerFilter()).thenReturn(true);
+    when(filterProvider.newInstance(any(FilterContext.class))).thenReturn(filter);
+    filterRegistry.register(filterProvider);
+
+    FilterConfig f0 = mock(FilterConfig.class);
+    FilterConfig f0Override1 = mock(FilterConfig.class);
+    FilterConfig f0Override2 = mock(FilterConfig.class);
+    when(f0.typeUrl()).thenReturn("filter-type-url");
+    final List<Integer> interceptorTrace = new ArrayList<>();
+    ServerInterceptor interceptor0 = new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
+          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        interceptorTrace.add(0);
+        return next.startCall(call, headers);
+      }
+    };
+    ServerInterceptor interceptor1 = new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
+          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        interceptorTrace.add(1);
+        return next.startCall(call, headers);
+      }
+    };
+    ServerInterceptor interceptor2 = new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
+          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        interceptorTrace.add(2);
+        return next.startCall(call, headers);
+      }
+    };
+    when(filter.buildServerInterceptor(f0, null)).thenReturn(interceptor0);
+    when(filter.buildServerInterceptor(f0, f0Override1)).thenReturn(interceptor1);
+    when(filter.buildServerInterceptor(f0, f0Override2)).thenReturn(interceptor2);
+
+    HttpConnectionManager rdsHcm = HttpConnectionManager.forRdsName(0L, "r0",
+        Collections.singletonList(new NamedFilterConfig("filter-config-name-0", f0)));
+    EnvoyServerProtoData.FilterChain filterChain = createFilterChain("filter-chain-0", rdsHcm);
+    xdsClient.deliverLdsUpdate(Collections.singletonList(filterChain), null);
+    xdsClient.awaitRds(FakeXdsClient.DEFAULT_TIMEOUT);
+
+    RouteMatch routeMatch =
+        RouteMatch.create(
+            PathMatcher.fromPrefix("/", true),
+            Collections.<HeaderMatcher>emptyList(), null);
+    Route route = Route.forNonForwardingAction(
+        routeMatch, ImmutableMap.<String, FilterConfig>of());
+    VirtualHost initialVhost = VirtualHost.create(
+        "v0", Collections.singletonList("a.google.com"), Collections.singletonList(route),
+        ImmutableMap.<String, FilterConfig>of());
+    xdsClient.deliverRdsUpdate("r0", Collections.singletonList(initialVhost));
+
+    start.get(5000, TimeUnit.MILLISECONDS);
+    verify(mockServer).start();
+
+    AtomicReference<ServerRoutingConfig> routingConfigRef =
+        selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(filterChain);
+    ServerCallHandler<Void, Void> mockNext = mock(ServerCallHandler.class);
+
+    // Deliver a subsequent RDS update introducing identical routes across two virtual hosts.
+    VirtualHost updatedVhost1 = VirtualHost.create(
+        "v1", Collections.singletonList("a.google.com"), Collections.singletonList(route),
+        ImmutableMap.of("filter-config-name-0", f0Override1));
+    VirtualHost updatedVhost2 = VirtualHost.create(
+        "v2", Collections.singletonList("b.google.com"), Collections.singletonList(route),
+        ImmutableMap.of("filter-config-name-0", f0Override2));
+    xdsClient.deliverRdsUpdate("r0", Arrays.asList(updatedVhost1, updatedVhost2));
+
+    ServerCall<Void, Void> callA = mock(ServerCall.class);
+    when(callA.getMethodDescriptor()).thenReturn(createMethod("FooService/barMethod"));
+    when(callA.getAttributes()).thenReturn(
+        Attributes.newBuilder().set(ATTR_SERVER_ROUTING_CONFIG, routingConfigRef).build());
+    when(callA.getAuthority()).thenReturn("a.google.com");
+    configInterceptor.interceptCall(callA, new Metadata(), mockNext);
+    assertThat(interceptorTrace).containsExactly(1);
+
+    interceptorTrace.clear();
+    ServerCall<Void, Void> callB = mock(ServerCall.class);
+    when(callB.getMethodDescriptor()).thenReturn(createMethod("FooService/barMethod"));
+    when(callB.getAttributes()).thenReturn(
+        Attributes.newBuilder().set(ATTR_SERVER_ROUTING_CONFIG, routingConfigRef).build());
+    when(callB.getAuthority()).thenReturn("b.google.com");
+    configInterceptor.interceptCall(callB, new Metadata(), mockNext);
+    assertThat(interceptorTrace).containsExactly(2);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void buildInterceptor_duplicateRoutesWithinSameVirtualHost() throws Exception {
+    ArgumentCaptor<ConfigApplyingInterceptor> interceptorCaptor =
+        ArgumentCaptor.forClass(ConfigApplyingInterceptor.class);
+    final SettableFuture<Server> start = SettableFuture.create();
+    Executors.newSingleThreadExecutor().execute(new Runnable() {
+      @Override
+      public void run() {
+        try {
+          start.set(xdsServerWrapper.start());
+        } catch (Exception ex) {
+          start.setException(ex);
+        }
+      }
+    });
+    xdsClient.ldsResource.get(5, TimeUnit.SECONDS);
+    verify(mockBuilder).intercept(interceptorCaptor.capture());
+    ConfigApplyingInterceptor configInterceptor = interceptorCaptor.getValue();
+
+    Filter filter = mock(Filter.class);
+    Filter.Provider filterProvider = mock(Filter.Provider.class);
+    when(filterProvider.typeUrls()).thenReturn(new String[]{"filter-type-url"});
+    when(filterProvider.isServerFilter()).thenReturn(true);
+    when(filterProvider.newInstance(any(FilterContext.class))).thenReturn(filter);
+    filterRegistry.register(filterProvider);
+
+    FilterConfig f0 = mock(FilterConfig.class);
+    when(f0.typeUrl()).thenReturn("filter-type-url");
+    final List<Integer> interceptorTrace = new ArrayList<>();
+    ServerInterceptor interceptor0 = new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(ServerCall<ReqT, RespT> call,
+          Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        interceptorTrace.add(0);
+        return next.startCall(call, headers);
+      }
+    };
+    when(filter.buildServerInterceptor(f0, null)).thenReturn(interceptor0);
+
+    RouteMatch routeMatch =
+        RouteMatch.create(
+            PathMatcher.fromPrefix("/", true),
+            Collections.<HeaderMatcher>emptyList(), null);
+    Route route1 = Route.forNonForwardingAction(
+        routeMatch, ImmutableMap.<String, FilterConfig>of());
+    Route route2 = Route.forNonForwardingAction(
+        routeMatch, ImmutableMap.<String, FilterConfig>of());
+    VirtualHost vhost = VirtualHost.create(
+        "v1", Collections.singletonList("a.google.com"), Arrays.asList(route1, route2),
+        ImmutableMap.<String, FilterConfig>of());
+    HttpConnectionManager hcmVirtual = HttpConnectionManager.forVirtualHosts(
+        0L, Collections.singletonList(vhost),
+        Collections.singletonList(new NamedFilterConfig("filter-config-name-0", f0)));
+    EnvoyServerProtoData.FilterChain filterChain = createFilterChain("filter-chain-0", hcmVirtual);
+    xdsClient.deliverLdsUpdate(Collections.singletonList(filterChain), null);
+
+    start.get(5000, TimeUnit.MILLISECONDS);
+    verify(mockServer).start();
+
+    AtomicReference<ServerRoutingConfig> routingConfigRef =
+        selectorManager.getSelectorToUpdateSelector().getRoutingConfigs().get(filterChain);
+    ServerCall<Void, Void> serverCall = mock(ServerCall.class);
+    ServerCallHandler<Void, Void> mockNext = mock(ServerCallHandler.class);
+    when(serverCall.getMethodDescriptor()).thenReturn(createMethod("FooService/barMethod"));
+    when(serverCall.getAttributes()).thenReturn(
+        Attributes.newBuilder().set(ATTR_SERVER_ROUTING_CONFIG, routingConfigRef).build());
+    when(serverCall.getAuthority()).thenReturn("a.google.com");
+    configInterceptor.interceptCall(serverCall, new Metadata(), mockNext);
+    assertThat(interceptorTrace).containsExactly(0);
+  }
+
+  @Test
+  public void serverRoutingConfig_mismatchedInterceptorDimensions_rejected() {
+    RouteMatch routeMatch =
+        RouteMatch.create(
+            PathMatcher.fromPrefix("/", true),
+            Collections.<HeaderMatcher>emptyList(), null);
+    Route route = Route.forNonForwardingAction(
+        routeMatch, ImmutableMap.<String, FilterConfig>of());
+    VirtualHost vhostWithOneRoute = VirtualHost.create(
+        "v1", Collections.singletonList("a.google.com"), Collections.singletonList(route),
+        ImmutableMap.<String, FilterConfig>of());
+    VirtualHost vhostWithNoRoutes = VirtualHost.create(
+        "v2", Collections.singletonList("b.google.com"), Collections.<Route>emptyList(),
+        ImmutableMap.<String, FilterConfig>of());
+    ServerInterceptor interceptor = mock(ServerInterceptor.class);
+
+    // Outer list size does not match virtualHosts size.
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ServerRoutingConfig.create(
+            ImmutableList.of(vhostWithOneRoute),
+            ImmutableList.<ImmutableList<ServerInterceptor>>of()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ServerRoutingConfig.create(
+            ImmutableList.of(vhostWithOneRoute),
+            ImmutableList.of(
+                ImmutableList.of(interceptor),
+                ImmutableList.<ServerInterceptor>of())));
+
+    // Inner list size does not match corresponding virtual host's routes size.
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ServerRoutingConfig.create(
+            ImmutableList.of(vhostWithOneRoute),
+            ImmutableList.of(ImmutableList.<ServerInterceptor>of())));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ServerRoutingConfig.create(
+            ImmutableList.of(vhostWithOneRoute),
+            ImmutableList.of(ImmutableList.of(interceptor, interceptor))));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ServerRoutingConfig.create(
+            ImmutableList.of(vhostWithOneRoute, vhostWithNoRoutes),
+            ImmutableList.of(
+                ImmutableList.of(interceptor),
+                ImmutableList.of(interceptor))));
+
+    // Exact dimensions succeed, including empty routes list.
+    ServerRoutingConfig validConfig = ServerRoutingConfig.create(
+        ImmutableList.of(vhostWithOneRoute, vhostWithNoRoutes),
+        ImmutableList.of(
+            ImmutableList.of(interceptor),
+            ImmutableList.<ServerInterceptor>of()));
+    assertThat(validConfig.virtualHosts()).containsExactly(vhostWithOneRoute, vhostWithNoRoutes)
+        .inOrder();
+    assertThat(validConfig.interceptors()).hasSize(2);
   }
 
   // Begin filter state tests.
@@ -2214,9 +2555,9 @@ public class XdsServerWrapperTest {
         Arrays.asList(Route.forAction(routeMatch, action,
             ImmutableMap.<String, FilterConfig>of())),
         Collections.<String, FilterConfig>emptyMap());
-    return ServerRoutingConfig.create(ImmutableList.<VirtualHost>of(virtualHost),
-        ImmutableMap.<Route, ServerInterceptor>of()
-    );
+    return ServerRoutingConfig.create(
+        ImmutableList.of(virtualHost),
+        ImmutableList.of(ImmutableList.of(mock(ServerInterceptor.class))));
   }
 
   private static MethodDescriptor<Void, Void> createMethod(String path) {
