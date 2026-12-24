@@ -33,6 +33,9 @@ import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.google.re2j.Pattern;
+import io.envoyproxy.envoy.config.core.v3.HeaderValue;
+import io.envoyproxy.envoy.config.core.v3.HeaderValueOption;
 import io.envoyproxy.envoy.service.auth.v3.AuthorizationGrpc;
 import io.envoyproxy.envoy.service.auth.v3.CheckRequest;
 import io.envoyproxy.envoy.service.auth.v3.CheckResponse;
@@ -59,8 +62,10 @@ import io.grpc.testing.protobuf.SimpleServiceGrpc;
 import io.grpc.xds.internal.extauthz.ExtAuthzConfig;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
+import io.grpc.xds.internal.headermutations.HeaderMutationRulesConfig;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import javax.annotation.Nullable;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -111,7 +116,10 @@ public class ExtAuthzFilterTest {
           public <ReqT, RespT> io.grpc.ServerCall.Listener<ReqT> interceptCall(
               io.grpc.ServerCall<ReqT, RespT> call, Metadata headers,
               ServerCallHandler<ReqT, RespT> next) {
-            lastBackendHeaders = headers;
+            if (call.getMethodDescriptor().getServiceName().equals(
+                SimpleServiceGrpc.getServiceDescriptor().getName())) {
+              lastBackendHeaders = headers;
+            }
             return next.startCall(call, headers);
           }
         })
@@ -158,6 +166,19 @@ public class ExtAuthzFilterTest {
   }
 
   private ExtAuthzConfig buildExtAuthzConfig(int percent, boolean failureModeAllow) {
+    return buildExtAuthzConfig(percent, failureModeAllow, Status.INTERNAL);
+  }
+
+  private ExtAuthzConfig buildExtAuthzConfig(
+      int percent, boolean failureModeAllow, Status statusOnError) {
+    return buildExtAuthzConfig(percent, failureModeAllow, statusOnError, null);
+  }
+
+  private ExtAuthzConfig buildExtAuthzConfig(
+      int percent,
+      boolean failureModeAllow,
+      Status statusOnError,
+      @Nullable HeaderMutationRulesConfig mutationRules) {
     GrpcServiceConfig.GoogleGrpcConfig googleGrpc = GrpcServiceConfig.GoogleGrpcConfig.builder()
         .target("test-cluster")
         .configuredChannelCredentials(io.grpc.xds.client.ConfiguredChannelCredentials.create(
@@ -170,7 +191,7 @@ public class ExtAuthzFilterTest {
         .initialMetadata(ImmutableList.of())
         .build();
 
-    return ExtAuthzConfig.builder()
+    ExtAuthzConfig.Builder builder = ExtAuthzConfig.builder()
         .grpcService(dummyServiceConfig)
         .includePeerCertificate(true)
         .allowedHeaders(ImmutableList.of())
@@ -179,8 +200,11 @@ public class ExtAuthzFilterTest {
         .failureModeAllowHeaderAdd(false)
         .denyAtDisable(false)
         .filterEnabled(io.grpc.xds.internal.Matchers.FractionMatcher.create(percent, 100))
-        .statusOnError(Status.INTERNAL)
-        .build();
+        .statusOnError(statusOnError);
+    if (mutationRules != null) {
+      builder.decoderHeaderMutationRules(mutationRules);
+    }
+    return builder.build();
   }
 
   @Test
@@ -514,63 +538,98 @@ public class ExtAuthzFilterTest {
   }
 
   @Test
-  public void interceptCall_invalidAuthzResponse_recordsDenied() {
-    when(mockRandom.nextInt(100)).thenReturn(50);
-    doAnswer(invocation -> {
-      StreamObserver<CheckResponse> observer = invocation.getArgument(1);
-      observer.onNext(CheckResponse.newBuilder()
-          .setStatus(com.google.rpc.Status.newBuilder().setCode(com.google.rpc.Code.OK_VALUE))
-          .setOkResponse(OkHttpResponse.newBuilder().addHeaders(
-              io.envoyproxy.envoy.config.core.v3.HeaderValueOption.newBuilder()
-                  .setHeader(io.envoyproxy.envoy.config.core.v3.HeaderValue.newBuilder()
-                      .setKey("host").setValue("invalid"))))
-          .build());
-      observer.onCompleted();
-      return null;
-    }).when(mockAuthzService).check(any(CheckRequest.class), any());
+  public void interceptCall_invalidAuthzResponse_failOpen_allowsAndRecordsFailedAllowed() {
+    CheckResponse response = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(com.google.rpc.Code.OK_VALUE))
+        .setOkResponse(OkHttpResponse.newBuilder().addHeaders(headerOption("host", "invalid")))
+        .build();
 
-    ClientInterceptor interceptor = filter.buildClientInterceptor(
-        new ExtAuthzFilter.ExtAuthzFilterConfig(buildExtAuthzConfig()), null, scheduler);
-    ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
-        SimpleServiceGrpc.getUnaryRpcMethod(), callOptions, channel);
-    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
-    call.start(listener, new Metadata());
+    CapturingListener<SimpleResponse> listener =
+        startCallWithAuthzResponse(response, buildExtAuthzConfig());
 
-    assertThat(listener.closeStatus.getCode()).isEqualTo(Status.Code.INTERNAL);
+    assertThat(listener.closeStatus.getCode()).isEqualTo(Status.Code.OK);
+    assertThat(lastBackendHeaders).isNotNull();
+    assertThat(lastBackendHeaders.get(
+        Metadata.Key.of("x-envoy-auth-failure-mode-allowed", Metadata.ASCII_STRING_MARSHALLER)))
+        .isNull();
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_ALLOWED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void interceptCall_malformedAuthzResponse_failClosed_recordsFailedAndDenied() {
+    CheckResponse response = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder()
+            .setCode(com.google.rpc.Code.PERMISSION_DENIED_VALUE))
+        .setDeniedResponse(DeniedHttpResponse.newBuilder()
+            // The newline fails header validation in CheckResponseHandler and routes through
+            // handleCallOutFailure using configured statusOnError.
+            .addHeaders(headerOption("x-deny-reason", "policy\nviolation")))
+        .build();
+
+    CapturingListener<SimpleResponse> listener = startCallWithAuthzResponse(
+        response, buildExtAuthzConfig(100, false, Status.UNAVAILABLE));
+
+    assertThat(listener.closeStatus.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(listener.closeStatus.getDescription()).contains("x-deny-reason");
+    assertThat(listener.closeStatus.getCause()).isInstanceOf(HeaderValueParseException.class);
+    assertThat(lastBackendHeaders).isNull();
+    verifyMetric(CLIENT_FAILED);
     verifyMetric(CLIENT_DENIED);
     verifyNoMoreInteractions(metricRecorder);
   }
 
   @Test
-  public void interceptCall_malformedAuthzResponse_failClosed_recordsDenied() {
+  public void interceptCall_disallowIsErrorRuleViolation_failClosed_returnsStatusOnError() {
+    HeaderMutationRulesConfig strictRules = HeaderMutationRulesConfig.builder()
+        .disallowExpression(Pattern.compile("^x-blocked$"))
+        .disallowIsError(true)
+        .build();
+    CheckResponse response = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(com.google.rpc.Code.OK_VALUE))
+        .setOkResponse(OkHttpResponse.newBuilder().addHeaders(headerOption("x-blocked", "val")))
+        .build();
+
+    CapturingListener<SimpleResponse> listener = startCallWithAuthzResponse(
+        response,
+        buildExtAuthzConfig(100, /*failureModeAllow=*/false, Status.UNAVAILABLE, strictRules));
+
+    assertThat(listener.closeStatus.getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(listener.closeStatus.getDescription()).contains("x-blocked");
+    assertThat(listener.closeStatus.getDescription()).doesNotContain("INTERNAL:");
+    assertThat(lastBackendHeaders).isNull();
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_DENIED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  private CapturingListener<SimpleResponse> startCallWithAuthzResponse(
+      CheckResponse response, ExtAuthzConfig config) {
+    lastBackendHeaders = null;
     when(mockRandom.nextInt(100)).thenReturn(50);
     doAnswer(invocation -> {
       StreamObserver<CheckResponse> observer = invocation.getArgument(1);
-      observer.onNext(CheckResponse.newBuilder()
-          .setStatus(com.google.rpc.Status.newBuilder()
-              .setCode(com.google.rpc.Code.PERMISSION_DENIED_VALUE))
-          .setDeniedResponse(DeniedHttpResponse.newBuilder().addHeaders(
-              io.envoyproxy.envoy.config.core.v3.HeaderValueOption.newBuilder()
-                  .setHeader(io.envoyproxy.envoy.config.core.v3.HeaderValue.newBuilder()
-                      .setKey("x-deny-reason").setValue("policy\nviolation"))))
-          .build());
+      observer.onNext(response);
       observer.onCompleted();
       return null;
     }).when(mockAuthzService).check(any(CheckRequest.class), any());
 
     ClientInterceptor interceptor = filter.buildClientInterceptor(
-        new ExtAuthzFilter.ExtAuthzFilterConfig(buildExtAuthzConfig(100, false)),
-        null, scheduler);
+        new ExtAuthzFilter.ExtAuthzFilterConfig(config), null, scheduler);
     ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
         SimpleServiceGrpc.getUnaryRpcMethod(), callOptions, channel);
     CapturingListener<SimpleResponse> listener = new CapturingListener<>();
     call.start(listener, new Metadata());
+    call.halfClose();
+    call.request(1);
+    return listener;
+  }
 
-    assertThat(listener.closeStatus.getCode()).isEqualTo(Status.Code.INTERNAL);
-    assertThat(listener.closeStatus.getCause()).isInstanceOf(HeaderValueParseException.class);
-    // TODO: Restore CLIENT_FAILED once response validation failures route as Check RPC errors.
-    verifyMetric(CLIENT_DENIED);
-    verifyNoMoreInteractions(metricRecorder);
+  private static HeaderValueOption headerOption(String key, String value) {
+    return HeaderValueOption.newBuilder()
+        .setHeader(HeaderValue.newBuilder().setKey(key).setValue(value))
+        .build();
   }
 
   @Test

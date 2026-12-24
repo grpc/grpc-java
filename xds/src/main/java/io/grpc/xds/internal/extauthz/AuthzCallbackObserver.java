@@ -24,7 +24,6 @@ import io.grpc.ClientCall;
 import io.grpc.Context;
 import io.grpc.Contexts;
 import io.grpc.Deadline;
-import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.MetricRecorder;
 import io.grpc.Status;
@@ -43,8 +42,12 @@ import javax.annotation.Nullable;
  */
 final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckResponse> {
 
-  private static final Metadata.Key<String> X_ENVOY_AUTH_FAILURE_MODE_ALLOWED =
-      Metadata.Key.of("x-envoy-auth-failure-mode-allowed", Metadata.ASCII_STRING_MARSHALLER);
+  private static final HeaderMutations FAILURE_MODE_ALLOWED_MUTATIONS =
+      HeaderMutations.create(
+          ImmutableList.of(HeaderValueOption.create(
+              HeaderValue.create("x-envoy-auth-failure-mode-allowed", "true"),
+              HeaderValueOption.HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD)),
+          ImmutableList.of());
 
   private final DelayedClientCall<ReqT, RespT> delayedCall;
   private final Channel next;
@@ -95,31 +98,39 @@ final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckRe
 
   private void handleCheckResponse(CheckResponse value) {
     AuthzResponse authzResponse = responseHandler.handleResponse(value);
-    if (authzResponse.decision() == AuthzResponse.Decision.ALLOW) {
-      ClientCall<ReqT, RespT> finalCall = newDownstreamCall(
-          authzResponse.requestHeaderMutations(),
-          authzResponse.responseHeaderMutations());
-      if (setCallAndDrain(finalCall)) {
-        ExtAuthzMetrics.recordClientAllowed(metricRecorder, target);
-      }
-    } else {
-      // TODO: Treat response validation failures as failures instead of authorization denials,
-      // per the clarified ext_authz spec. Count them in failed_rpcs instead of denied_rpcs.
-      // DENY responses always have a status because the deny() factory requires one.
-      Status status = authzResponse.status().orElseThrow(
-          () -> new IllegalArgumentException("DENY response missing status"));
-      ClientCall<ReqT, RespT> failingCall;
-      if (isHeaderMutationsEmpty(authzResponse.responseHeaderMutations())) {
-        failingCall = new FailingClientCall<>(status);
-      } else {
-        failingCall = new FailingCallWithTrailerMutations<>(
-            status,
-            authzResponse.responseHeaderMutations(),
-            HeaderMutator.HEADER_MUTATOR);
-      }
-      if (setCallAndDrain(failingCall)) {
-        ExtAuthzMetrics.recordClientDenied(metricRecorder, target);
-      }
+    switch (authzResponse.decision()) {
+      case ALLOW:
+        ClientCall<ReqT, RespT> finalCall = newDownstreamCall(
+            authzResponse.requestHeaderMutations(),
+            authzResponse.responseHeaderMutations());
+        completeWithMetrics(
+            finalCall, () -> ExtAuthzMetrics.recordClientAllowed(metricRecorder, target));
+        break;
+      case ERROR:
+        // Per gRFC A92, invalid or disallowed mutations on either ok_response or denied_response
+        // are treated as Check RPC failures and routed through failure_mode_allow.
+        handleCallOutFailure(
+            authzResponse.errorDescription().orElse(null),
+            authzResponse.errorCause().orElse(null));
+        break;
+      case DENY:
+        // DENY responses always have a status because the deny() factory requires one.
+        Status status = authzResponse.status().orElseThrow(
+            () -> new AssertionError("DENY response missing status"));
+        ClientCall<ReqT, RespT> failingCall;
+        if (isHeaderMutationsEmpty(authzResponse.responseHeaderMutations())) {
+          failingCall = new FailingClientCall<>(status);
+        } else {
+          failingCall = new FailingCallWithTrailerMutations<>(
+              status,
+              authzResponse.responseHeaderMutations(),
+              HeaderMutator.HEADER_MUTATOR);
+        }
+        completeWithMetrics(
+            failingCall, () -> ExtAuthzMetrics.recordClientDenied(metricRecorder, target));
+        break;
+      default:
+        throw new AssertionError("Unexpected decision: " + authzResponse.decision());
     }
   }
 
@@ -129,23 +140,7 @@ final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckRe
       if (abortIfDataPlaneCancelled()) {
         return;
       }
-      if (config.failureModeAllow()) {
-        HeaderMutations requestMutations = config.failureModeAllowHeaderAdd()
-            ? HeaderMutations.create(
-                ImmutableList.of(HeaderValueOption.create(
-                    HeaderValue.create(X_ENVOY_AUTH_FAILURE_MODE_ALLOWED.name(), "true"),
-                    HeaderValueOption.HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD)),
-                ImmutableList.of())
-            : HeaderMutations.EMPTY_MUTATIONS;
-        ClientCall<ReqT, RespT> finalCall =
-            newDownstreamCall(requestMutations, HeaderMutations.EMPTY_MUTATIONS);
-        if (setCallAndDrain(finalCall)) {
-          ExtAuthzMetrics.recordClientFailed(metricRecorder, target);
-          ExtAuthzMetrics.recordClientAllowed(metricRecorder, target);
-        }
-      } else {
-        failAndRecord(config.statusOnError().withCause(t));
-      }
+      handleCallOutFailure(null, t);
     } finally {
       authzContext.close();
     }
@@ -158,27 +153,42 @@ final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckRe
         return;
       }
       if (pendingResponse == null) {
-        failAndRecord(config.statusOnError()
-            .withDescription("Authz server completed without sending CheckResponse"));
+        handleCallOutFailure("Authz server completed without sending CheckResponse", null);
         return;
       }
-      try {
-        handleCheckResponse(pendingResponse);
-      } catch (RuntimeException e) {
-        // A processing failure is not an authz communication failure, so failure_mode_allow
-        // must not apply here.
-        failAndRecord(
-            Status.INTERNAL.withCause(e).withDescription("Failed to process authz response"));
-      }
+      handleCheckResponse(pendingResponse);
     } finally {
       authzContext.close();
     }
   }
 
-  private void failAndRecord(Status status) {
-    if (setCallAndDrain(new FailingClientCall<>(status))) {
-      ExtAuthzMetrics.recordClientFailed(metricRecorder, target);
-      ExtAuthzMetrics.recordClientDenied(metricRecorder, target);
+  private void handleCallOutFailure(@Nullable String description, @Nullable Throwable cause) {
+    if (config.failureModeAllow()) {
+      HeaderMutations requestMutations = config.failureModeAllowHeaderAdd()
+          ? FAILURE_MODE_ALLOWED_MUTATIONS
+          : HeaderMutations.EMPTY_MUTATIONS;
+      ClientCall<ReqT, RespT> finalCall =
+          newDownstreamCall(requestMutations, HeaderMutations.EMPTY_MUTATIONS);
+      completeWithMetrics(
+          finalCall,
+          () -> {
+            ExtAuthzMetrics.recordClientFailed(metricRecorder, target);
+            ExtAuthzMetrics.recordClientAllowed(metricRecorder, target);
+          });
+    } else {
+      Status statusToReturn = config.statusOnError();
+      if (description != null) {
+        statusToReturn = statusToReturn.withDescription(description);
+      }
+      if (cause != null) {
+        statusToReturn = statusToReturn.withCause(cause);
+      }
+      completeWithMetrics(
+          new FailingClientCall<>(statusToReturn),
+          () -> {
+            ExtAuthzMetrics.recordClientFailed(metricRecorder, target);
+            ExtAuthzMetrics.recordClientDenied(metricRecorder, target);
+          });
     }
   }
 
@@ -255,14 +265,27 @@ final class AuthzCallbackObserver<ReqT, RespT> implements StreamObserver<CheckRe
         delegate, requestMutations, responseMutations, HeaderMutator.HEADER_MUTATOR);
   }
 
-  private boolean setCallAndDrain(ClientCall<ReqT, RespT> call) {
+  private void setCallAndDrain(ClientCall<ReqT, RespT> call) {
     Runnable drain = delayedCall.setCall(call);
     // drain is null if the call was already set or was cancelled/timed out in-flight.
     if (drain != null) {
       callExecutor.execute(drain);
-      return true;
     }
-    return false;
+  }
+
+  // Record metrics between setCall() and execute(drain): setCall() is the atomic claim returning
+  // null if cancelled/unstarted, metrics must precede drain so multi-threaded callers observing
+  // RPC completion do not race ahead of counters, and try/finally ensures drain still runs if a
+  // MetricSink throws (setCall() has already invoked internalStart()).
+  private void completeWithMetrics(ClientCall<ReqT, RespT> call, Runnable recordMetrics) {
+    Runnable drain = delayedCall.setCall(call);
+    if (drain != null) {
+      try {
+        recordMetrics.run();
+      } finally {
+        callExecutor.execute(drain);
+      }
+    }
   }
 
   private static boolean isHeaderMutationsEmpty(HeaderMutations mutations) {
