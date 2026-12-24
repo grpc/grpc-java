@@ -298,7 +298,7 @@ public class GrpcAuthorizationEngineTest {
     assertThat(engine.evaluate(HEADER, serverCall).decision()).isEqualTo(Action.ALLOW);
     when(mockCert.getSubjectAlternativeNames()).thenReturn(Arrays.<List<?>>asList(
         Arrays.asList(2, "*.test.google.fr"), Arrays.asList(6, "google.com")));
-    assertThat(engine.evaluate(HEADER, serverCall).decision()).isEqualTo(Action.DENY);
+    assertThat(engine.evaluate(HEADER, serverCall).decision()).isEqualTo(Action.ALLOW);
     when(mockCert.getSubjectAlternativeNames()).thenReturn(Arrays.<List<?>>asList(
         Arrays.asList(2, "*.test.google.fr"), Arrays.asList(6, "google.com"),
         Arrays.asList(6, "*.test.google.fr")));
@@ -325,6 +325,37 @@ public class GrpcAuthorizationEngineTest {
     decision = engine.evaluate(HEADER, serverCall);
     assertThat(decision.decision()).isEqualTo(Action.DENY);
     assertThat(decision.matchingPolicyName()).isEqualTo(null);
+  }
+
+  @Test
+  public void authenticatedMatcher_matchesAnyUriSanDnsSanOrSubject() throws Exception {
+    X509Certificate mockCert = mock(X509Certificate.class);
+    when(sslSession.getPeerCertificates()).thenReturn(new X509Certificate[]{mockCert});
+    when(mockCert.getSubjectX500Principal()).thenReturn(new X500Principal("CN=subject"));
+    when(mockCert.getSubjectAlternativeNames()).thenReturn(Arrays.<List<?>>asList(
+        Arrays.asList(6, "spiffe://foo.com/uri1"), Arrays.asList(6, "spiffe://foo.com/uri2"),
+        Arrays.asList(2, "dns1.foo.com"), Arrays.asList(2, "dns2.foo.com"),
+        Arrays.asList(1, "email@foo.com")));
+
+    for (String name : Arrays.asList("spiffe://foo.com/uri1", "spiffe://foo.com/uri2",
+        "dns1.foo.com", "dns2.foo.com", "CN=subject")) {
+      assertThat(evaluatePrincipalName(name, Action.DENY)).isEqualTo(Action.DENY);
+      assertThat(evaluatePrincipalName(name, Action.ALLOW)).isEqualTo(Action.ALLOW);
+    }
+    for (String name : Arrays.asList("email@foo.com", "other.foo.com", "")) {
+      assertThat(evaluatePrincipalName(name, Action.DENY)).isEqualTo(Action.ALLOW);
+      assertThat(evaluatePrincipalName(name, Action.ALLOW)).isEqualTo(Action.DENY);
+    }
+  }
+
+  private Action evaluatePrincipalName(String name, Action action) {
+    OrMatcher permission = OrMatcher.create(AlwaysTrueMatcher.INSTANCE);
+    OrMatcher principal =
+        OrMatcher.create(AuthenticatedMatcher.create(StringMatcher.forExact(name, false)));
+    PolicyMatcher policyMatcher = PolicyMatcher.create(POLICY_NAME, permission, principal);
+    return new GrpcAuthorizationEngine(
+        AuthConfig.create(Collections.singletonList(policyMatcher), action))
+        .evaluate(HEADER, serverCall).decision();
   }
 
   @Test
