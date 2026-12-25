@@ -678,6 +678,11 @@ public class AltsProtocolNegotiatorTest {
     }
 
     @Override
+    public boolean expectsPeerInitiation() {
+      return delegate.expectsPeerInitiation();
+    }
+
+    @Override
     public void getBytesToSendToPeer(ByteBuffer bytes) throws GeneralSecurityException {
       delegate.getBytesToSendToPeer(bytes);
     }

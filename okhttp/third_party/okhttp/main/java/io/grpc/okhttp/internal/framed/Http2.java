@@ -59,6 +59,15 @@ public final class Http2 implements Variant {
   /** The initial max frame size, applied independently writing to, or reading from the peer. */
   static final int INITIAL_MAX_FRAME_SIZE = 0x4000; // 16384
 
+  /** The header list size limit used by readers created without an explicit limit. */
+  static final int DEFAULT_MAX_HEADER_LIST_SIZE = 8192;
+  /** Octets beyond the header list size limit tolerated before decoding is aborted. */
+  static final int HEADER_LIST_SIZE_SLACK = 8192;
+  /** Non-final header block fragments smaller than this are counted as small. */
+  static final int SMALL_FRAGMENT_THRESHOLD = 8192;
+  /** The maximum number of small fragments allowed per header block. */
+  static final int MAX_SMALL_FRAGMENTS = 16;
+
   static final byte TYPE_DATA = 0x0;
   static final byte TYPE_HEADERS = 0x1;
   static final byte TYPE_PRIORITY = 0x2;
@@ -84,7 +93,27 @@ public final class Http2 implements Variant {
    * compression disabled.
    */
   @Override public FrameReader newReader(BufferedSource source, boolean client) {
-    return new Reader(source, 4096, client);
+    return newReader(source, client, DEFAULT_MAX_HEADER_LIST_SIZE);
+  }
+
+  /**
+   * Like {@link #newReader(BufferedSource, boolean)}, but stops decoding a header block once its
+   * encoded or decoded size exceeds {@code maxHeaderListSize} by more than
+   * {@link #HEADER_LIST_SIZE_SLACK}. {@link Integer#MAX_VALUE} disables the limit.
+   */
+  @Override public FrameReader newReader(
+      BufferedSource source, boolean client, int maxHeaderListSize) {
+    return new Reader(source, 4096, client, calculateHeaderBlockLimit(maxHeaderListSize));
+  }
+
+  static long calculateHeaderBlockLimit(int maxHeaderListSize) {
+    if (maxHeaderListSize <= 0) {
+      throw new IllegalArgumentException("maxHeaderListSize must be > 0: " + maxHeaderListSize);
+    }
+    if (maxHeaderListSize == Integer.MAX_VALUE) {
+      return Long.MAX_VALUE;
+    }
+    return (long) maxHeaderListSize + HEADER_LIST_SIZE_SLACK;
   }
 
   @Override public io.grpc.okhttp.internal.framed.FrameWriter newWriter(BufferedSink sink, boolean client) {
@@ -100,10 +129,16 @@ public final class Http2 implements Variant {
     final Hpack.Reader hpackReader;
 
     Reader(BufferedSource source, int headerTableSize, boolean client) {
+      this(source, headerTableSize, client,
+          calculateHeaderBlockLimit(DEFAULT_MAX_HEADER_LIST_SIZE));
+    }
+
+    Reader(BufferedSource source, int headerTableSize, boolean client, long headerBlockLimit) {
       this.source = source;
       this.client = client;
-      this.continuation = new ContinuationSource(this.source);
-      this.hpackReader = new Hpack.Reader(headerTableSize, continuation);
+      this.continuation = new ContinuationSource(this.source, headerBlockLimit);
+      this.hpackReader =
+          new Hpack.Reader(headerTableSize, headerTableSize, continuation, headerBlockLimit);
     }
 
     @Override public void readConnectionPreface() throws IOException {
@@ -209,10 +244,7 @@ public final class Http2 implements Variant {
 
     private List<Header> readHeaderBlock(int length, short padding, byte flags, int streamId)
         throws IOException {
-      continuation.length = continuation.left = length;
-      continuation.padding = padding;
-      continuation.flags = flags;
-      continuation.streamId = streamId;
+      continuation.reset(length, padding, flags, streamId);
 
       // TODO: Concat multi-value headers with 0x0, except COOKIE, which uses 0x3B, 0x20.
       // http://tools.ietf.org/html/draft-ietf-httpbis-http2-17#section-8.1.2.5
@@ -615,6 +647,7 @@ public final class Http2 implements Variant {
    */
   static final class ContinuationSource implements Source {
     private final BufferedSource source;
+    private final long headerBlockLimit;
 
     int length;
     byte flags;
@@ -623,8 +656,23 @@ public final class Http2 implements Variant {
     int left;
     short padding;
 
-    public ContinuationSource(BufferedSource source) {
+    private long headerBlockBytes;
+    private int smallFragments;
+
+    ContinuationSource(BufferedSource source, long headerBlockLimit) {
       this.source = source;
+      this.headerBlockLimit = headerBlockLimit;
+    }
+
+    /** Starts a new header block with the first fragment, from a HEADERS or PUSH_PROMISE frame. */
+    void reset(int length, short padding, byte flags, int streamId) throws IOException {
+      this.length = this.left = length;
+      this.padding = padding;
+      this.flags = flags;
+      this.streamId = streamId;
+      this.headerBlockBytes = 0;
+      this.smallFragments = 0;
+      recordFragment(length, flags);
     }
 
     @Override public long read(Buffer sink, long byteCount) throws IOException {
@@ -653,12 +701,28 @@ public final class Http2 implements Variant {
       int previousStreamId = streamId;
 
       length = left = readMedium(source);
+      if (length > INITIAL_MAX_FRAME_SIZE) {
+        throw new IOException("FRAME_SIZE_ERROR: " + length);
+      }
       byte type = (byte) (source.readByte() & 0xff);
       flags = (byte) (source.readByte() & 0xff);
       if (logger.isLoggable(FINE)) logger.fine(formatHeader(true, streamId, length, type, flags));
       streamId = (source.readInt() & 0x7fffffff);
       if (type != TYPE_CONTINUATION) throw ioException("%s != TYPE_CONTINUATION", type);
       if (streamId != previousStreamId) throw ioException("TYPE_CONTINUATION streamId changed");
+      recordFragment(length, flags);
+    }
+
+    private void recordFragment(int length, byte flags) throws IOException {
+      if (length > headerBlockLimit - headerBlockBytes) {
+        throw new IOException(
+            "Header block size exceeded max allowed size (" + headerBlockLimit + ")");
+      }
+      headerBlockBytes += length;
+      if ((flags & FLAG_END_HEADERS) == 0 && length < SMALL_FRAGMENT_THRESHOLD
+          && ++smallFragments > MAX_SMALL_FRAGMENTS) {
+        throw new IOException("ENHANCE_YOUR_CALM: too many small header block fragments");
+      }
     }
   }
 

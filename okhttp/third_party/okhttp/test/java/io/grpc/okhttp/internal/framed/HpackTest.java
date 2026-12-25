@@ -18,6 +18,7 @@ package io.grpc.okhttp.internal.framed;
 
 import static okio.ByteString.decodeHex;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 
 import java.io.IOException;
@@ -1160,6 +1161,58 @@ public class HpackTest {
     assertEquals(2, hpackWriter.dynamicTableHeaderCount);
   }
 
+  @Test
+  public void headerListSizeLimit_staticIndexedHeadersExceeded() {
+    // 0x82 is the static table entry ":method: GET" (42 octets each); 3 * 42 = 126 > 84.
+    Hpack.Reader reader = new Hpack.Reader(4096, 4096, bytesIn, 84);
+    bytesIn.writeByte(0x82);
+    bytesIn.writeByte(0x82);
+    bytesIn.writeByte(0x82);
+
+    IOException e = assertThrows(IOException.class, reader::readHeaders);
+    assertEquals("Header list size exceeded max allowed size (84)", e.getMessage());
+  }
+
+  @Test
+  public void headerListSizeLimit_dynamicIndexedHeadersExceeded() {
+    // Adds "a: b" (34 octets) to the dynamic table, then references it (0xbe) twice (102 > 68).
+    Hpack.Reader reader = new Hpack.Reader(4096, 4096, bytesIn, 68);
+    bytesIn.write(new byte[] {0x40, 0x01, 'a', 0x01, 'b'});
+    bytesIn.writeByte(0xbe);
+    bytesIn.writeByte(0xbe);
+
+    IOException e = assertThrows(IOException.class, reader::readHeaders);
+    assertEquals("Header list size exceeded max allowed size (68)", e.getMessage());
+  }
+
+  @Test
+  public void headerListSizeLimit_literalWithoutIndexingNewNameExceeded() {
+    // Empty literal headers without indexing (0x00 0x00 0x00) count as 32 octets each (96 > 64).
+    Hpack.Reader reader = new Hpack.Reader(4096, 4096, bytesIn, 64);
+    for (int i = 0; i < 3; i++) {
+      bytesIn.write(new byte[] {0x00, 0x00, 0x00});
+    }
+
+    IOException e = assertThrows(IOException.class, reader::readHeaders);
+    assertEquals("Header list size exceeded max allowed size (64)", e.getMessage());
+  }
+
+  @Test
+  public void headerListSizeLimit_resetsBetweenHeaderBlocks() throws IOException {
+    // Two back-to-back blocks each at the exact 84-octet limit (2 * 42).
+    Hpack.Reader reader = new Hpack.Reader(4096, 4096, bytesIn, 84);
+    List<Header> expected = headerEntries(":method", "GET", ":method", "GET");
+
+    bytesIn.writeByte(0x82);
+    bytesIn.writeByte(0x82);
+    reader.readHeaders();
+    assertEquals(expected, reader.getAndResetHeaderList());
+
+    bytesIn.writeByte(0x82);
+    bytesIn.writeByte(0x82);
+    reader.readHeaders();
+    assertEquals(expected, reader.getAndResetHeaderList());
+  }
 
   private Hpack.Reader newReader(Buffer source) {
     return new Hpack.Reader(4096, source);

@@ -237,11 +237,15 @@ public class MatcherTest {
 
     matcher = HeaderMatcher.forRange("version", Range.create(8080L, 8090L), false);
     assertThat(matcher.matches("8080")).isTrue();
+    assertThat(matcher.matches("8089")).isTrue();
+    assertThat(matcher.matches("8090")).isFalse();
     assertThat(matcher.matches("1")).isFalse();
     assertThat(matcher.matches(null)).isFalse();
     matcher = HeaderMatcher.forRange("version", Range.create(8080L, 8090L), true);
     assertThat(matcher.matches("1")).isTrue();
     assertThat(matcher.matches("8080")).isFalse();
+    assertThat(matcher.matches("8089")).isFalse();
+    assertThat(matcher.matches("8090")).isTrue();
     assertThat(matcher.matches(null)).isFalse();
 
     matcher = HeaderMatcher.forString("version", StringMatcher.forExact("v1", true), false);
