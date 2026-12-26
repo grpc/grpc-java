@@ -19,6 +19,7 @@ package io.grpc.xds.internal;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.google.common.net.InetAddresses;
+import com.google.common.testing.EqualsTester;
 import com.google.re2j.Pattern;
 import io.grpc.xds.internal.Matchers.CidrMatcher;
 import io.grpc.xds.internal.Matchers.HeaderMatcher;
@@ -112,6 +113,56 @@ public class MatcherTest {
     CidrMatcher upperPrefixZero = CidrMatcher.create(InetAddresses.forString("fe80::1"), 0);
     assertThat(upperPrefixZero.matches(InetAddresses.forString("::1"))).isTrue();
     assertThat(upperPrefixZero.matches(InetAddresses.forString("fe80::2"))).isTrue();
+  }
+
+  @Test
+  public void ipMatcher_ipv6_boundaries() {
+    CidrMatcher lowerHalf = CidrMatcher.create(InetAddresses.forString("::"), 1);
+    assertThat(lowerHalf.matches(InetAddresses.forString("7fff:ffff:ffff:ffff::1"))).isTrue();
+    assertThat(lowerHalf.matches(InetAddresses.forString("8000::"))).isFalse();
+
+    CidrMatcher upperHalf = CidrMatcher.create(InetAddresses.forString("8000::"), 1);
+    assertThat(upperHalf.matches(InetAddresses.forString("7fff::1"))).isFalse();
+    assertThat(upperHalf.matches(InetAddresses.forString("8000::"))).isTrue();
+    assertThat(upperHalf.matches(InetAddresses.forString("ffff::1"))).isTrue();
+
+    CidrMatcher slash63 = CidrMatcher.create(InetAddresses.forString("2001:db8:1:2::"), 63);
+    assertThat(slash63.matches(InetAddresses.forString("2001:db8:1:2::1"))).isTrue();
+    assertThat(slash63.matches(InetAddresses.forString("2001:db8:1:3:ffff::1"))).isTrue();
+    assertThat(slash63.matches(InetAddresses.forString("2001:db8:1:4::"))).isFalse();
+
+    CidrMatcher slash64 = CidrMatcher.create(InetAddresses.forString("2001:db8:1:2::"), 64);
+    assertThat(slash64.matches(InetAddresses.forString("2001:db8:1:2:ffff::1"))).isTrue();
+    assertThat(slash64.matches(InetAddresses.forString("2001:db8:1:3::1"))).isFalse();
+
+    CidrMatcher slash65 = CidrMatcher.create(InetAddresses.forString("2001:db8:1:2:8000::"), 65);
+    assertThat(slash65.matches(InetAddresses.forString("2001:db8:1:2:ffff::1"))).isTrue();
+    assertThat(slash65.matches(InetAddresses.forString("2001:db8:1:2:7fff::1"))).isFalse();
+
+    CidrMatcher slash127 = CidrMatcher.create(InetAddresses.forString("2001:db8::2"), 127);
+    assertThat(slash127.matches(InetAddresses.forString("2001:db8::2"))).isTrue();
+    assertThat(slash127.matches(InetAddresses.forString("2001:db8::3"))).isTrue();
+    assertThat(slash127.matches(InetAddresses.forString("2001:db8::1"))).isFalse();
+
+    CidrMatcher slash128 = CidrMatcher.create(InetAddresses.forString("2001:db8::1"), 128);
+    assertThat(slash128.matches(InetAddresses.forString("2001:db8::1"))).isTrue();
+    assertThat(slash128.matches(InetAddresses.forString("2001:db8::2"))).isFalse();
+    assertThat(slash128.matches(null)).isFalse();
+  }
+
+  @Test
+  public void ipMatcher_equalsAndHashCode() {
+    CidrMatcher a = CidrMatcher.create(InetAddresses.forString("10.10.24.10"), 20);
+    CidrMatcher b = CidrMatcher.create(InetAddresses.forString("10.10.24.10"), 20);
+    CidrMatcher diffPrefix = CidrMatcher.create(InetAddresses.forString("10.10.24.11"), 20);
+    CidrMatcher diffLen = CidrMatcher.create(InetAddresses.forString("10.10.24.10"), 24);
+
+    new EqualsTester()
+        .addEqualityGroup(a, b)
+        .addEqualityGroup(diffPrefix)
+        .addEqualityGroup(diffLen)
+        .testEquals();
+    assertThat(a.toString()).contains("prefixLen=20");
   }
 
   @Test
