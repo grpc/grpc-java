@@ -38,9 +38,9 @@ import static io.netty.handler.codec.http2.Http2Exception.connectionError;
 import static io.netty.util.AsciiString.isUpperCase;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 
-import com.google.common.io.BaseEncoding;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import io.grpc.Metadata;
+import io.grpc.internal.TransportFrameUtil;
 import io.netty.handler.codec.CharSequenceValueConverter;
 import io.netty.handler.codec.http2.DefaultHttp2HeadersDecoder;
 import io.netty.handler.codec.http2.Http2Headers;
@@ -115,15 +115,28 @@ class GrpcHttp2HeadersUtils {
         addHeader(value, nameBytes, valueBytes);
         return this;
       }
+      byte[] rawArray = value.array();
+      int arrayOffset = value.arrayOffset();
+      int valueLen = value.length();
+      int indexOfComma = value.indexOf(',', 0);
+      if (indexOfComma == AsciiString.INDEX_NOT_FOUND) {
+        valueBytes = TransportFrameUtil.decodeBase64(rawArray, arrayOffset, valueLen);
+        addHeader(value, nameBytes, valueBytes);
+        return this;
+      }
       int startPos = 0;
-      int endPos = -1;
-      while (endPos < value.length()) {
-        int indexOfComma = value.indexOf(',', startPos);
-        endPos = indexOfComma == AsciiString.INDEX_NOT_FOUND ? value.length() : indexOfComma;
+      int endPos = indexOfComma;
+      while (true) {
         AsciiString curVal = value.subSequence(startPos, endPos, false);
-        valueBytes = BaseEncoding.base64().decode(curVal);
-        startPos = indexOfComma + 1;
+        valueBytes =
+            TransportFrameUtil.decodeBase64(rawArray, arrayOffset + startPos, endPos - startPos);
         addHeader(curVal, nameBytes, valueBytes);
+        if (endPos == valueLen) {
+          break;
+        }
+        startPos = endPos + 1;
+        indexOfComma = value.indexOf(',', startPos);
+        endPos = indexOfComma == AsciiString.INDEX_NOT_FOUND ? valueLen : indexOfComma;
       }
       return this;
     }
