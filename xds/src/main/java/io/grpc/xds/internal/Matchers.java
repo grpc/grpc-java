@@ -20,9 +20,11 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.value.AutoValue;
 import com.google.re2j.Pattern;
-import java.math.BigInteger;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.util.Locale;
+import java.util.Objects;
 import javax.annotation.Nullable;
 
 /**
@@ -318,38 +320,116 @@ public final class Matchers {
   }
 
   /** Matcher to evaluate whether an IPv4 or IPv6 address is within a CIDR range. */
-  @AutoValue
-  public abstract static class CidrMatcher {
+  public static final class CidrMatcher {
 
-    abstract InetAddress addressPrefix();
+    private final InetAddress addressPrefix;
+    private final int prefixLen;
+    private final int addrLen;
+    private final int ipv4Mask;
+    private final int ipv4MaskedPrefix;
+    private final long ipv6MaskHi;
+    private final long ipv6MaskLo;
+    private final long ipv6MaskedPrefixHi;
+    private final long ipv6MaskedPrefixLo;
 
-    abstract int prefixLen();
+    private CidrMatcher(InetAddress addressPrefix, int prefixLen) {
+      this.addressPrefix = checkNotNull(addressPrefix, "addressPrefix");
+      this.prefixLen = prefixLen;
+      byte[] cidr = addressPrefix.getAddress();
+      this.addrLen = cidr.length;
+      if (cidr.length == 4) {
+        int mask = prefixLen <= 0 ? 0 : (prefixLen >= 32 ? -1 : -1 << (32 - prefixLen));
+        this.ipv4Mask = mask;
+        this.ipv4MaskedPrefix = bytesToInt(cidr) & mask;
+        this.ipv6MaskHi = 0L;
+        this.ipv6MaskLo = 0L;
+        this.ipv6MaskedPrefixHi = 0L;
+        this.ipv6MaskedPrefixLo = 0L;
+      } else {
+        long maskHi = prefixLen <= 0 ? 0L : (prefixLen >= 64 ? -1L : -1L << (64 - prefixLen));
+        long maskLo = prefixLen <= 64 ? 0L : (prefixLen >= 128 ? -1L : -1L << (128 - prefixLen));
+        this.ipv4Mask = 0;
+        this.ipv4MaskedPrefix = 0;
+        this.ipv6MaskHi = maskHi;
+        this.ipv6MaskLo = maskLo;
+        this.ipv6MaskedPrefixHi = bytesToLong(cidr, 0) & maskHi;
+        this.ipv6MaskedPrefixLo = bytesToLong(cidr, 8) & maskLo;
+      }
+    }
 
     /** Returns matching result for this address. */
     public boolean matches(InetAddress address) {
       if (address == null) {
         return false;
       }
-      byte[] cidr = addressPrefix().getAddress();
-      byte[] addr = address.getAddress();
-      if (addr.length != cidr.length) {
-        return false;
+      if (addrLen == 4) {
+        if (!(address instanceof Inet4Address)) {
+          return false;
+        }
+        if (ipv4Mask == 0) {
+          return true;
+        }
+        return (bytesToInt(address.getAddress()) & ipv4Mask) == ipv4MaskedPrefix;
+      } else {
+        if (!(address instanceof Inet6Address)) {
+          return false;
+        }
+        if (ipv6MaskHi == 0L && ipv6MaskLo == 0L) {
+          return true;
+        }
+        byte[] addr = address.getAddress();
+        if ((bytesToLong(addr, 0) & ipv6MaskHi) != ipv6MaskedPrefixHi) {
+          return false;
+        }
+        return ipv6MaskLo == 0L || (bytesToLong(addr, 8) & ipv6MaskLo) == ipv6MaskedPrefixLo;
       }
-      BigInteger cidrInt = new BigInteger(1, cidr);
-      BigInteger addrInt = new BigInteger(1, addr);
-
-      int shiftAmount = 8 * cidr.length - prefixLen();
-
-      cidrInt = cidrInt.shiftRight(shiftAmount);
-      addrInt = addrInt.shiftRight(shiftAmount);
-      return cidrInt.equals(addrInt);
     }
 
     /** Constructs a CidrMatcher with this prefix and prefix length.
      * Do not provide string addressPrefix constructor to avoid IO exception handling.
      * */
     public static CidrMatcher create(InetAddress addressPrefix, int prefixLen) {
-      return new AutoValue_Matchers_CidrMatcher(addressPrefix, prefixLen);
+      return new CidrMatcher(addressPrefix, prefixLen);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      if (!(o instanceof CidrMatcher)) {
+        return false;
+      }
+      CidrMatcher that = (CidrMatcher) o;
+      return prefixLen == that.prefixLen && addressPrefix.equals(that.addressPrefix);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(addressPrefix, prefixLen);
+    }
+
+    @Override
+    public String toString() {
+      return "CidrMatcher{addressPrefix=" + addressPrefix + ", prefixLen=" + prefixLen + "}";
+    }
+
+    private static int bytesToInt(byte[] b) {
+      return ((b[0] & 0xff) << 24)
+          | ((b[1] & 0xff) << 16)
+          | ((b[2] & 0xff) << 8)
+          | (b[3] & 0xff);
+    }
+
+    private static long bytesToLong(byte[] b, int offset) {
+      return ((b[offset] & 0xffL) << 56)
+          | ((b[offset + 1] & 0xffL) << 48)
+          | ((b[offset + 2] & 0xffL) << 40)
+          | ((b[offset + 3] & 0xffL) << 32)
+          | ((b[offset + 4] & 0xffL) << 24)
+          | ((b[offset + 5] & 0xffL) << 16)
+          | ((b[offset + 6] & 0xffL) << 8)
+          | (b[offset + 7] & 0xffL);
     }
   }
 }
