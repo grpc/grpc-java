@@ -20,6 +20,8 @@ import static com.google.common.truth.Truth.assertThat;
 import static io.grpc.Metadata.BINARY_BYTE_MARSHALLER;
 import static io.grpc.internal.GrpcUtil.DEFAULT_MAX_HEADER_LIST_SIZE;
 import static io.netty.util.AsciiString.of;
+import static java.nio.charset.StandardCharsets.US_ASCII;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -30,6 +32,7 @@ import io.grpc.Metadata;
 import io.grpc.Metadata.Key;
 import io.grpc.netty.GrpcHttp2HeadersUtils.GrpcHttp2ClientHeadersDecoder;
 import io.grpc.netty.GrpcHttp2HeadersUtils.GrpcHttp2RequestHeaders;
+import io.grpc.netty.GrpcHttp2HeadersUtils.GrpcHttp2ResponseHeaders;
 import io.grpc.netty.GrpcHttp2HeadersUtils.GrpcHttp2ServerHeadersDecoder;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -44,6 +47,7 @@ import io.netty.util.AsciiString;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Random;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -280,6 +284,114 @@ public class GrpcHttp2HeadersUtilsTest {
             BaseEncoding.base64().decode("more"),
             BaseEncoding.base64().decode("")},
         values));
+  }
+
+  @Test
+  public void binaryHeaders_slicedAsciiString_singleAndCommaSeparated() {
+    Key<byte[]> key = Key.of("bytes-bin", BINARY_BYTE_MARSHALLER);
+    byte[] nameBacking = "xxbytes-binyy".getBytes(US_ASCII);
+    AsciiString slicedName = new AsciiString(nameBacking, 2, "bytes-bin".length(), false);
+    assertThat(slicedName.arrayOffset()).isGreaterThan(0);
+    assertThat(slicedName.isEntireArrayUsed()).isFalse();
+
+    byte[] singleBacking = "!,AQIDBAU=!".getBytes(US_ASCII);
+    AsciiString slicedSingle = new AsciiString(singleBacking, 2, "AQIDBAU=".length(), false);
+    assertThat(slicedSingle.arrayOffset()).isGreaterThan(0);
+    assertThat(slicedSingle.isEntireArrayUsed()).isFalse();
+
+    byte[] commaBacking = "!,BaS,e6,,padding==,!".getBytes(US_ASCII);
+    String commaPayload = ",BaS,e6,,padding==,";
+    AsciiString slicedComma = new AsciiString(commaBacking, 1, commaPayload.length(), false);
+    assertThat(slicedComma.arrayOffset()).isGreaterThan(0);
+    assertThat(slicedComma.isEntireArrayUsed()).isFalse();
+
+    byte[] emptyBacking = "!!".getBytes(US_ASCII);
+    AsciiString slicedEmpty = new AsciiString(emptyBacking, 1, 0, false);
+
+    Http2Headers[] instances = new Http2Headers[] {
+        new GrpcHttp2RequestHeaders(4),
+        new GrpcHttp2ResponseHeaders(4)
+    };
+    for (Http2Headers http2Headers : instances) {
+      http2Headers.add(slicedName, slicedSingle);
+      http2Headers.add(slicedName, slicedComma);
+      http2Headers.add(slicedName, slicedEmpty);
+
+      assertThat(http2Headers.getAll(AsciiString.of("bytes-bin"))).containsExactly(
+          AsciiString.of("AQIDBAU="),
+          AsciiString.of(""),
+          AsciiString.of("BaS"),
+          AsciiString.of("e6"),
+          AsciiString.of(""),
+          AsciiString.of("padding=="),
+          AsciiString.of(""),
+          AsciiString.of("")).inOrder();
+
+      Metadata recovered = Utils.convertHeaders(http2Headers);
+      byte[][] values = Iterables.toArray(recovered.getAll(key), byte[].class);
+      assertTrue(Arrays.deepEquals(
+          new byte[][] {
+              new byte[] {1, 2, 3, 4, 5},
+              new byte[0],
+              BaseEncoding.base64().decode("BaS"),
+              BaseEncoding.base64().decode("e6"),
+              new byte[0],
+              BaseEncoding.base64().decode("padding=="),
+              new byte[0],
+              new byte[0]
+          },
+          values));
+    }
+  }
+
+  @Test
+  public void binaryHeaders_differentialAgainstGuava_allLengthsAndFuzz() {
+    Key<byte[]> key = Key.of("fuzz-bin", BINARY_BYTE_MARSHALLER);
+    AsciiString name = AsciiString.of("fuzz-bin");
+    Random random = new Random(0xCAFEBABEL);
+
+    for (int len = 0; len <= 256; len++) {
+      byte[] raw = new byte[len];
+      random.nextBytes(raw);
+      String unpadded = BaseEncoding.base64().omitPadding().encode(raw);
+      String padded = BaseEncoding.base64().encode(raw);
+
+      Http2Headers headers = new GrpcHttp2RequestHeaders(2);
+      headers.add(name, AsciiString.of(unpadded));
+      headers.add(name, AsciiString.of(padded));
+      Metadata recovered = Utils.convertHeaders(headers);
+      byte[][] values = Iterables.toArray(recovered.getAll(key), byte[].class);
+      assertEquals(2, values.length);
+      assertArrayEquals("unpadded len=" + len, raw, values[0]);
+      assertArrayEquals("padded len=" + len, raw, values[1]);
+    }
+  }
+
+  @Test
+  public void binaryHeaders_invalidBase64ThrowsIllegalArgumentException() {
+    AsciiString name = AsciiString.of("bad-bin");
+    AsciiString[] invalidValues = new AsciiString[] {
+        AsciiString.of("A"),
+        AsciiString.of("A=="),
+        AsciiString.of("AB!D"),
+        AsciiString.of("AB-D"),
+        AsciiString.of("AB_D"),
+        AsciiString.of("AB D"),
+        AsciiString.of("AB\nD"),
+        AsciiString.of("AB=D"),
+        new AsciiString(new byte[] {'A', 'B', 'C', (byte) 0x80}, false),
+        AsciiString.of("AQID,A"),
+        AsciiString.of("AQID,AB!D")
+    };
+    for (AsciiString invalid : invalidValues) {
+      Http2Headers headers = new GrpcHttp2RequestHeaders(2);
+      try {
+        headers.add(name, invalid);
+        fail("Expected IllegalArgumentException for value: " + invalid);
+      } catch (IllegalArgumentException expected) {
+        // expected
+      }
+    }
   }
 
   @Test
