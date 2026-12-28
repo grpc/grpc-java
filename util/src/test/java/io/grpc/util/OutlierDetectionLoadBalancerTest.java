@@ -316,6 +316,31 @@ public class OutlierDetectionLoadBalancerTest {
     assertThat(addressTracker.getSubchannels()).doesNotContain(trackedSubchannel);
   }
 
+  @Test
+  public void ejectedEndpoint_newSubchannelRemainsEjected() {
+    OutlierDetectionLoadBalancerConfig config = new OutlierDetectionLoadBalancerConfig.Builder()
+        .setSuccessRateEjection(new SuccessRateEjection.Builder().build())
+        .setChildConfig(newChildConfig(fakeLbProvider, null)).build();
+    loadBalancer.acceptResolvedAddresses(buildResolvedAddress(config, servers.get(0)));
+
+    EndpointTracker tracker = loadBalancer.endpointTrackerMap.get(
+        ImmutableSet.copyOf(servers.get(0).getAddresses()));
+    tracker.ejectSubchannels(fakeClock.getTicker().read());
+
+    // A priority change may create a new subchannel for the same endpoint.
+    SubchannelStateListener childListener = mock(SubchannelStateListener.class);
+    fakeChildLb.recreateSubchannels(childListener);
+
+    OutlierDetectionSubchannel newSubchannel =
+        (OutlierDetectionSubchannel) fakeChildLb.subchannelList.get(0);
+    assertThat(tracker.getSubchannels()).containsExactly(newSubchannel);
+    assertThat(newSubchannel.isEjected()).isTrue();
+    ArgumentCaptor<ConnectivityStateInfo> stateCaptor =
+        ArgumentCaptor.forClass(ConnectivityStateInfo.class);
+    verify(childListener).onSubchannelState(stateCaptor.capture());
+    assertThat(stateCaptor.getValue().getState()).isEqualTo(TRANSIENT_FAILURE);
+  }
+
   /**
    * Outlier detection first enabled, then removed.
    */
@@ -1512,12 +1537,16 @@ public class OutlierDetectionLoadBalancerTest {
     // Simulates a situation where a load balancer might recreate some of the subchannels it is
     // tracking even if acceptResolvedAddresses() has not been called.
     void recreateSubchannels() {
+      recreateSubchannels(mock(SubchannelStateListener.class));
+    }
+
+    void recreateSubchannels(SubchannelStateListener listener) {
       List<Subchannel> newSubchannelList = new ArrayList<>(subchannelList.size());
       for (Subchannel subchannel : subchannelList) {
         Subchannel newSubchannel = helper
             .createSubchannel(
                 CreateSubchannelArgs.newBuilder().setAddresses(subchannel.getAddresses()).build());
-        newSubchannel.start(mock(SubchannelStateListener.class));
+        newSubchannel.start(listener);
         subchannel.shutdown();
         newSubchannelList.add(newSubchannel);
       }

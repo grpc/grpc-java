@@ -20,6 +20,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 import static io.grpc.ConnectivityState.CONNECTING;
 import static io.grpc.ConnectivityState.TRANSIENT_FAILURE;
 import static io.grpc.xds.XdsLbPolicies.CDS_POLICY_NAME;
+import static io.grpc.xds.XdsLbPolicies.CLUSTER_IMPL_POLICY_NAME;
 import static io.grpc.xds.XdsLbPolicies.PRIORITY_POLICY_NAME;
 
 import com.google.common.collect.ImmutableList;
@@ -33,7 +34,6 @@ import io.grpc.HttpConnectProxiedSocketAddress;
 import io.grpc.InternalEquivalentAddressGroup;
 import io.grpc.InternalLogId;
 import io.grpc.LoadBalancer;
-import io.grpc.LoadBalancerProvider;
 import io.grpc.LoadBalancerRegistry;
 import io.grpc.NameResolver;
 import io.grpc.Status;
@@ -140,12 +140,13 @@ final class CdsLoadBalancer2 extends LoadBalancer {
 
     if (clusterConfig.getChildren() instanceof EndpointConfig) {
       addBackendServicePickDetailsLabel = true;
+      CdsUpdate discovery = clusterConfig.getClusterResource();
       StatusOr<XdsClusterConfig.EndpointConfig> endpointConfig =
           getEndpointConfig(xdsConfig, clusterName);
       StatusOr<ClusterResolutionResult> statusOrResult = clusterState.edsUpdateToResult(
           clusterName,
-          clusterConfig.getClusterResource(),
-          clusterConfig.getClusterResource().lbPolicyConfig(),
+          discovery,
+          discovery.lbPolicyConfig(),
           endpointConfig);
       if (!statusOrResult.hasValue()) {
         Status status = Status.UNAVAILABLE
@@ -161,14 +162,32 @@ final class CdsLoadBalancer2 extends LoadBalancer {
             .withDescription("No usable endpoint from cluster: " + clusterName);
         return fail(status);
       }
-      Object gracefulConfig = GracefulSwitchLoadBalancer.createLoadBalancingPolicyConfig(
+      Object priorityPolicyConfig = GracefulSwitchLoadBalancer.createLoadBalancingPolicyConfig(
           lbRegistry.getProvider(PRIORITY_POLICY_NAME),
           new PriorityLbConfig(
               Collections.unmodifiableMap(result.priorityChildConfigs),
               Collections.unmodifiableList(result.priorities)));
+      ClusterImplConfig clusterImplLbConfig = new ClusterImplConfig(
+          clusterName,
+          discovery.edsServiceName(),
+          discovery.lrsServerInfo(),
+          discovery.maxConcurrentRequests(),
+          result.dropOverloads,
+          priorityPolicyConfig,
+          discovery.upstreamTlsContext(),
+          discovery.filterMetadata(),
+          discovery.backendMetricPropagation());
+      Object clusterImplPolicyConfig = GracefulSwitchLoadBalancer.createLoadBalancingPolicyConfig(
+          lbRegistry.getProvider(CLUSTER_IMPL_POLICY_NAME), clusterImplLbConfig);
+      Object topLevelPolicyConfig = clusterImplPolicyConfig;
+      if (discovery.outlierDetection() != null) {
+        topLevelPolicyConfig = GracefulSwitchLoadBalancer.createLoadBalancingPolicyConfig(
+            lbRegistry.getProvider("outlier_detection_experimental"),
+            buildOutlierDetectionLbConfig(discovery.outlierDetection(), clusterImplPolicyConfig));
+      }
       return delegate.acceptResolvedAddresses(
           resolvedAddresses.toBuilder()
-            .setLoadBalancingPolicyConfig(gracefulConfig)
+            .setLoadBalancingPolicyConfig(topLevelPolicyConfig)
             .setAddresses(Collections.unmodifiableList(addresses))
             .setAttributes(resolvedAddresses.getAttributes().toBuilder()
                 .set(NameResolver.ATTR_BACKEND_SERVICE, clusterName)
@@ -461,10 +480,11 @@ final class CdsLoadBalancer2 extends LoadBalancer {
       sortedPriorityNames.retainAll(prioritizedLocalityWeights.keySet());
       Map<String, PriorityChildConfig> priorityChildConfigs =
           generatePriorityChildConfigs(
-              clusterName, discovery, lbConfig, lbRegistry,
-              prioritizedLocalityWeights, dropOverloads);
+              lbConfig,
+              prioritizedLocalityWeights,
+              discovery.clusterType() == ClusterType.EDS /* ignoreReresolution */);
       return StatusOr.fromValue(new ClusterResolutionResult(addresses, priorityChildConfigs,
-          sortedPriorityNames));
+          sortedPriorityNames, dropOverloads));
     }
 
     /**
@@ -566,54 +586,33 @@ final class CdsLoadBalancer2 extends LoadBalancer {
     private final Map<String, PriorityChildConfig> priorityChildConfigs;
     // List of priority names ordered in descending priorities.
     private final List<String> priorities;
+    // Drop policies for the cluster.
+    private final List<DropOverload> dropOverloads;
 
     ClusterResolutionResult(List<EquivalentAddressGroup> addresses,
-        Map<String, PriorityChildConfig> configs, List<String> priorities) {
+        Map<String, PriorityChildConfig> configs, List<String> priorities,
+        List<DropOverload> dropOverloads) {
       this.addresses = addresses;
       this.priorityChildConfigs = configs;
       this.priorities = priorities;
+      this.dropOverloads = dropOverloads;
     }
   }
 
   /**
    * Generates configs to be used in the priority LB policy for priorities in a cluster.
    *
-   * <p>priority LB -> cluster_impl LB (one per priority) -> (weighted_target LB
-   * -> round_robin / least_request_experimental (one per locality)) / ring_hash_experimental
+   * <p>priority LB -> (weighted_target LB -> round_robin / least_request_experimental (one per
+   * locality)) / ring_hash_experimental
    */
   private static Map<String, PriorityChildConfig> generatePriorityChildConfigs(
-      String clusterName,
-      CdsUpdate discovery,
       Object endpointLbConfig,
-      LoadBalancerRegistry lbRegistry,
       Map<String, Map<Locality, Integer>> prioritizedLocalityWeights,
-      List<DropOverload> dropOverloads) {
+      boolean ignoreReresolution) {
     Map<String, PriorityChildConfig> configs = new HashMap<>();
     for (String priority : prioritizedLocalityWeights.keySet()) {
-      ClusterImplConfig clusterImplConfig =
-          new ClusterImplConfig(
-              clusterName, discovery.edsServiceName(), discovery.lrsServerInfo(),
-              discovery.maxConcurrentRequests(), dropOverloads, endpointLbConfig,
-              discovery.upstreamTlsContext(), discovery.filterMetadata(),
-              discovery.backendMetricPropagation());
-      LoadBalancerProvider clusterImplLbProvider =
-          lbRegistry.getProvider(XdsLbPolicies.CLUSTER_IMPL_POLICY_NAME);
-      Object priorityChildPolicy = GracefulSwitchLoadBalancer.createLoadBalancingPolicyConfig(
-          clusterImplLbProvider, clusterImplConfig);
-
-      // If outlier detection has been configured we wrap the child policy in the outlier detection
-      // load balancer.
-      if (discovery.outlierDetection() != null) {
-        LoadBalancerProvider outlierDetectionProvider = lbRegistry.getProvider(
-            "outlier_detection_experimental");
-        priorityChildPolicy = GracefulSwitchLoadBalancer.createLoadBalancingPolicyConfig(
-            outlierDetectionProvider,
-            buildOutlierDetectionLbConfig(discovery.outlierDetection(), priorityChildPolicy));
-      }
-
-      boolean isEds = discovery.clusterType() == ClusterType.EDS;
       PriorityChildConfig priorityChildConfig =
-          new PriorityChildConfig(priorityChildPolicy, isEds /* ignoreReresolution */);
+          new PriorityChildConfig(endpointLbConfig, ignoreReresolution);
       configs.put(priority, priorityChildConfig);
     }
     return configs;
