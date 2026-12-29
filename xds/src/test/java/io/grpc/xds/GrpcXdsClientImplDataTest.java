@@ -2883,6 +2883,48 @@ public class GrpcXdsClientImplDataTest {
   }
 
   @Test
+  public void parseServerSideListener_filterChainMatcher() {
+    Listener listener =
+        Listener.newBuilder()
+            .setName("listener1")
+            .setTrafficDirection(TrafficDirection.INBOUND)
+            .setFilterChainMatcher(com.github.xds.type.matcher.v3.Matcher.getDefaultInstance())
+            .build();
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.parseServerSideListener(
+            listener, null, filterRegistry, null, getXdsResourceTypeArgs(true)));
+    assertThat(e).hasMessageThat().isEqualTo("Listener listener1 cannot have filter_chain_matcher");
+  }
+
+  @Test
+  public void parseServerSideListener_directSourcePrefixRanges() {
+    Filter filter = buildHttpConnectionManagerFilter(
+        HttpFilter.newBuilder().setName("terminal").setTypedConfig(
+            Any.pack(Router.newBuilder().build())).setIsOptional(true).build());
+    FilterChain filterChain =
+        FilterChain.newBuilder()
+            .setName("filter-chain-1")
+            .setFilterChainMatch(
+                FilterChainMatch.newBuilder()
+                    .addDirectSourcePrefixRanges(
+                        CidrRange.newBuilder()
+                            .setAddressPrefix("10.0.0.0").setPrefixLen(UInt32Value.of(8))))
+            .addFilters(filter)
+            .build();
+    Listener listener =
+        Listener.newBuilder()
+            .setName("listener1")
+            .setTrafficDirection(TrafficDirection.INBOUND)
+            .addFilterChains(filterChain)
+            .build();
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.parseServerSideListener(
+            listener, null, filterRegistry, null, getXdsResourceTypeArgs(true)));
+    assertThat(e).hasMessageThat()
+        .isEqualTo("FilterChainMatch with direct_source_prefix_ranges is not supported");
+  }
+
+  @Test
   public void parseServerSideListener_emptyAddress() throws ResourceInvalidException {
     Listener listener =
         Listener.newBuilder()
