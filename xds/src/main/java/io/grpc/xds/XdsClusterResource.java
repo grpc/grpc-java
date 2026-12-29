@@ -492,41 +492,48 @@ class XdsClusterResource extends XdsResourceType<CdsUpdate> {
             "ca_certificate_provider_instance name '" + rootCaInstanceName
                 + "' not defined in the bootstrap file.");
       }
-      CertificateValidationContext certificateValidationContext = null;
-      if (commonTlsContext.hasValidationContext()) {
-        certificateValidationContext = commonTlsContext.getValidationContext();
-      } else if (commonTlsContext.hasCombinedValidationContext() && commonTlsContext
-          .getCombinedValidationContext().hasDefaultValidationContext()) {
-        certificateValidationContext = commonTlsContext.getCombinedValidationContext()
-            .getDefaultValidationContext();
+    }
+    CertificateValidationContext certificateValidationContext = null;
+    if (commonTlsContext.hasValidationContext()) {
+      certificateValidationContext = commonTlsContext.getValidationContext();
+    } else if (commonTlsContext.hasCombinedValidationContext() && commonTlsContext
+        .getCombinedValidationContext().hasDefaultValidationContext()) {
+      certificateValidationContext = commonTlsContext.getCombinedValidationContext()
+          .getDefaultValidationContext();
+    }
+    if (certificateValidationContext != null) {
+      @SuppressWarnings("deprecation") // gRFC A29 predates match_typed_subject_alt_names
+      int matchSubjectAltNamesCount = certificateValidationContext.getMatchSubjectAltNamesCount();
+      if (matchSubjectAltNamesCount > 0 && server) {
+        throw new ResourceInvalidException(
+            "match_subject_alt_names only allowed in upstream_tls_context");
       }
-      if (certificateValidationContext != null) {
-        @SuppressWarnings("deprecation") // gRFC A29 predates match_typed_subject_alt_names
-        int matchSubjectAltNamesCount = certificateValidationContext.getMatchSubjectAltNamesCount();
-        if (matchSubjectAltNamesCount > 0 && server) {
-          throw new ResourceInvalidException(
-              "match_subject_alt_names only allowed in upstream_tls_context");
-        }
-        if (certificateValidationContext.getVerifyCertificateSpkiCount() > 0) {
-          throw new ResourceInvalidException(
-              "verify_certificate_spki in default_validation_context is not supported");
-        }
-        if (certificateValidationContext.getVerifyCertificateHashCount() > 0) {
-          throw new ResourceInvalidException(
-              "verify_certificate_hash in default_validation_context is not supported");
-        }
-        if (certificateValidationContext.hasRequireSignedCertificateTimestamp()) {
-          throw new ResourceInvalidException(
-              "require_signed_certificate_timestamp in default_validation_context is not "
-                  + "supported");
-        }
-        if (certificateValidationContext.hasCrl()) {
-          throw new ResourceInvalidException("crl in default_validation_context is not supported");
-        }
-        if (certificateValidationContext.hasCustomValidatorConfig()) {
-          throw new ResourceInvalidException(
-              "custom_validator_config in default_validation_context is not supported");
-        }
+      if (certificateValidationContext.getMatchTypedSubjectAltNamesCount() > 0
+          && matchSubjectAltNamesCount == 0) {
+        // If the control plane sets both fields, match_subject_alt_names is used.
+        throw new ResourceInvalidException(
+            "match_typed_subject_alt_names without match_subject_alt_names in "
+                + "default_validation_context is not supported");
+      }
+      if (certificateValidationContext.getVerifyCertificateSpkiCount() > 0) {
+        throw new ResourceInvalidException(
+            "verify_certificate_spki in default_validation_context is not supported");
+      }
+      if (certificateValidationContext.getVerifyCertificateHashCount() > 0) {
+        throw new ResourceInvalidException(
+            "verify_certificate_hash in default_validation_context is not supported");
+      }
+      if (certificateValidationContext.hasRequireSignedCertificateTimestamp()) {
+        throw new ResourceInvalidException(
+            "require_signed_certificate_timestamp in default_validation_context is not "
+                + "supported");
+      }
+      if (certificateValidationContext.hasCrl()) {
+        throw new ResourceInvalidException("crl in default_validation_context is not supported");
+      }
+      if (certificateValidationContext.hasCustomValidatorConfig()) {
+        throw new ResourceInvalidException(
+            "custom_validator_config in default_validation_context is not supported");
       }
     }
   }
