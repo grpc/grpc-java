@@ -17,11 +17,10 @@
 package io.grpc.xds.client;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import io.grpc.CallCredentials;
 import io.grpc.Internal;
 import java.util.Map;
-import java.util.Optional;
 
 /**
  * Wrapper for allowed gRPC services keyed by target URI.
@@ -47,10 +46,11 @@ public abstract class AllowedGrpcServices {
   public abstract static class AllowedGrpcService {
     public abstract ConfiguredChannelCredentials configuredChannelCredentials();
 
-    public abstract Optional<CallCredentials> callCredentials();
+    public abstract ImmutableList<ConfiguredCallCredentials> configuredCallCredentials();
 
     public static Builder builder() {
-      return new AutoValue_AllowedGrpcServices_AllowedGrpcService.Builder();
+      return new AutoValue_AllowedGrpcServices_AllowedGrpcService.Builder()
+          .configuredCallCredentials(ImmutableList.of());
     }
 
     @AutoValue.Builder
@@ -58,7 +58,8 @@ public abstract class AllowedGrpcServices {
       public abstract Builder configuredChannelCredentials(
           ConfiguredChannelCredentials credentials);
 
-      public abstract Builder callCredentials(CallCredentials callCredentials);
+      public abstract Builder configuredCallCredentials(
+          ImmutableList<ConfiguredCallCredentials> callCredentials);
 
       public abstract AllowedGrpcService build();
     }

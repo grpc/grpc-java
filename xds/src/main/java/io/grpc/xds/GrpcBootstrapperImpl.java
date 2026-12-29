@@ -17,16 +17,19 @@
 package io.grpc.xds;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
-import io.grpc.CallCredentials;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.protobuf.ByteString;
 import io.grpc.ChannelCredentials;
 import io.grpc.internal.JsonUtil;
 import io.grpc.xds.client.AllowedGrpcServices;
 import io.grpc.xds.client.AllowedGrpcServices.AllowedGrpcService;
 import io.grpc.xds.client.BootstrapperImpl;
+import io.grpc.xds.client.ConfiguredCallCredentials;
 import io.grpc.xds.client.ConfiguredChannelCredentials;
-import io.grpc.xds.client.ConfiguredChannelCredentials.ChannelCredsConfig;
 import io.grpc.xds.client.XdsInitializationException;
 import io.grpc.xds.client.XdsLogger;
 import java.io.IOException;
@@ -40,6 +43,8 @@ class GrpcBootstrapperImpl extends BootstrapperImpl {
   private static final String BOOTSTRAP_PATH_SYS_PROPERTY = "io.grpc.xds.bootstrap";
   private static final String BOOTSTRAP_CONFIG_SYS_ENV_VAR = "GRPC_XDS_BOOTSTRAP_CONFIG";
   private static final String BOOTSTRAP_CONFIG_SYS_PROPERTY = "io.grpc.xds.bootstrapConfig";
+  private static final Gson GSON =
+      new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
   @VisibleForTesting
   String bootstrapPathFromEnvVar = System.getenv(BOOTSTRAP_PATH_SYS_ENV_VAR);
   @VisibleForTesting
@@ -166,7 +171,7 @@ class GrpcBootstrapperImpl extends BootstrapperImpl {
         if (creds == null) {
           return null;
         }
-        return ConfiguredChannelCredentials.create(creds, new JsonChannelCredsConfig(type, config));
+        return ConfiguredChannelCredentials.create(creds, type, jsonData(config));
       }
     }
     return null;
@@ -191,7 +196,7 @@ class GrpcBootstrapperImpl extends BootstrapperImpl {
       ConfiguredChannelCredentials configuredChannel =
           getChannelCredentials(serviceConfig, targetUri);
 
-      Optional<CallCredentials> callCredentials = Optional.empty();
+      ImmutableList<ConfiguredCallCredentials> callCredentials = ImmutableList.of();
       List<?> rawCallCredsList = JsonUtil.getList(serviceConfig, "call_creds");
       if (rawCallCredsList != null && !rawCallCredsList.isEmpty()) {
         callCredentials =
@@ -199,8 +204,8 @@ class GrpcBootstrapperImpl extends BootstrapperImpl {
       }
 
       AllowedGrpcService.Builder b = AllowedGrpcService.builder()
-          .configuredChannelCredentials(configuredChannel);
-      callCredentials.ifPresent(b::callCredentials);
+          .configuredChannelCredentials(configuredChannel)
+          .configuredCallCredentials(callCredentials);
       builder.put(targetUri, b.build());
     }
     GrpcBootstrapImplConfig customConfig =
@@ -209,47 +214,18 @@ class GrpcBootstrapperImpl extends BootstrapperImpl {
   }
 
   @SuppressWarnings("unused")
-  private static Optional<CallCredentials> parseCallCredentials(List<Map<String, ?>> jsonList,
-                                                          String targetUri)
-      throws XdsInitializationException {
+  private static ImmutableList<ConfiguredCallCredentials> parseCallCredentials(
+      List<Map<String, ?>> jsonList, String targetUri) throws XdsInitializationException {
     // TODO(sauravzg): Currently no xDS call credentials providers are implemented (no
     // XdsCallCredentialsRegistry).
     // As per A102/A97, we should just ignore unsupported call credentials types
     // without throwing an exception.
-    return Optional.empty();
+    return ImmutableList.of();
   }
 
-  private static final class JsonChannelCredsConfig implements ChannelCredsConfig {
-    private final String type;
-    private final Map<String, ?> config;
-
-    JsonChannelCredsConfig(String type, Map<String, ?> config) {
-      this.type = type;
-      this.config = config;
-    }
-
-    @Override
-    public String type() {
-      return type;
-    }
-
-    @Override
-    public boolean equals(Object o) {
-      if (this == o) {
-        return true;
-      }
-      if (o == null || getClass() != o.getClass()) {
-        return false;
-      }
-      JsonChannelCredsConfig that = (JsonChannelCredsConfig) o;
-      return java.util.Objects.equals(type, that.type)
-          && java.util.Objects.equals(config, that.config);
-    }
-
-    @Override
-    public int hashCode() {
-      return java.util.Objects.hash(type, config);
-    }
+  /** Returns the JSON config as credentials data, in the config's own key order. */
+  private static ByteString jsonData(Map<String, ?> config) {
+    return ByteString.copyFromUtf8(GSON.toJson(config));
   }
 
 }
