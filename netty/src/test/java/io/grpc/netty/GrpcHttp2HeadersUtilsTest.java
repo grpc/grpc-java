@@ -136,6 +136,40 @@ public class GrpcHttp2HeadersUtilsTest {
     assertThat(decodedHeaders.toString()).contains("[]");
   }
 
+  @Test
+  public void decode_responseHeadersAfterEmptyHeaders() throws Http2Exception {
+    Http2HeadersDecoder decoder =
+        new GrpcHttp2ClientHeadersDecoder(DEFAULT_MAX_HEADER_LIST_SIZE);
+
+    for (int id = 1; id < 21; id += 2) {
+      decoder.decodeHeaders(id, Unpooled.EMPTY_BUFFER);
+    }
+
+    encodedHeaders = Unpooled.buffer();
+    encodedHeaders.writeByte(0x88); // HPACK :status 200
+
+    Http2Headers decodedHeaders = decoder.decodeHeaders(21, encodedHeaders);
+
+    assertEquals(of("200"), decodedHeaders.status());
+  }
+
+  @Test
+  public void decode_requestHeadersAfterEmptyHeaders() throws Http2Exception {
+    Http2HeadersDecoder decoder =
+        new GrpcHttp2ServerHeadersDecoder(DEFAULT_MAX_HEADER_LIST_SIZE);
+
+    for (int id = 1; id < 21; id += 2) {
+      decoder.decodeHeaders(id, Unpooled.EMPTY_BUFFER);
+    }
+
+    encodedHeaders = Unpooled.buffer();
+    encodedHeaders.writeByte(0x82); // HPACK :method GET
+
+    Http2Headers decodedHeaders = decoder.decodeHeaders(21, encodedHeaders);
+
+    assertEquals(of("GET"), decodedHeaders.method());
+  }
+
   // contains() is used by Netty 4.1.75+. https://github.com/grpc/grpc-java/issues/8981
   // Just implement everything pseudo headers for all methods; too many recent breakages.
   @Test
