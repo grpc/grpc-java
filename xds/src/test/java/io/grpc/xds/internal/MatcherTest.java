@@ -25,7 +25,9 @@ import io.grpc.xds.internal.Matchers.CidrMatcher;
 import io.grpc.xds.internal.Matchers.HeaderMatcher;
 import io.grpc.xds.internal.Matchers.HeaderMatcher.Range;
 import io.grpc.xds.internal.Matchers.StringMatcher;
+import java.math.BigInteger;
 import java.net.InetAddress;
+import java.util.Random;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -163,6 +165,36 @@ public class MatcherTest {
         .addEqualityGroup(diffLen)
         .testEquals();
     assertThat(a.toString()).contains("prefixLen=20");
+  }
+
+  @Test
+  public void ipMatcher_allPrefixLengthsMatchBigIntegerReference() throws Exception {
+    Random random = new Random(0xC1D8L);
+    // Test every prefix length 0..32 for IPv4 and 0..128 for IPv6, flipping each bit position.
+    for (int byteLen : new int[] {4, 16}) {
+      int totalBits = byteLen * 8;
+      byte[] baseBytes = new byte[byteLen];
+      random.nextBytes(baseBytes);
+      InetAddress base = InetAddress.getByAddress(baseBytes);
+      for (int prefixLen = 0; prefixLen <= totalBits; prefixLen++) {
+        CidrMatcher matcher = CidrMatcher.create(base, prefixLen);
+        assertThat(matcher.matches(base)).isTrue();
+        for (int bitToFlip = 0; bitToFlip < totalBits; bitToFlip++) {
+          byte[] candidateBytes = baseBytes.clone();
+          candidateBytes[bitToFlip / 8] ^= (byte) (1 << (7 - (bitToFlip % 8)));
+          InetAddress candidate = InetAddress.getByAddress(candidateBytes);
+          boolean expected = bigIntegerMatches(baseBytes, candidateBytes, prefixLen);
+          assertThat(matcher.matches(candidate)).isEqualTo(expected);
+        }
+      }
+    }
+  }
+
+  private static boolean bigIntegerMatches(byte[] cidr, byte[] addr, int prefixLen) {
+    BigInteger cidrInt = new BigInteger(1, cidr);
+    BigInteger addrInt = new BigInteger(1, addr);
+    int shiftAmount = 8 * cidr.length - prefixLen;
+    return cidrInt.shiftRight(shiftAmount).equals(addrInt.shiftRight(shiftAmount));
   }
 
   @Test
