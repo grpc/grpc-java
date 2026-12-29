@@ -135,6 +135,11 @@ final class RbacFilter implements Filter {
 
     static ConfigOrError<RbacConfig> parseRbacConfig(RBAC rbac) {
       if (!rbac.hasRules()) {
+        if (rbac.hasMatcher()) {
+          // The matcher field is another way to specify the policy to enforce. Ignoring it would
+          // let all RPCs through.
+          return ConfigOrError.fromError("RBAC.matcher without RBAC.rules is not supported");
+        }
         return ConfigOrError.fromConfig(RbacConfig.create(null));
       }
       io.envoyproxy.envoy.config.rbac.v3.RBAC rbacConfig = rbac.getRules();
