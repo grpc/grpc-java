@@ -1203,23 +1203,31 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       return cancelCalled.get() || aborted.get();
     }
 
+    // The delegate ClientCall is not thread-safe, but it is driven from both the application
+    // thread and the ext_proc callback thread (e.g. draining, fail-open and onReady handling).
+    // All sendMessage/halfClose/isReady calls on the delegate are made while holding streamLock
+    // so that they are mutually exclusive across those threads.
     private void proceedWithSendMessage(ReqT message) {
-      if (isCancelledOrAborted()) {
-        return;
+      synchronized (streamLock) {
+        if (isCancelledOrAborted()) {
+          return;
+        }
+        super.sendMessage(message);
       }
-      super.sendMessage(message);
     }
 
     private void proceedWithHalfClose() {
-      if (isCancelledOrAborted()) {
-        return;
+      synchronized (streamLock) {
+        if (isCancelledOrAborted()) {
+          return;
+        }
+        if (clientHalfCloseStartNanos > 0) {
+          long durationNanos = System.nanoTime() - clientHalfCloseStartNanos;
+          recordDuration(clientHalfCloseDuration, durationNanos);
+          clientHalfCloseStartNanos = 0;
+        }
+        super.halfClose();
       }
-      if (clientHalfCloseStartNanos > 0) {
-        long durationNanos = System.nanoTime() - clientHalfCloseStartNanos;
-        recordDuration(clientHalfCloseDuration, durationNanos);
-        clientHalfCloseStartNanos = 0;
-      }
-      super.halfClose();
     }
 
     @Override
