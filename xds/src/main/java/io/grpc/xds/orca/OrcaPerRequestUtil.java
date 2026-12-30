@@ -32,6 +32,8 @@ import io.grpc.services.InternalCallMetricRecorder;
 import io.grpc.services.MetricReport;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Utility class that provides method for {@link LoadBalancer} to install listeners to receive
@@ -39,6 +41,7 @@ import java.util.List;
  */
 @ExperimentalApi("https://github.com/grpc/grpc-java/issues/9128")
 public abstract class OrcaPerRequestUtil {
+  private static final Logger logger = Logger.getLogger(OrcaPerRequestUtil.class.getName());
   private static final ClientStreamTracer NOOP_CLIENT_STREAM_TRACER = new ClientStreamTracer() {};
   private static final ClientStreamTracer.Factory NOOP_CLIENT_STREAM_TRACER_FACTORY =
       new ClientStreamTracer.Factory() {
@@ -240,11 +243,21 @@ public abstract class OrcaPerRequestUtil {
 
               @Override
               public void inboundTrailers(Metadata trailers) {
-                OrcaLoadReport report = trailers.get(ORCA_ENDPOINT_LOAD_METRICS_KEY);
-                if (report != null) {
-                  currBroker.onReport(report);
+                try {
+                  OrcaLoadReport report;
+                  try {
+                    report = trailers.get(ORCA_ENDPOINT_LOAD_METRICS_KEY);
+                  } catch (IllegalArgumentException e) {
+                    logger.log(
+                        Level.FINE, "Failed to parse ORCA load report from trailers", e);
+                    return;
+                  }
+                  if (report != null) {
+                    currBroker.onReport(report);
+                  }
+                } finally {
+                  delegate().inboundTrailers(trailers);
                 }
-                delegate().inboundTrailers(trailers);
               }
             };
       }

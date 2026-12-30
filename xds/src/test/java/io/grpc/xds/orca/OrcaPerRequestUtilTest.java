@@ -197,4 +197,33 @@ public class OrcaPerRequestUtilTest {
     verifyNoInteractions(childFactory);
     verifyNoInteractions(orcaListener2);
   }
+
+  /**
+   * Tests that a malformed ORCA report in the trailer is dropped without invoking the listener,
+   * and the trailer is still forwarded to the delegate tracer.
+   */
+  @Test
+  public void malformedReportInTrailerIsIgnored() {
+    ClientStreamTracer.Factory fakeDelegateFactory = mock(ClientStreamTracer.Factory.class);
+    ClientStreamTracer fakeTracer = mock(ClientStreamTracer.class);
+    when(fakeDelegateFactory.newClientStreamTracer(
+            any(ClientStreamTracer.StreamInfo.class), any(Metadata.class)))
+        .thenReturn(fakeTracer);
+    ClientStreamTracer tracer =
+        OrcaPerRequestUtil.getInstance()
+            .newOrcaClientStreamTracerFactory(fakeDelegateFactory, orcaListener1)
+            .newClientStreamTracer(STREAM_INFO, new Metadata());
+
+    Metadata trailer = new Metadata();
+    // A lone 0xFF byte is a truncated varint, which cannot be parsed as an OrcaLoadReport.
+    trailer.put(
+        Metadata.Key.of(
+            OrcaReportingTracerFactory.ORCA_ENDPOINT_LOAD_METRICS_KEY.name(),
+            Metadata.BINARY_BYTE_MARSHALLER),
+        new byte[] {(byte) 0xFF});
+    tracer.inboundTrailers(trailer);
+
+    verifyNoInteractions(orcaListener1);
+    verify(fakeTracer).inboundTrailers(trailer);
+  }
 }
