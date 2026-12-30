@@ -286,18 +286,14 @@ abstract class VirtualHost {
 
         abstract Duration maxBackoff();
 
-        @Nullable
-        abstract Duration perAttemptRecvTimeout();
-
         static RetryPolicy create(
             int maxAttempts, List<Code> retryableStatusCodes, Duration initialBackoff,
-            Duration maxBackoff, @Nullable Duration perAttemptRecvTimeout) {
+            Duration maxBackoff) {
           return new AutoValue_VirtualHost_Route_RouteAction_RetryPolicy(
               maxAttempts,
               ImmutableList.copyOf(retryableStatusCodes),
               initialBackoff,
-              maxBackoff,
-              perAttemptRecvTimeout);
+              maxBackoff);
         }
       }
     }

@@ -298,10 +298,6 @@ final class XdsNameResolver extends NameResolver {
       }
       rawRetryPolicy.put(
           "retryableStatusCodes", Collections.unmodifiableList(codes));
-      if (retryPolicy.perAttemptRecvTimeout() != null) {
-        rawRetryPolicy.put(
-            "perAttemptRecvTimeout", Durations.toString(retryPolicy.perAttemptRecvTimeout()));
-      }
       methodConfig.put("retryPolicy", rawRetryPolicy.buildOrThrow());
     }
     if (timeoutNano != null) {

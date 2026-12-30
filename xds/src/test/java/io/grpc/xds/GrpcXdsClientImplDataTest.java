@@ -751,8 +751,6 @@ public class GrpcXdsClientImplDataTest {
     assertThat(retryPolicy.maxAttempts()).isEqualTo(4);
     assertThat(retryPolicy.initialBackoff()).isEqualTo(Durations.fromMillis(500));
     assertThat(retryPolicy.maxBackoff()).isEqualTo(Durations.fromMillis(600));
-    // Not supporting per_try_timeout yet.
-    assertThat(retryPolicy.perAttemptRecvTimeout()).isEqualTo(null);
     assertThat(retryPolicy.retryableStatusCodes()).containsExactly(
         Code.CANCELLED, Code.DEADLINE_EXCEEDED, Code.INTERNAL, Code.RESOURCE_EXHAUSTED,
         Code.UNAVAILABLE);
