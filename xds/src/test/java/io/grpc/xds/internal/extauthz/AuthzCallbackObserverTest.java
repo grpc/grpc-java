@@ -21,6 +21,7 @@ import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_ALLOWED;
 import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_DENIED;
 import static io.grpc.xds.internal.extauthz.ExtAuthzMetrics.CLIENT_FAILED;
 import static io.grpc.xds.internal.extauthz.ExtAuthzTestHelper.countingChannel;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -32,6 +33,7 @@ import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.google.protobuf.ByteString;
 import io.envoyproxy.envoy.config.core.v3.HeaderValue;
 import io.envoyproxy.envoy.config.core.v3.HeaderValueOption;
 import io.envoyproxy.envoy.service.auth.v3.AuthorizationGrpc;
@@ -72,7 +74,12 @@ import io.grpc.xds.client.ConfiguredChannelCredentials;
 import io.grpc.xds.internal.Matchers;
 import io.grpc.xds.internal.extauthz.ExtAuthzTestHelper.CapturingListener;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
+import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
+import io.grpc.xds.internal.headermutations.HeaderMutationDisallowedException;
 import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
+import io.grpc.xds.internal.headermutations.HeaderMutationRulesConfig;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
@@ -96,6 +103,9 @@ import org.mockito.junit.MockitoRule;
  */
 @RunWith(JUnit4.class)
 public class AuthzCallbackObserverTest {
+
+  private static final Metadata.Key<String> FAILURE_MODE_ALLOWED_KEY =
+      Metadata.Key.of("x-envoy-auth-failure-mode-allowed", Metadata.ASCII_STRING_MARSHALLER);
 
   @Rule
   public final MockitoRule mocks = MockitoJUnit.rule();
@@ -580,6 +590,7 @@ public class AuthzCallbackObserverTest {
 
     assertThat(capturedBackendHeaders).isNull();
     assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
+    verifyNoInteractions(metricRecorder);
   }
 
   @Test
@@ -606,50 +617,35 @@ public class AuthzCallbackObserverTest {
     });
 
     assertThat(capturedBackendHeaders).isNull();
+    verifyNoInteractions(metricRecorder);
   }
 
 
   @Test
-  public void deny_withMalformedHeader_failOpen_doesNotReachBackend() {
-    capturedBackendHeaders = null;
-    capturedBackendMessage = null;
-    doAnswer(invocation -> {
-      StreamObserver<CheckResponse> obs = invocation.getArgument(1);
-      obs.onNext(CheckResponse.newBuilder()
-          .setStatus(com.google.rpc.Status.newBuilder()
-              .setCode(com.google.rpc.Code.PERMISSION_DENIED_VALUE))
-          .setDeniedResponse(DeniedHttpResponse.newBuilder()
-              .setStatus(HttpStatus.newBuilder().setCode(StatusCode.Forbidden))
-              .addHeaders(HeaderValueOption.newBuilder()
-                  .setHeader(HeaderValue.newBuilder().setKey("x-deny-reason")
-                      .setValue("policy\nviolation"))))
-          .build());
-      obs.onCompleted();
-      return null;
-    }).when(authzService).check(any(), any());
-
-    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
-        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
-    Context.CancellableContext authzCtx = Context.current().withCancellation();
-    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
-        createObserver(delayedCall, failOpenConfig(/*headerAdd=*/false), authzCtx);
-
+  public void deny_withMalformedHeader_failOpenWithHeaderAdd_reachesBackendAndRecordsMetrics() {
+    CheckResponse response = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder()
+            .setCode(com.google.rpc.Code.PERMISSION_DENIED_VALUE))
+        .setDeniedResponse(DeniedHttpResponse.newBuilder()
+            .setStatus(HttpStatus.newBuilder().setCode(StatusCode.Forbidden))
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-deny-reason")
+                    .setValue("policy\nviolation"))))
+        .build();
     SimpleRequest request =
         SimpleRequest.newBuilder().setRequestMessage("malformed-header-payload").build();
-    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
-    delayedCall.start(listener, new Metadata());
-    delayedCall.sendMessage(request);
-    delayedCall.halfClose();
-    delayedCall.request(1);
+    Context.CancellableContext authzCtx = Context.current().withCancellation();
 
-    authzCtx.run(() -> {
-      AuthorizationGrpc.newStub(channel)
-          .check(CheckRequest.getDefaultInstance(), observer);
-    });
+    CapturingListener<SimpleResponse> listener =
+        runInProcessCheck(response, failOpenConfig(/*headerAdd=*/true), request, authzCtx);
 
-    assertThat(capturedBackendHeaders).isNull();
-    assertThat(capturedBackendMessage).isNull();
-    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.INTERNAL);
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.OK);
+    assertThat(capturedBackendMessage).isEqualTo(request);
+    assertThat(capturedBackendHeaders.get(FAILURE_MODE_ALLOWED_KEY)).isEqualTo("true");
+    assertThat(authzCtx.isCancelled()).isTrue();
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_ALLOWED);
+    verifyNoMoreInteractions(metricRecorder);
   }
 
   @Test
@@ -815,7 +811,7 @@ public class AuthzCallbackObserverTest {
   }
 
   @Test
-  public void onCompleted_withoutPriorOnNext_failsWithStatusOnErrorAndRecordsMetrics() {
+  public void onCompleted_withoutPriorOnNext_failClosed_failsWithStatusOnErrorAndRecordsMetrics() {
     Context.CancellableContext authzCtx = Context.ROOT.withCancellation();
     AtomicInteger newCallCount = new AtomicInteger();
     Channel nextChannel = countingChannel(channel, newCallCount);
@@ -825,23 +821,24 @@ public class AuthzCallbackObserverTest {
     delayedCall.start(listener, new Metadata());
 
     AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
-        delayedCall, nextChannel, CallOptions.DEFAULT, failOpenConfig(/*headerAdd=*/true),
+        delayedCall, nextChannel, CallOptions.DEFAULT, failClosedConfig(Status.UNAVAILABLE),
         Context.ROOT, authzCtx);
 
     observer.onCompleted();
 
-    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
     assertThat(listener.getCloseStatus().getDescription())
-        .contains("Authz server completed without sending CheckResponse");
+        .isEqualTo("Authz server completed without sending CheckResponse");
     assertThat(authzCtx.isCancelled()).isTrue();
     assertThat(newCallCount.get()).isEqualTo(0);
+    assertThat(capturedBackendHeaders).isNull();
     verifyMetric(CLIENT_FAILED);
     verifyMetric(CLIENT_DENIED);
     verifyNoMoreInteractions(metricRecorder);
   }
 
   @Test
-  public void onCompleted_responseHandlerThrows_failsInternalAndRecordsMetrics() {
+  public void onCompleted_responseHandlerThrows_propagatesAndClosesAuthzContext() {
     CheckResponseHandler throwingHandler = mock(CheckResponseHandler.class);
     RuntimeException boom = new RuntimeException("handler failed");
     when(throwingHandler.handleResponse(any(CheckResponse.class))).thenThrow(boom);
@@ -858,15 +855,13 @@ public class AuthzCallbackObserverTest {
         failOpenConfig(/*headerAdd=*/true), Context.ROOT, authzCtx);
 
     observer.onNext(allowResponse());
-    observer.onCompleted();
 
-    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.INTERNAL);
-    assertThat(listener.getCloseStatus().getCause()).isSameInstanceAs(boom);
+    RuntimeException thrown = assertThrows(RuntimeException.class, observer::onCompleted);
+    assertThat(thrown).isSameInstanceAs(boom);
+    assertThat(listener.getCloseStatus()).isNull();
     assertThat(authzCtx.isCancelled()).isTrue();
     assertThat(newCallCount.get()).isEqualTo(0);
-    verifyMetric(CLIENT_FAILED);
-    verifyMetric(CLIENT_DENIED);
-    verifyNoMoreInteractions(metricRecorder);
+    verifyNoInteractions(metricRecorder);
   }
 
   @Test
@@ -964,6 +959,319 @@ public class AuthzCallbackObserverTest {
     verifyNoMoreInteractions(metricRecorder);
   }
 
+  @Test
+  public void deny_withBareBinKey_failClosed_failsWithoutHangingAndDropsValidTrailers() {
+    CheckResponse response = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder()
+            .setCode(com.google.rpc.Code.PERMISSION_DENIED_VALUE))
+        .setDeniedResponse(DeniedHttpResponse.newBuilder()
+            .setStatus(HttpStatus.newBuilder().setCode(StatusCode.Unauthorized))
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-good-trailer").setValue("drop")))
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("-bin")
+                    .setRawValue(ByteString.copyFromUtf8("YWJj")))))
+        .build();
+    Context.CancellableContext authzCtx = Context.current().withCancellation();
+
+    CapturingListener<SimpleResponse> listener = runInProcessCheck(
+        response, failClosedConfig(Status.UNAVAILABLE), SimpleRequest.getDefaultInstance(),
+        authzCtx);
+
+    assertThat(capturedBackendHeaders).isNull();
+    assertThat(capturedBackendMessage).isNull();
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(listener.getCloseStatus().getDescription()).contains("-bin");
+    assertThat(listener.getCloseStatus().getDescription()).doesNotContain("INTERNAL:");
+    assertThat(listener.getCloseStatus().getCause())
+        .isInstanceOf(HeaderValueParseException.class);
+    assertThat(listener.getCloseTrailers().get(
+        Metadata.Key.of("x-good-trailer", Metadata.ASCII_STRING_MARSHALLER))).isNull();
+    assertThat(authzCtx.isCancelled()).isTrue();
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_DENIED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void ok_withInvalidHeader_failOpenWithHeaderAdd_dropsAllValidMutationsAndReachesBackend() {
+    CheckResponse response = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(0))
+        .setOkResponse(OkHttpResponse.newBuilder()
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-good").setValue("drop-me")))
+            .addResponseHeadersToAdd(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-good-resp").setValue("drop-resp")))
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("bad key").setValue("v"))))
+        .build();
+    SimpleRequest request = SimpleRequest.newBuilder().setRequestMessage("payload").build();
+    Context.CancellableContext authzCtx = Context.current().withCancellation();
+
+    CapturingListener<SimpleResponse> listener =
+        runInProcessCheck(response, failOpenConfig(/*headerAdd=*/true), request, authzCtx);
+
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.OK);
+    assertThat(capturedBackendMessage).isEqualTo(request);
+    assertThat(capturedBackendHeaders.get(
+        Metadata.Key.of("x-good", Metadata.ASCII_STRING_MARSHALLER))).isNull();
+    assertThat(listener.getHeaders().get(
+        Metadata.Key.of("x-good-resp", Metadata.ASCII_STRING_MARSHALLER))).isNull();
+    assertThat(capturedBackendHeaders.get(FAILURE_MODE_ALLOWED_KEY)).isEqualTo("true");
+    assertThat(authzCtx.isCancelled()).isTrue();
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_ALLOWED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void ok_withInvalidHeader_failOpenWithoutHeaderAdd_dropsValidMutationsWithoutHeader() {
+    CheckResponse response = CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(0))
+        .setOkResponse(OkHttpResponse.newBuilder()
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-good").setValue("drop-me")))
+            .addResponseHeadersToAdd(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-good-resp").setValue("drop-resp")))
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("bad key").setValue("v"))))
+        .build();
+    SimpleRequest request = SimpleRequest.newBuilder().setRequestMessage("payload-no-hdr").build();
+    Context.CancellableContext authzCtx = Context.current().withCancellation();
+
+    CapturingListener<SimpleResponse> listener =
+        runInProcessCheck(response, failOpenConfig(/*headerAdd=*/false), request, authzCtx);
+
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.OK);
+    assertThat(capturedBackendMessage).isEqualTo(request);
+    assertThat(capturedBackendHeaders.get(
+        Metadata.Key.of("x-good", Metadata.ASCII_STRING_MARSHALLER))).isNull();
+    assertThat(listener.getHeaders().get(
+        Metadata.Key.of("x-good-resp", Metadata.ASCII_STRING_MARSHALLER))).isNull();
+    assertThat(capturedBackendHeaders.get(FAILURE_MODE_ALLOWED_KEY)).isNull();
+    assertThat(authzCtx.isCancelled()).isTrue();
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_ALLOWED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void ok_withDisallowIsErrorRuleViolation_failClosed_preservesCleanDescription() {
+    HeaderMutationRulesConfig strictRules = HeaderMutationRulesConfig.builder()
+        .disallowAll(true)
+        .disallowIsError(true)
+        .build();
+    CheckResponseHandler strictHandler =
+        new CheckResponseHandler(new HeaderMutationFilter(Optional.of(strictRules)));
+
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    Context.CancellableContext authzCtx = Context.ROOT.withCancellation();
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
+        delayedCall, nextChannel, CallOptions.DEFAULT, strictHandler,
+        failClosedConfig(Status.UNAVAILABLE), Context.ROOT, authzCtx);
+
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    delayedCall.start(listener, new Metadata());
+
+    observer.onNext(CheckResponse.newBuilder()
+        .setStatus(com.google.rpc.Status.newBuilder().setCode(0))
+        .setOkResponse(OkHttpResponse.newBuilder()
+            .addHeaders(HeaderValueOption.newBuilder()
+                .setHeader(HeaderValue.newBuilder().setKey("x-blocked").setValue("v"))))
+        .build());
+    observer.onCompleted();
+
+    assertThat(newCallCount.get()).isEqualTo(0);
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(listener.getCloseStatus().getDescription()).contains("x-blocked");
+    assertThat(listener.getCloseStatus().getDescription()).doesNotContain("INTERNAL:");
+    assertThat(listener.getCloseStatus().getCause())
+        .isInstanceOf(HeaderMutationDisallowedException.class);
+    assertThat(authzCtx.isCancelled()).isTrue();
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_DENIED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void directOnCompleted_withoutOnNext_failOpenWithHeaderAdd_forwardsUnderDataPlaneCtx() {
+    Context.Key<String> key = Context.key("dp-key");
+    Context dataPlaneCtx = Context.ROOT.withValue(key, "data-plane");
+    Context.CancellableContext authzCtx = dataPlaneCtx.withCancellation();
+    AtomicReference<Context> observedContext = new AtomicReference<>();
+    Channel contextCapturingNext = ClientInterceptors.intercept(
+        channel, new ClientInterceptor() {
+          @Override
+          public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(
+              MethodDescriptor<ReqT, RespT> method, CallOptions opts, Channel next) {
+            observedContext.set(Context.current());
+            return next.newCall(method, opts);
+          }
+        });
+
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
+        delayedCall, contextCapturingNext, CallOptions.DEFAULT, failOpenConfig(/*headerAdd=*/true),
+        dataPlaneCtx, authzCtx);
+
+    SimpleRequest request = SimpleRequest.newBuilder().setRequestMessage("empty-ok").build();
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    delayedCall.start(listener, new Metadata());
+    delayedCall.sendMessage(request);
+    delayedCall.halfClose();
+    delayedCall.request(1);
+
+    // Directly invokes onCompleted() with pendingResponse == null (matching
+    // ClientCalls.StreamObserverToCallListenerAdapter.onClose on an OK stream with 0 messages).
+    authzCtx.run(observer::onCompleted);
+
+    assertThat(observedContext.get()).isSameInstanceAs(dataPlaneCtx);
+    assertThat(dataPlaneCtx.isCancelled()).isFalse();
+    assertThat(authzCtx.isCancelled()).isTrue();
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.OK);
+    assertThat(capturedBackendMessage).isEqualTo(request);
+    assertThat(capturedBackendHeaders.get(FAILURE_MODE_ALLOWED_KEY)).isEqualTo("true");
+    verifyMetric(CLIENT_FAILED);
+    verifyMetric(CLIENT_ALLOWED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void onCompleted_afterDataPlaneCancelled_withoutOnNext_abortsWithoutMetrics() {
+    Context.CancellableContext dataPlaneCtx = Context.ROOT.withCancellation();
+    Context.CancellableContext authzCtx = dataPlaneCtx.withCancellation();
+    AtomicInteger newCallCount = new AtomicInteger();
+    Channel nextChannel = countingChannel(channel, newCallCount);
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    delayedCall.start(listener, new Metadata());
+
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = createObserver(
+        delayedCall, nextChannel, CallOptions.DEFAULT, failOpenConfig(/*headerAdd=*/true),
+        dataPlaneCtx, authzCtx);
+
+    dataPlaneCtx.cancel(null);
+    observer.onCompleted();
+
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.CANCELLED);
+    assertThat(authzCtx.isCancelled()).isTrue();
+    assertThat(newCallCount.get()).isEqualTo(0);
+    verifyNoInteractions(metricRecorder);
+  }
+
+  @Test
+  public void allow_recordsMetricsBeforeExecutingDrain() {
+    List<String> events = new ArrayList<>();
+    Executor recordingExecutor = task -> {
+      events.add("drain");
+      task.run();
+    };
+    MetricRecorder recordingRecorder = new MetricRecorder() {
+      @Override
+      public void addLongCounter(
+          LongCounterMetricInstrument metricInstrument,
+          long value,
+          List<String> requiredLabelValues,
+          List<String> optionalLabelValues) {
+        events.add("metric:" + metricInstrument.getName());
+      }
+    };
+
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    Context.CancellableContext authzCtx = Context.ROOT.withCancellation();
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = new AuthzCallbackObserver<>(
+        delayedCall, channel, SimpleServiceGrpc.getUnaryRpcMethod(), CallOptions.DEFAULT,
+        recordingExecutor, responseHandler, failClosedConfig(), Context.ROOT, authzCtx,
+        recordingRecorder, "test-target");
+
+    CapturingListener<SimpleResponse> listener =
+        new CapturingListener<>(() -> events.add("onClose"));
+    delayedCall.start(listener, new Metadata());
+    delayedCall.sendMessage(SimpleRequest.getDefaultInstance());
+    delayedCall.halfClose();
+    delayedCall.request(1);
+
+    observer.onNext(allowResponse());
+    observer.onCompleted();
+
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.OK);
+    assertThat(events)
+        .containsExactly("metric:" + CLIENT_ALLOWED.getName(), "drain", "onClose")
+        .inOrder();
+    assertThat(authzCtx.isCancelled()).isTrue();
+  }
+
+  @Test
+  public void allow_metricRecorderThrows_stillDrainsCallAndClosesAuthzContext() {
+    RuntimeException boom = new RuntimeException("metric sink failed");
+    MetricRecorder throwingRecorder = new MetricRecorder() {
+      @Override
+      public void addLongCounter(
+          LongCounterMetricInstrument metricInstrument,
+          long value,
+          List<String> requiredLabelValues,
+          List<String> optionalLabelValues) {
+        throw boom;
+      }
+    };
+
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    Context.CancellableContext authzCtx = Context.ROOT.withCancellation();
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer = new AuthzCallbackObserver<>(
+        delayedCall, channel, SimpleServiceGrpc.getUnaryRpcMethod(), CallOptions.DEFAULT,
+        MoreExecutors.directExecutor(), responseHandler, failClosedConfig(), Context.ROOT,
+        authzCtx, throwingRecorder, "test-target");
+
+    SimpleRequest request = SimpleRequest.newBuilder().setRequestMessage("sink-throw").build();
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    delayedCall.start(listener, new Metadata());
+    delayedCall.sendMessage(request);
+    delayedCall.halfClose();
+    delayedCall.request(1);
+
+    observer.onNext(allowResponse());
+
+    RuntimeException thrown = assertThrows(RuntimeException.class, observer::onCompleted);
+    assertThat(thrown).isSameInstanceAs(boom);
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.OK);
+    assertThat(capturedBackendMessage).isEqualTo(request);
+    assertThat(authzCtx.isCancelled()).isTrue();
+  }
+
+  private CapturingListener<SimpleResponse> runInProcessCheck(
+      CheckResponse response,
+      ExtAuthzConfig config,
+      SimpleRequest request,
+      Context.CancellableContext authzCtx) {
+    doAnswer(invocation -> {
+      StreamObserver<CheckResponse> obs = invocation.getArgument(1);
+      obs.onNext(response);
+      obs.onCompleted();
+      return null;
+    }).when(authzService).check(any(), any());
+
+    TestDelayedCall<SimpleRequest, SimpleResponse> delayedCall =
+        new TestDelayedCall<>(MoreExecutors.directExecutor(), scheduler, null);
+    AuthzCallbackObserver<SimpleRequest, SimpleResponse> observer =
+        createObserver(delayedCall, config, authzCtx);
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    delayedCall.start(listener, new Metadata());
+    delayedCall.sendMessage(request);
+    delayedCall.halfClose();
+    delayedCall.request(1);
+
+    authzCtx.run(() -> AuthorizationGrpc.newStub(channel)
+        .check(CheckRequest.getDefaultInstance(), observer));
+    return listener;
+  }
+
   private Channel throwingChannel(
       RuntimeException boom, AtomicReference<Context> observedContext) {
     return ClientInterceptors.intercept(channel, new ClientInterceptor() {
@@ -1040,31 +1348,19 @@ public class AuthzCallbackObserverTest {
   }
 
   private static ExtAuthzConfig failClosedConfig() {
-    GrpcServiceConfig.GoogleGrpcConfig googleGrpc =
-        GrpcServiceConfig.GoogleGrpcConfig.builder()
-            .target("test-cluster")
-            .configuredChannelCredentials(
-                ConfiguredChannelCredentials.create(
-                    mock(ChannelCredentials.class),
-                    mock(ConfiguredChannelCredentials.ChannelCredsConfig.class)))
-            .build();
-    GrpcServiceConfig grpcServiceConfig =
-        GrpcServiceConfig.builder()
-            .googleGrpc(googleGrpc)
-            .initialMetadata(ImmutableList.of())
-            .build();
-    return ExtAuthzConfig.builder()
-        .grpcService(grpcServiceConfig)
-        .failureModeAllow(false)
-        .failureModeAllowHeaderAdd(false)
-        .includePeerCertificate(false)
-        .denyAtDisable(false)
-        .filterEnabled(Matchers.FractionMatcher.create(100, 100))
-        .statusOnError(Status.PERMISSION_DENIED)
-        .build();
+    return failClosedConfig(Status.PERMISSION_DENIED);
+  }
+
+  private static ExtAuthzConfig failClosedConfig(Status statusOnError) {
+    return buildConfig(/*failureModeAllow=*/false, /*headerAdd=*/false, statusOnError);
   }
 
   private static ExtAuthzConfig failOpenConfig(boolean headerAdd) {
+    return buildConfig(/*failureModeAllow=*/true, headerAdd, Status.PERMISSION_DENIED);
+  }
+
+  private static ExtAuthzConfig buildConfig(
+      boolean failureModeAllow, boolean headerAdd, Status statusOnError) {
     GrpcServiceConfig.GoogleGrpcConfig googleGrpc =
         GrpcServiceConfig.GoogleGrpcConfig.builder()
             .target("test-cluster")
@@ -1080,12 +1376,12 @@ public class AuthzCallbackObserverTest {
             .build();
     return ExtAuthzConfig.builder()
         .grpcService(grpcServiceConfig)
-        .failureModeAllow(true)
+        .failureModeAllow(failureModeAllow)
         .failureModeAllowHeaderAdd(headerAdd)
         .includePeerCertificate(false)
         .denyAtDisable(false)
         .filterEnabled(Matchers.FractionMatcher.create(100, 100))
-        .statusOnError(Status.PERMISSION_DENIED)
+        .statusOnError(statusOnError)
         .build();
   }
 }

@@ -17,6 +17,7 @@
 package io.grpc.xds.internal.extauthz;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import io.grpc.Status;
@@ -37,6 +38,8 @@ public class AuthzResponseTest {
     assertThat(response.decision()).isEqualTo(Decision.ALLOW);
     assertThat(response.requestHeaderMutations()).isEqualTo(requestMutations);
     assertThat(response.status()).isEmpty();
+    assertThat(response.errorDescription()).isEmpty();
+    assertThat(response.errorCause()).isEmpty();
     assertThat(response.responseHeaderMutations().headers()).isEmpty();
   }
 
@@ -70,6 +73,8 @@ public class AuthzResponseTest {
     AuthzResponse response = AuthzResponse.deny(status).build();
     assertThat(response.decision()).isEqualTo(Decision.DENY);
     assertThat(response.status()).hasValue(status);
+    assertThat(response.errorDescription()).isEmpty();
+    assertThat(response.errorCause()).isEmpty();
     assertThat(response.requestHeaderMutations().headers()).isEmpty();
     assertThat(response.responseHeaderMutations().headers()).isEmpty();
   }
@@ -95,5 +100,32 @@ public class AuthzResponseTest {
     AuthzResponse responseWithDirectMutations =
         AuthzResponse.deny(status, responseMutations).build();
     assertThat(responseWithDirectMutations).isEqualTo(response);
+  }
+
+  @Test
+  public void testError() {
+    Throwable cause = new IllegalArgumentException("bad header");
+    AuthzResponse response = AuthzResponse.error("invalid header", cause);
+    assertThat(response.decision()).isEqualTo(Decision.ERROR);
+    assertThat(response.status()).isEmpty();
+    assertThat(response.errorDescription()).hasValue("invalid header");
+    assertThat(response.errorCause()).hasValue(cause);
+    assertThat(response.requestHeaderMutations()).isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+    assertThat(response.responseHeaderMutations()).isEqualTo(HeaderMutations.EMPTY_MUTATIONS);
+  }
+
+  @Test
+  public void testError_nullDescriptionAllowed() {
+    Throwable cause = new IllegalArgumentException();
+    AuthzResponse response = AuthzResponse.error(null, cause);
+    assertThat(response.decision()).isEqualTo(Decision.ERROR);
+    assertThat(response.status()).isEmpty();
+    assertThat(response.errorDescription()).isEmpty();
+    assertThat(response.errorCause()).hasValue(cause);
+  }
+
+  @Test
+  public void testError_nullCauseThrows() {
+    assertThrows(NullPointerException.class, () -> AuthzResponse.error("invalid header", null));
   }
 }
