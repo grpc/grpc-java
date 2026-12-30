@@ -32,6 +32,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
@@ -84,6 +85,8 @@ import io.netty.handler.codec.http2.DefaultHttp2FrameWriter;
 import io.netty.handler.codec.http2.DefaultHttp2Headers;
 import io.netty.handler.codec.http2.Http2CodecUtil;
 import io.netty.handler.codec.http2.Http2Error;
+import io.netty.handler.codec.http2.Http2Exception;
+import io.netty.handler.codec.http2.Http2Exception.StreamException;
 import io.netty.handler.codec.http2.Http2Headers;
 import io.netty.handler.codec.http2.Http2LocalFlowController;
 import io.netty.handler.codec.http2.Http2Settings;
@@ -98,6 +101,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -348,6 +356,44 @@ public class NettyServerHandlerTest extends NettyHandlerTestBase<NettyServerHand
     verify(streamListener).closed(captor.capture());
     assertEquals(e, captor.getValue().asException().getCause());
     assertEquals(Code.UNKNOWN, captor.getValue().getCode());
+  }
+
+  @Test
+  public void streamClosedErrorShouldLogAtFineEvenWithKnownStream() throws Exception {
+    manualSetUp();
+    createStream();
+
+    final AtomicReference<LogRecord> logRef = new AtomicReference<>();
+    Handler logHandler = new Handler() {
+      @Override
+      public void publish(LogRecord record) {
+        logRef.set(record);
+      }
+
+      @Override
+      public void flush() {}
+
+      @Override
+      public void close() throws SecurityException {}
+    };
+    Logger logger = Logger.getLogger(NettyServerHandler.class.getName());
+    Level originalLevel = logger.getLevel();
+    try {
+      logger.setLevel(Level.FINE);
+      logger.addHandler(logHandler);
+
+      // Simulate a late write/frame failure for a stream we still have bookkeeping for (e.g. one
+      // that was just forcefully reset), which should not be logged as a warning.
+      StreamException http2Ex = (StreamException) Http2Exception.streamError(
+          STREAM_ID, Http2Error.STREAM_CLOSED, "Stream closed before write could take place");
+      handler().onStreamError(ctx(), /* outbound= */ true, http2Ex, http2Ex);
+
+      assertNotNull(logRef.get());
+      assertEquals(Level.FINE, logRef.get().getLevel());
+    } finally {
+      logger.removeHandler(logHandler);
+      logger.setLevel(originalLevel);
+    }
   }
 
   @Test
