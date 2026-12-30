@@ -17,6 +17,8 @@
 package io.grpc.xds.internal.extauthz;
 
 import io.grpc.Attributes;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
 import io.grpc.ClientCall;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
@@ -26,6 +28,9 @@ import io.grpc.Status;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 
 /**
@@ -39,6 +44,26 @@ import javax.annotation.Nullable;
 final class ExtAuthzTestHelper {
 
   private ExtAuthzTestHelper() {}
+
+  /**
+   * Returns a forwarding {@link Channel} that increments {@code newCallCount} on each
+   * {@link Channel#newCall} invocation.
+   */
+  static Channel countingChannel(Channel delegate, AtomicInteger newCallCount) {
+    return new Channel() {
+      @Override
+      public <ReqT, RespT> ClientCall<ReqT, RespT> newCall(
+          MethodDescriptor<ReqT, RespT> methodDescriptor, CallOptions opts) {
+        newCallCount.incrementAndGet();
+        return delegate.newCall(methodDescriptor, opts);
+      }
+
+      @Override
+      public String authority() {
+        return delegate.authority();
+      }
+    };
+  }
 
   /**
    * A capturing fake that records {@link #start} arguments and {@link #sendMessage} calls.
@@ -94,11 +119,26 @@ final class ExtAuthzTestHelper {
    */
   static final class CapturingListener<T>
       extends NoopClientCall.NoopClientCallListener<T> {
+    private final CountDownLatch closed = new CountDownLatch(1);
+    @Nullable private final Runnable onCloseHook;
+    @Nullable private Throwable onCloseHookFailure;
     @Nullable private Metadata headers;
     private final List<T> messages = new ArrayList<>();
     private boolean onReadyCalled;
     @Nullable private Status closeStatus;
     @Nullable private Metadata closeTrailers;
+
+    CapturingListener() {
+      this(null);
+    }
+
+    /**
+     * Creates a listener that runs {@code onCloseHook} inside {@link #onClose} after capturing
+     * close status and trailers and before releasing {@link #awaitClose}.
+     */
+    CapturingListener(@Nullable Runnable onCloseHook) {
+      this.onCloseHook = onCloseHook;
+    }
 
     @Override
     public void onHeaders(Metadata headers) {
@@ -119,6 +159,37 @@ final class ExtAuthzTestHelper {
     public void onClose(Status status, Metadata trailers) {
       this.closeStatus = status;
       this.closeTrailers = trailers;
+      try {
+        if (onCloseHook != null) {
+          onCloseHook.run();
+        }
+      } catch (Throwable t) {
+        this.onCloseHookFailure = t;
+        throw t;
+      } finally {
+        closed.countDown();
+      }
+    }
+
+    /**
+     * Waits for {@link #onClose} to be invoked. When this returns {@code true}, all writes made
+     * during listener callbacks (headers, messages, ready flag, close status/trailers, and any
+     * {@code onCloseHook}) happen-before subsequent getter calls on the waiting thread. If
+     * {@code onCloseHook} threw, rethrows it wrapped in an {@link AssertionError}.
+     *
+     * @param timeout the maximum time to wait
+     * @param unit the time unit of the {@code timeout} argument
+     * @return {@code true} if {@link #onClose} ran before the timeout elapsed
+     * @throws InterruptedException if interrupted while waiting
+     */
+    boolean awaitClose(long timeout, TimeUnit unit) throws InterruptedException {
+      if (!closed.await(timeout, unit)) {
+        return false;
+      }
+      if (onCloseHookFailure != null) {
+        throw new AssertionError("onCloseHook failed", onCloseHookFailure);
+      }
+      return true;
     }
 
     /** Returns the headers received via {@link #onHeaders}, or null if not yet called. */
