@@ -28213,6 +28213,148 @@ public class ExternalProcessorClientInterceptorTest {
   }
 
   @Test
+  public void givenStreamCompleted_whenLateResponseBodyReceived_thenIgnoredAndSideStreamCancelled()
+      throws Exception {
+    String uniqueExtProcServerName = InProcessServerBuilder.generateName();
+    final CountDownLatch lateResponseSentLatch = new CountDownLatch(1);
+    final CountDownLatch sidecarCancelledLatch = new CountDownLatch(1);
+
+    ExternalProcessorGrpc.ExternalProcessorImplBase extProcImpl =
+        new ExternalProcessorGrpc.ExternalProcessorImplBase() {
+          @Override
+          public StreamObserver<ProcessingRequest> process(
+              final StreamObserver<ProcessingResponse> responseObserver) {
+            ServerCallStreamObserver<ProcessingResponse> serverCallObserver =
+                (ServerCallStreamObserver<ProcessingResponse>) responseObserver;
+            serverCallObserver.request(100);
+            // The client half-closes the ext_proc stream once it completes, so a later cancel is
+            // only visible through the cancel handler, not the request observer's onError().
+            serverCallObserver.setOnCancelHandler(sidecarCancelledLatch::countDown);
+            return new StreamObserver<ProcessingRequest>() {
+              @Override
+              public void onNext(ProcessingRequest request) {
+                if (request.hasRequestHeaders()) {
+                  responseObserver.onNext(ProcessingResponse.newBuilder()
+                      .setRequestHeaders(HeadersResponse.newBuilder().build())
+                      .build());
+                } else if (request.hasResponseHeaders()) {
+                  responseObserver.onNext(ProcessingResponse.newBuilder()
+                      .setResponseHeaders(HeadersResponse.newBuilder().build())
+                      .build());
+                } else if (request.hasResponseBody()) {
+                  responseObserver.onNext(responseBodyResponse("mutated"));
+                } else if (request.hasResponseTrailers()) {
+                  responseObserver.onNext(ProcessingResponse.newBuilder()
+                      .setResponseTrailers(TrailersResponse.newBuilder().build())
+                      .build());
+                  // Misbehave: send another response_body after the trailers response, i.e.
+                  // after the call and the ext_proc stream have completed.
+                  responseObserver.onNext(responseBodyResponse("late"));
+                  lateResponseSentLatch.countDown();
+                }
+              }
+
+              @Override
+              public void onError(Throwable t) {}
+
+              @Override
+              public void onCompleted() {}
+            };
+          }
+        };
+
+    grpcCleanup.register(InProcessServerBuilder.forName(uniqueExtProcServerName)
+        .addService(extProcImpl)
+        .directExecutor()
+        .build().start());
+
+    ExternalProcessor proto = createBaseProto(uniqueExtProcServerName)
+        .setProcessingMode(ProcessingMode.newBuilder()
+            .setRequestHeaderMode(ProcessingMode.HeaderSendMode.SEND)
+            .setResponseHeaderMode(ProcessingMode.HeaderSendMode.SEND)
+            .setResponseBodyMode(ProcessingMode.BodySendMode.GRPC)
+            .setResponseTrailerMode(ProcessingMode.HeaderSendMode.SEND)
+            .build())
+        .build();
+    ConfigOrError<ExternalProcessorFilterConfig> configOrError =
+        provider.parseFilterConfig(Any.pack(proto), filterContext);
+    assertThat(configOrError.errorDetail).isNull();
+    ExternalProcessorFilterConfig filterConfig = configOrError.config;
+
+    CachedChannelManager channelManager = new CachedChannelManager(config -> {
+      return grpcCleanup.register(InProcessChannelBuilder.forName(uniqueExtProcServerName)
+          .directExecutor()
+          .build());
+    });
+    ExternalProcessorClientInterceptor interceptor = new ExternalProcessorClientInterceptor(
+        filterConfig, channelManager, scheduler, FAKE_CONTEXT);
+
+    dataPlaneServiceRegistry.addService(ServerServiceDefinition.builder("test.TestService")
+        .addMethod(METHOD_SAY_HELLO, ServerCalls.asyncUnaryCall((request, responseObserver) -> {
+          responseObserver.onNext("original");
+          responseObserver.onCompleted();
+        })).build());
+
+    ManagedChannel dataPlaneChannel = grpcCleanup.register(
+        InProcessChannelBuilder.forName(dataPlaneServerName)
+            .directExecutor()
+            .build());
+
+    final List<String> events = Collections.synchronizedList(new ArrayList<>());
+    final CountDownLatch appCloseLatch = new CountDownLatch(1);
+    final AtomicReference<Status> appStatus = new AtomicReference<>();
+    ClientCall<String, String> proxyCall = interceptCall(
+        interceptor,
+        METHOD_SAY_HELLO,
+        DEFAULT_CALL_OPTIONS.withExecutor(MoreExecutors.directExecutor()),
+        dataPlaneChannel);
+
+    proxyCall.start(new ClientCall.Listener<String>() {
+      @Override
+      public void onMessage(String message) {
+        events.add("onMessage:" + message);
+      }
+
+      @Override
+      public void onClose(Status status, Metadata trailers) {
+        events.add("onClose");
+        appStatus.set(status);
+        appCloseLatch.countDown();
+      }
+    }, new Metadata());
+
+    // Leave spare request() credit so that a late response_body could be delivered if it were
+    // not ignored.
+    proxyCall.request(5);
+    proxyCall.sendMessage("test");
+    proxyCall.halfClose();
+
+    assertThat(lateResponseSentLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(appCloseLatch.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(appStatus.get().getCode()).isEqualTo(Status.Code.OK);
+    // The late response_body is never delivered, in particular not after onClose().
+    assertThat(events).containsExactly("onMessage:mutated", "onClose").inOrder();
+    // The ext_proc server's stream is cancelled because of its late response.
+    assertThat(sidecarCancelledLatch.await(5, TimeUnit.SECONDS)).isTrue();
+
+    channelManager.close();
+  }
+
+  private static ProcessingResponse responseBodyResponse(String body) {
+    return ProcessingResponse.newBuilder()
+        .setResponseBody(BodyResponse.newBuilder()
+            .setResponse(CommonResponse.newBuilder()
+                .setBodyMutation(BodyMutation.newBuilder()
+                    .setStreamedResponse(StreamedBodyResponse.newBuilder()
+                        .setBody(ByteString.copyFromUtf8(body))
+                        .build())
+                    .build())
+                .build())
+            .build())
+        .build();
+  }
+
+  @Test
   public void givenTrailersOnlyResponse_whenResponseTrailersReceived_thenIgnored()
       throws Exception {
     String uniqueExtProcServerName = InProcessServerBuilder.generateName();

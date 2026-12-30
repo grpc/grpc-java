@@ -319,6 +319,11 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     @Nullable private volatile ClientCallStreamObserver<ProcessingRequest>
         extProcClientCallRequestObserver;
+    // The ext_proc request stream, retained after extProcClientCallRequestObserver is cleared so
+    // that a misbehaving ext_proc server sending responses after the stream completed can be
+    // cancelled.
+    @Nullable private volatile ClientCallStreamObserver<ProcessingRequest> extProcRequestStream;
+    private final AtomicBoolean extProcCancelledForLateResponse = new AtomicBoolean(false);
     @GuardedBy("streamLock")
     private final Queue<ReqT> pendingDrainingMessages =
         new ConcurrentLinkedQueue<>();
@@ -503,6 +508,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         public void beforeStart(ClientCallStreamObserver<ProcessingRequest> requestStream) {
           synchronized (streamLock) {
             extProcClientCallRequestObserver = requestStream;
+            extProcRequestStream = requestStream;
           }
           requestStream.setOnReadyHandler(DataPlaneClientCall.this::onExtProcStreamReady);
         }
@@ -511,6 +517,20 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
         public void onNext(ProcessingResponse response) {
           try {
             if (config.getObservabilityMode()) {
+              return;
+            }
+
+            if (extProcStreamState.get().isCompleted()
+                || dataPlaneCallState.get() == DataPlaneCallState.CLOSED) {
+              // The ext_proc stream has completed (e.g. after response_trailers) or the data plane
+              // call has been closed, so no further responses are expected. Never act on them
+              // (e.g. a late response_body must not reach the application after onClose()). If
+              // the response carries an event response, also fail the side stream so the
+              // misbehaving ext_proc server notices; a frame without one (e.g. a window update
+              // racing with the stream completing) is simply dropped.
+              if (response.getResponseCase() != ProcessingResponse.ResponseCase.RESPONSE_NOT_SET) {
+                cancelExtProcStreamForLateResponse();
+              }
               return;
             }
 
@@ -630,9 +650,9 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                     .asRuntimeException());
                 return;
               }
-              // No duplicate/after-end-of-stream check is needed: a response_trailers response
-              // completes the call and the external processor stream (see checkEndOfStream), after
-              // which any further protocol error would be a no-op.
+              // No duplicate/after-end-of-stream check is needed here: a response_trailers
+              // response completes the call and the external processor stream (see
+              // checkEndOfStream), and onNext() ignores any later response.
             } else if (response.hasRequestBody()) {
               if (currentProcessingMode.getRequestBodyMode()
                   != ProcessingMode.BodySendMode.GRPC) {
@@ -1014,6 +1034,30 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
             && pendingRequests.get() > 0) {
           super.request(1);
           pendingRequests.decrementAndGet();
+        }
+      }
+    }
+
+    /**
+     * Cancels the ext_proc stream (once) after the server sent a response when none was expected,
+     * since the ext_proc stream had already completed or the data plane call had been closed.
+     * Cancelling is allowed even after the stream was half-closed by {@link #closeExtProcStream}.
+     */
+    private void cancelExtProcStreamForLateResponse() {
+      if (!extProcCancelledForLateResponse.compareAndSet(false, true)) {
+        return;
+      }
+      synchronized (streamLock) {
+        ClientCallStreamObserver<ProcessingRequest> stream = extProcRequestStream;
+        if (stream != null) {
+          try {
+            stream.onError(Status.UNAVAILABLE
+                .withDescription("Protocol error: received ProcessingResponse after the external "
+                    + "processing stream completed")
+                .asRuntimeException());
+          } catch (Throwable ignored) {
+            // The stream may already be closed.
+          }
         }
       }
     }
