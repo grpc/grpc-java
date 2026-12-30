@@ -54,4 +54,9 @@ public final class FailingClientCall<ReqT, RespT> extends ClientCall<ReqT, RespT
 
   @Override
   public void sendMessage(ReqT message) {}
+
+  @Override
+  public boolean isReady() {
+    return false;
+  }
 }

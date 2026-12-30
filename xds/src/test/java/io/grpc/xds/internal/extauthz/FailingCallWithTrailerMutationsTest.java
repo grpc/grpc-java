@@ -17,25 +17,19 @@
 package io.grpc.xds.internal.extauthz;
 
 import static com.google.common.truth.Truth.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.verify;
 
 import com.google.common.collect.ImmutableList;
 import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.xds.internal.extauthz.ExtAuthzTestHelper.CapturingListener;
+import io.grpc.xds.internal.grpcservice.HeaderValue;
 import io.grpc.xds.internal.headermutations.HeaderMutations;
 import io.grpc.xds.internal.headermutations.HeaderMutator;
 import io.grpc.xds.internal.headermutations.HeaderValueOption;
 import org.junit.Before;
-import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
-import org.mockito.Mock;
-import org.mockito.junit.MockitoJUnit;
-import org.mockito.junit.MockitoRule;
 
 /**
  * Unit tests for {@link FailingCallWithTrailerMutations}.
@@ -43,28 +37,25 @@ import org.mockito.junit.MockitoRule;
 @RunWith(JUnit4.class)
 public class FailingCallWithTrailerMutationsTest {
 
-  @Rule
-  public final MockitoRule mocks = MockitoJUnit.rule();
+  private static final Metadata.Key<String> TEST_KEY =
+      Metadata.Key.of("test-key", Metadata.ASCII_STRING_MARSHALLER);
 
-  @Mock
-  private HeaderMutator mockHeaderMutator;
-
-  private HeaderMutations responseMutations;
   private Status failStatus;
   private FailingCallWithTrailerMutations<Void, Void> failingCall;
 
   @Before
   public void setUp() {
     HeaderValueOption option = HeaderValueOption.create(
-        io.grpc.xds.internal.grpcservice.HeaderValue.create("test-key", "test-value"),
+        HeaderValue.create("test-key", "test-value"),
         HeaderValueOption.HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD);
-    responseMutations = HeaderMutations.create(ImmutableList.of(option), ImmutableList.of());
+    HeaderMutations responseMutations =
+        HeaderMutations.create(ImmutableList.of(option), ImmutableList.of());
     failStatus = Status.PERMISSION_DENIED.withDescription("authz denied");
 
     failingCall = new FailingCallWithTrailerMutations<>(
         failStatus,
         responseMutations,
-        mockHeaderMutator);
+        HeaderMutator.HEADER_MUTATOR);
   }
 
   @Test
@@ -72,20 +63,17 @@ public class FailingCallWithTrailerMutationsTest {
     Metadata headers = new Metadata();
     CapturingListener<Void> listener = new CapturingListener<>();
 
-    // Trigger start on the failing call
     failingCall.start(listener, headers);
 
-    // 1. Verify that trailers are lazily allocated and mutations are applied to them
-    verify(mockHeaderMutator).applyMutations(eq(responseMutations), any(Metadata.class));
-
-    // 2. Verify that the listener was closed with the correct status
     assertThat(listener.getCloseStatus()).isEqualTo(failStatus);
     assertThat(listener.getCloseTrailers()).isNotNull();
+    assertThat(listener.getCloseTrailers().get(TEST_KEY)).isEqualTo("test-value");
   }
 
   @Test
   public void outboundMethods_areNoOpsAndSafe() {
     // Verify that calling any outbound transport methods does not throw any exceptions
+    assertThat(failingCall.isReady()).isFalse();
     failingCall.sendMessage(null);
     failingCall.request(1);
     failingCall.halfClose();
@@ -98,11 +86,38 @@ public class FailingCallWithTrailerMutationsTest {
     Metadata headers1 = new Metadata();
     failingCall.start(firstListener, headers1);
     assertThat(firstListener.getCloseStatus()).isEqualTo(failStatus);
+    assertThat(firstListener.getCloseTrailers().get(TEST_KEY)).isEqualTo("test-value");
 
     // Call start again with a different listener
     CapturingListener<Void> secondListener = new CapturingListener<>();
     Metadata headers2 = new Metadata();
     failingCall.start(secondListener, headers2);
     assertThat(secondListener.getCloseStatus()).isEqualTo(failStatus);
+    assertThat(secondListener.getCloseTrailers().get(TEST_KEY)).isEqualTo("test-value");
+    assertThat(secondListener.getCloseTrailers())
+        .isNotSameInstanceAs(firstListener.getCloseTrailers());
+  }
+
+  @Test
+  public void start_invalidResponseMutation_failsWithInternalAndCleanTrailers() {
+    HeaderMutations invalidResponseMutations = HeaderMutations.create(
+        ImmutableList.of(
+            HeaderValueOption.create(
+                HeaderValue.create("x-partial", "should-not-leak"),
+                HeaderValueOption.HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD),
+            HeaderValueOption.create(
+                HeaderValue.create("invalid key", "val"),
+                HeaderValueOption.HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD)),
+        ImmutableList.of());
+    FailingCallWithTrailerMutations<Void, Void> call = new FailingCallWithTrailerMutations<>(
+        failStatus, invalidResponseMutations, HeaderMutator.HEADER_MUTATOR);
+    CapturingListener<Void> listener = new CapturingListener<>();
+
+    call.start(listener, new Metadata());
+
+    assertThat(listener.getCloseStatus().getCode()).isEqualTo(Status.Code.INTERNAL);
+    assertThat(listener.getCloseStatus().getDescription()).contains("response header mutations");
+    assertThat(listener.getCloseStatus().getCause()).isInstanceOf(IllegalArgumentException.class);
+    assertThat(listener.getCloseTrailers().keys()).isEmpty();
   }
 }

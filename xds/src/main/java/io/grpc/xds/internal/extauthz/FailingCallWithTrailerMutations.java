@@ -21,9 +21,11 @@ import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.xds.internal.headermutations.HeaderMutations;
 import io.grpc.xds.internal.headermutations.HeaderMutator;
+import javax.annotation.Nullable;
 
 /**
- * A simple failing client call that lazily applies response mutations to trailers during start.
+ * A simple failing client call that lazily applies response mutations to trailers during start,
+ * failing closed with {@link Status#INTERNAL} and empty trailers if mutation unexpectedly throws.
  */
 final class FailingCallWithTrailerMutations<ReqT, RespT> extends ClientCall<ReqT, RespT> {
   private final Status status;
@@ -41,9 +43,17 @@ final class FailingCallWithTrailerMutations<ReqT, RespT> extends ClientCall<ReqT
 
   @Override
   public void start(Listener<RespT> responseListener, Metadata headers) {
-    // Lazily allocate and apply response mutations to trailers copy on start!
     Metadata trailers = new Metadata();
-    headerMutator.applyMutations(responseHeaderMutations, trailers);
+    try {
+      headerMutator.applyMutations(responseHeaderMutations, trailers);
+    } catch (RuntimeException e) {
+      responseListener.onClose(
+          Status.INTERNAL
+              .withDescription("Failed to apply response header mutations")
+              .withCause(e),
+          new Metadata());
+      return;
+    }
     responseListener.onClose(status, trailers);
   }
 
@@ -51,11 +61,16 @@ final class FailingCallWithTrailerMutations<ReqT, RespT> extends ClientCall<ReqT
   public void request(int numMessages) {}
 
   @Override
-  public void cancel(String message, Throwable cause) {}
+  public void cancel(@Nullable String message, @Nullable Throwable cause) {}
 
   @Override
   public void halfClose() {}
 
   @Override
   public void sendMessage(ReqT message) {}
+
+  @Override
+  public boolean isReady() {
+    return false;
+  }
 }
