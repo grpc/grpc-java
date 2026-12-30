@@ -40,7 +40,7 @@ public final class HeaderValueValidationUtils {
    * Validates that the header key is non-empty and within allowed length.
    * Throws {@link IllegalArgumentException} if invalid.
    */
-  public static void validateHeaderKey(String key) {
+  private static void validateHeaderKey(String key) {
     if (key.isEmpty() || key.length() > MAX_HEADER_LENGTH) {
       throw new IllegalArgumentException("Invalid header key: " + key);
     }

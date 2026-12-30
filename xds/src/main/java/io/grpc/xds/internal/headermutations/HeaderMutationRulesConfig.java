@@ -27,6 +27,9 @@ import java.util.Optional;
  */
 @AutoValue
 public abstract class HeaderMutationRulesConfig {
+
+  HeaderMutationRulesConfig() {}
+
   /** Creates a new builder for creating {@link HeaderMutationRulesConfig} instances. */
   public static Builder builder() {
     return new AutoValue_HeaderMutationRulesConfig.Builder().disallowAll(false)
@@ -34,14 +37,16 @@ public abstract class HeaderMutationRulesConfig {
   }
 
   /**
-   * If set, allows any header that matches this regular expression.
+   * If set, acts as an allowlist permitting only headers whose full name matches this regular
+   * expression (unless overridden by {@link #disallowAll()}, {@link #disallowExpression()}, or
+   * reserved/invalid header validation).
    *
    * @see HeaderMutationRules#getAllowExpression()
    */
   public abstract Optional<Pattern> allowExpression();
 
   /**
-   * If set, disallows any header that matches this regular expression.
+   * If set, disallows any header whose full name matches this regular expression.
    *
    * @see HeaderMutationRules#getDisallowExpression()
    */
@@ -55,7 +60,9 @@ public abstract class HeaderMutationRulesConfig {
   public abstract boolean disallowAll();
 
   /**
-   * If true, a disallowed header mutation will result in an error instead of being ignored.
+   * If true, a header mutation disallowed by these rules will result in an error instead of being
+   * ignored. Syntactically invalid or reserved header keys always fail validation regardless of
+   * this flag.
    *
    * @see HeaderMutationRules#getDisallowIsError()
    */
@@ -64,6 +71,9 @@ public abstract class HeaderMutationRulesConfig {
 
   @AutoValue.Builder
   public abstract static class Builder {
+
+    Builder() {}
+
     public abstract Builder allowExpression(Pattern matcher);
 
     public abstract Builder disallowExpression(Pattern matcher);

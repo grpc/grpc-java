@@ -26,6 +26,7 @@ import io.envoyproxy.envoy.config.core.v3.HeaderValueOption;
 import io.envoyproxy.envoy.service.ext_proc.v3.HeaderMutation;
 import io.grpc.Metadata;
 import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
+import io.grpc.xds.internal.headermutations.HeaderMutationDisallowedException;
 import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
 import io.grpc.xds.internal.headermutations.HeaderMutator;
 import java.util.Optional;
@@ -85,6 +86,44 @@ public class ExternalProcessorUtilTest {
         () -> ExternalProcessorUtil.applyHeaderMutations(
             metadata, mutation, allowAllFilter, HeaderMutator.HEADER_MUTATOR));
     assertThat(e).hasMessageThat().contains("x-data-bin");
+    assertThat(metadata.keys()).containsExactly("x-existing");
+    assertThat(metadata.get(existingKey)).isEqualTo("original");
+  }
+
+  @Test
+  public void applyHeaderMutations_unrecognizedAppendAction_throwsHeaderValueParseException() {
+    Metadata metadata = new Metadata();
+    HeaderMutation mutation = HeaderMutation.newBuilder()
+        .addSetHeaders(HeaderValueOption.newBuilder()
+            .setHeader(HeaderValue.newBuilder().setKey("x-custom").setValue("val"))
+            .setAppendActionValue(999))
+        .build();
+
+    HeaderValueParseException e = assertThrows(
+        HeaderValueParseException.class,
+        () -> ExternalProcessorUtil.applyHeaderMutations(
+            metadata, mutation, allowAllFilter, HeaderMutator.HEADER_MUTATOR));
+    assertThat(e).hasMessageThat().contains("x-custom");
+    assertThat(e).hasMessageThat().contains("999");
+  }
+
+  @Test
+  public void applyHeaderMutations_emptyRemoveHeader_throwsAndLeavesMetadataUnmodified() {
+    Metadata metadata = new Metadata();
+    Metadata.Key<String> existingKey =
+        Metadata.Key.of("x-existing", Metadata.ASCII_STRING_MARSHALLER);
+    metadata.put(existingKey, "original");
+    HeaderMutation mutation = HeaderMutation.newBuilder()
+        .addSetHeaders(HeaderValueOption.newBuilder()
+            .setHeader(HeaderValue.newBuilder().setKey("x-good").setValue("should-not-apply")))
+        .addRemoveHeaders("")
+        .build();
+
+    HeaderMutationDisallowedException e = assertThrows(
+        HeaderMutationDisallowedException.class,
+        () -> ExternalProcessorUtil.applyHeaderMutations(
+            metadata, mutation, allowAllFilter, HeaderMutator.HEADER_MUTATOR));
+    assertThat(e.getStatus().getDescription()).contains("Invalid or disallowed header key");
     assertThat(metadata.keys()).containsExactly("x-existing");
     assertThat(metadata.get(existingKey)).isEqualTo("original");
   }

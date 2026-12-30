@@ -275,8 +275,10 @@ public class CheckResponseHandlerTest {
 
     assertThat(authzResponse.decision()).isEqualTo(Decision.DENY);
     assertThat(authzResponse.status().get().getCode()).isEqualTo(Status.INTERNAL.getCode());
-    assertThat(authzResponse.status().get().getDescription())
-        .contains("Unrecognized HeaderAppendAction: UNRECOGNIZED");
+    assertThat(authzResponse.status().get().getDescription()).contains("test-unknown-action");
+    assertThat(authzResponse.status().get().getDescription()).contains("999");
+    assertThat(authzResponse.status().get().getCause())
+        .isInstanceOf(HeaderValueParseException.class);
   }
 
   @Test

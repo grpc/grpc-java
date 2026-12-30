@@ -20,95 +20,79 @@ import com.google.common.collect.ImmutableList;
 import io.grpc.xds.internal.grpcservice.HeaderValueValidationUtils;
 import java.util.Collection;
 import java.util.Optional;
-import java.util.function.Predicate;
+import java.util.function.Function;
 
 /**
  * The HeaderMutationFilter class is responsible for filtering header mutations based on a given set
  * of rules.
  */
 public class HeaderMutationFilter {
-  private final Optional<HeaderMutationRulesConfig> mutationRules;
+  private static final HeaderMutationRulesConfig ALLOW_ALL_RULES =
+      HeaderMutationRulesConfig.builder().build();
 
-
+  private final HeaderMutationRulesConfig mutationRules;
 
   public HeaderMutationFilter(Optional<HeaderMutationRulesConfig> mutationRules) {
-    this.mutationRules = mutationRules;
+    this.mutationRules = mutationRules.orElse(ALLOW_ALL_RULES);
   }
 
   /**
    * Filters the given header mutations based on the configured rules and returns the allowed
    * mutations.
    *
+   * <p>Evaluated sequentially per header entry ({@code headers()}, then {@code headersToRemove()}),
+   * short-circuiting on the first failing entry. For each header key, precedence is: (1) invalid or
+   * reserved keys ({@link HeaderValueValidationUtils#isDisallowed(String)}) unconditionally throw
+   * {@link HeaderMutationDisallowedException} regardless of {@code disallowIsError} or configured
+   * rules; (2) {@code disallowAll}; (3) {@code disallowExpression}; (4) {@code allowExpression} as
+   * an allowlist (non-matching headers are disallowed); (5) otherwise allowed.
+   *
    * @param mutations The header mutations to filter
    * @return The allowed header mutations.
-   * @throws HeaderMutationDisallowedException if a disallowed mutation is encountered and the rules
-   *         specify that this should be an error.
+   * @throws HeaderMutationDisallowedException if an invalid/reserved header key is encountered, or
+   *         if a rule-disallowed mutation is encountered while {@code disallowIsError} is true.
    */
   public HeaderMutations filter(HeaderMutations mutations)
       throws HeaderMutationDisallowedException {
     ImmutableList<HeaderValueOption> allowedHeaders =
-        filterCollection(mutations.headers(), this::isDisallowed, this::isHeaderMutationAllowed);
+        filterCollection(mutations.headers(), option -> option.header().key());
     ImmutableList<String> allowedHeadersToRemove =
-        filterCollection(mutations.headersToRemove(), this::isDisallowed,
-                this::isHeaderMutationAllowed);
+        filterCollection(mutations.headersToRemove(), Function.identity());
     return HeaderMutations.create(allowedHeaders, allowedHeadersToRemove);
   }
 
-  /**
-   * A generic helper to filter a collection based on a predicate.
-   */
-  private <T> ImmutableList<T> filterCollection(Collection<T> items,
-      Predicate<T> isIgnoredPredicate, Predicate<T> isAllowedPredicate)
+  private <T> ImmutableList<T> filterCollection(
+      Collection<T> items, Function<T, String> keyExtractor)
       throws HeaderMutationDisallowedException {
     ImmutableList.Builder<T> allowed = ImmutableList.builder();
     for (T item : items) {
-      boolean isIgnored = isIgnoredPredicate.test(item);
-      boolean isAllowed = isAllowedPredicate.test(item);
-
-      // TODO(sauravzg): The specification is ambiguous regarding whether system headers
-      // should be silently ignored or trigger an error when disallowIsError is enabled.
-      // We default to triggering errors matching Envoy's implementation.
-      // Ref: https://github.com/grpc/proposal/pull/481#discussion_r3124453674
-      if (!isIgnored && isAllowed) {
+      String key = keyExtractor.apply(item);
+      // Invalid or reserved keys are validation errors rather than rule denials, so fail closed
+      // unconditionally regardless of disallowIsError or configured mutation rules.
+      if (HeaderValueValidationUtils.isDisallowed(key)) {
+        throw new HeaderMutationDisallowedException(
+            "Invalid or disallowed header key for mutation: " + key);
+      }
+      if (isHeaderMutationAllowed(key)) {
         allowed.add(item);
-      } else if (disallowIsError()) {
-        throw new HeaderMutationDisallowedException("Header mutation disallowed");
+      } else if (mutationRules.disallowIsError()) {
+        throw new HeaderMutationDisallowedException("Header mutation disallowed: " + key);
       }
     }
     return allowed.build();
   }
 
-  private boolean isDisallowed(String key) {
-    return HeaderValueValidationUtils.isDisallowed(key);
-  }
-
-  private boolean isDisallowed(HeaderValueOption option) {
-    return HeaderValueValidationUtils.isDisallowed(option.header());
-  }
-
-  private boolean isHeaderMutationAllowed(HeaderValueOption option) {
-    return isHeaderMutationAllowed(option.header().key());
-  }
-
   private boolean isHeaderMutationAllowed(String headerName) {
-    return mutationRules.map(rules -> isHeaderMutationAllowed(headerName, rules))
-        .orElse(true);
-  }
-
-  private boolean isHeaderMutationAllowed(String headerName,
-          HeaderMutationRulesConfig rules) {
-    if (rules.disallowExpression().isPresent()
-        && rules.disallowExpression().get().matcher(headerName).matches()) {
+    if (mutationRules.disallowAll()) {
       return false;
     }
-    if (rules.allowExpression().isPresent()
-        && rules.allowExpression().get().matcher(headerName).matches()) {
-      return true;
+    if (mutationRules.disallowExpression().isPresent()
+        && mutationRules.disallowExpression().get().matcher(headerName).matches()) {
+      return false;
     }
-    return !rules.disallowAll();
-  }
-
-  private boolean disallowIsError() {
-    return mutationRules.map(HeaderMutationRulesConfig::disallowIsError).orElse(false);
+    if (mutationRules.allowExpression().isPresent()) {
+      return mutationRules.allowExpression().get().matcher(headerName).matches();
+    }
+    return true;
   }
 }

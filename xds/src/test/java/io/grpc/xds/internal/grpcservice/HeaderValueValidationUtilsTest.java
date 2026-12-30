@@ -113,17 +113,17 @@ public class HeaderValueValidationUtilsTest {
   }
 
   @Test
-  public void validateHeaderKey_boundaries() {
-    HeaderValueValidationUtils.validateHeaderKey("a");
+  public void validateAsciiHeaderValue_keyBoundaries() {
+    HeaderValueValidationUtils.validateAsciiHeaderValue("a", "v");
     String maxKey = new String(new char[HeaderValueValidationUtils.MAX_HEADER_LENGTH])
         .replace('\0', 'a');
-    HeaderValueValidationUtils.validateHeaderKey(maxKey);
+    HeaderValueValidationUtils.validateAsciiHeaderValue(maxKey, "v");
     assertThrows(IllegalArgumentException.class,
-        () -> HeaderValueValidationUtils.validateHeaderKey(""));
+        () -> HeaderValueValidationUtils.validateAsciiHeaderValue("", "v"));
     String overLimitKey = new String(new char[HeaderValueValidationUtils.MAX_HEADER_LENGTH + 1])
         .replace('\0', 'a');
     assertThrows(IllegalArgumentException.class,
-        () -> HeaderValueValidationUtils.validateHeaderKey(overLimitKey));
+        () -> HeaderValueValidationUtils.validateAsciiHeaderValue(overLimitKey, "v"));
   }
 
   @Test
