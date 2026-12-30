@@ -20,11 +20,11 @@ import com.google.common.collect.ImmutableList;
 import io.envoyproxy.envoy.service.auth.v3.CheckResponse;
 import io.envoyproxy.envoy.service.auth.v3.DeniedHttpResponse;
 import io.envoyproxy.envoy.service.auth.v3.OkHttpResponse;
-import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.internal.GrpcUtil;
 import io.grpc.xds.internal.grpcservice.HeaderValue;
-import io.grpc.xds.internal.grpcservice.HeaderValueValidationUtils;
+import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
+import io.grpc.xds.internal.grpcservice.HeaderValueParser;
 import io.grpc.xds.internal.headermutations.HeaderMutationDisallowedException;
 import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
 import io.grpc.xds.internal.headermutations.HeaderMutations;
@@ -52,11 +52,16 @@ public class CheckResponseHandler {
       }
     } catch (HeaderMutationDisallowedException e) {
       return AuthzResponse.deny(e.getStatus()).build();
+    } catch (HeaderValueParseException e) {
+      // TODO: Route header parse failures as Check RPC errors instead of denials so they
+      // record failed_rpcs rather than only denied_rpcs.
+      return AuthzResponse.deny(
+          Status.INTERNAL.withDescription(e.getMessage()).withCause(e)).build();
     }
   }
 
   private AuthzResponse handleOkResponse(final CheckResponse response)
-      throws HeaderMutationDisallowedException {
+      throws HeaderMutationDisallowedException, HeaderValueParseException {
     if (!response.hasOkResponse()) {
       return AuthzResponse.allow(HeaderMutations.EMPTY_MUTATIONS).build();
     }
@@ -68,7 +73,7 @@ public class CheckResponseHandler {
   }
 
   private CheckResponseMutations buildHeaderMutationsFromOkResponse(OkHttpResponse okResponse)
-      throws HeaderMutationDisallowedException {
+      throws HeaderMutationDisallowedException, HeaderValueParseException {
     HeaderMutations requestMutations = HeaderMutations.create(
         convertHeaders(okResponse.getHeadersList()),
         ImmutableList.copyOf(okResponse.getHeadersToRemoveList()));
@@ -81,7 +86,7 @@ public class CheckResponseHandler {
   }
 
   private AuthzResponse handleNotOkResponse(CheckResponse response)
-      throws HeaderMutationDisallowedException {
+      throws HeaderMutationDisallowedException, HeaderValueParseException {
     String baseMsg = "RPC denied by external authorization server";
     String outerMsg = response.getStatus().getMessage();
     String description = outerMsg.isEmpty() ? baseMsg : baseMsg + ": " + outerMsg;
@@ -101,7 +106,8 @@ public class CheckResponseHandler {
   }
 
   private HeaderMutations buildResponseTrailerMutations(
-      DeniedHttpResponse deniedResponse) throws HeaderMutationDisallowedException {
+      DeniedHttpResponse deniedResponse)
+      throws HeaderMutationDisallowedException, HeaderValueParseException {
     return headerMutationFilter.filter(HeaderMutations.create(
         convertHeaders(deniedResponse.getHeadersList()),
         ImmutableList.of()));
@@ -109,22 +115,10 @@ public class CheckResponseHandler {
 
   private ImmutableList<HeaderValueOption> convertHeaders(
       java.util.List<io.envoyproxy.envoy.config.core.v3.HeaderValueOption> headersList)
-      throws HeaderMutationDisallowedException {
+      throws HeaderMutationDisallowedException, HeaderValueParseException {
     ImmutableList.Builder<HeaderValueOption> builder = ImmutableList.builder();
     for (io.envoyproxy.envoy.config.core.v3.HeaderValueOption optionProto : headersList) {
-      io.envoyproxy.envoy.config.core.v3.HeaderValue header = optionProto.getHeader();
-      String key = header.getKey();
-      HeaderValue internalHeader;
-      if (key.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
-        internalHeader = HeaderValue.create(key, header.getRawValue());
-      } else {
-        internalHeader = HeaderValue.create(key, header.getValue());
-      }
-      // TODO(sauravzg): Confirm failing the RPC is correct for gRPC-owned headers.
-      if (HeaderValueValidationUtils.isDisallowed(internalHeader)) {
-        throw new HeaderMutationDisallowedException(
-            "Header mutation disallowed for gRPC-owned key: " + key);
-      }
+      HeaderValue internalHeader = HeaderValueParser.parse(optionProto.getHeader());
       HeaderValueOption.HeaderAppendAction action;
       switch (optionProto.getAppendAction()) {
         case APPEND_IF_EXISTS_OR_ADD:

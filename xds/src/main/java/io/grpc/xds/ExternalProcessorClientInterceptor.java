@@ -74,6 +74,7 @@ import io.grpc.xds.internal.extproc.ExtProcStreamState;
 import io.grpc.xds.internal.extproc.KnownLengthInputStream;
 import io.grpc.xds.internal.grpcservice.CachedChannelManager;
 import io.grpc.xds.internal.grpcservice.HeaderValue;
+import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
 import io.grpc.xds.internal.headermutations.HeaderMutationDisallowedException;
 import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
 import io.grpc.xds.internal.headermutations.HeaderMutationRulesConfig;
@@ -217,18 +218,14 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
       Metadata extraHeaders = new Metadata();
       for (HeaderValue headerValue : filterConfig.getGrpcServiceConfig().initialMetadata()) {
         String key = headerValue.key();
-        if (key.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
-          if (headerValue.rawValue().isPresent()) {
-            Metadata.Key<byte[]> metadataKey =
-                Metadata.Key.of(key, Metadata.BINARY_BYTE_MARSHALLER);
-            extraHeaders.put(metadataKey, headerValue.rawValue().get().toByteArray());
-          }
+        if (headerValue.binaryValue().isPresent()) {
+          Metadata.Key<byte[]> metadataKey =
+              Metadata.Key.of(key, Metadata.BINARY_BYTE_MARSHALLER);
+          extraHeaders.put(metadataKey, headerValue.binaryValue().get().toByteArray());
         } else {
-          if (headerValue.value().isPresent()) {
-            Metadata.Key<String> metadataKey =
-                Metadata.Key.of(key, Metadata.ASCII_STRING_MARSHALLER);
-            extraHeaders.put(metadataKey, headerValue.value().get());
-          }
+          Metadata.Key<String> metadataKey =
+              Metadata.Key.of(key, Metadata.ASCII_STRING_MARSHALLER);
+          extraHeaders.put(metadataKey, headerValue.asciiValue().get());
         }
       }
       extProcStub = extProcStub.withInterceptors(
@@ -1478,7 +1475,7 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
 
     private void handleImmediateResponse(
         ImmediateResponse immediate, DataPlaneListener<RespT> listener)
-        throws HeaderMutationDisallowedException {
+        throws HeaderMutationDisallowedException, HeaderValueParseException {
       Status status = Status.fromCodeValue(immediate.getGrpcStatus().getStatus());
       if (!immediate.getDetails().isEmpty()) {
         status = status.withDescription(immediate.getDetails());

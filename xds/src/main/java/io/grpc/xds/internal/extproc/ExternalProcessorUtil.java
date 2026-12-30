@@ -30,6 +30,8 @@ import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.xds.internal.HeaderForwardingRulesConfig;
 import io.grpc.xds.internal.grpcservice.HeaderValue;
+import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
+import io.grpc.xds.internal.grpcservice.HeaderValueParser;
 import io.grpc.xds.internal.grpcservice.HeaderValueValidationUtils;
 import io.grpc.xds.internal.headermutations.HeaderMutationDisallowedException;
 import io.grpc.xds.internal.headermutations.HeaderMutationFilter;
@@ -270,34 +272,14 @@ public final class ExternalProcessorUtil {
       HeaderMutation mutation,
       HeaderMutationFilter mutationFilter,
       HeaderMutator mutator)
-      throws HeaderMutationDisallowedException {
+      throws HeaderMutationDisallowedException, HeaderValueParseException {
     if (metadata == null) {
       return;
     }
     ImmutableList.Builder<HeaderValueOption> headersToModify = ImmutableList.builder();
     for (io.envoyproxy.envoy.config.core.v3.HeaderValueOption protoOption
         : mutation.getSetHeadersList()) {
-      io.envoyproxy.envoy.config.core.v3.HeaderValue protoHeader = protoOption.getHeader();
-      String key = protoHeader.getKey();
-      HeaderValueValidationUtils.validateHeaderKey(key);
-
-      ByteString rawBytes = protoHeader.getRawValue();
-      if (rawBytes.isEmpty()) {
-        rawBytes = ByteString.copyFromUtf8(protoHeader.getValue());
-      }
-
-      if (rawBytes.size() > HeaderValueValidationUtils.MAX_HEADER_LENGTH) {
-        throw new IllegalArgumentException(
-            "Header value length exceeds maximum allowed length: " + rawBytes.size());
-      }
-
-      HeaderValue headerValue;
-      if (key.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
-        byte[] decodedBytes = BaseEncoding.base64().decode(rawBytes.toStringUtf8());
-        headerValue = HeaderValue.create(key, ByteString.copyFrom(decodedBytes));
-      } else {
-        headerValue = HeaderValue.create(key, rawBytes.toStringUtf8());
-      }
+      HeaderValue headerValue = HeaderValueParser.parse(protoOption.getHeader());
       headersToModify.add(HeaderValueOption.create(
           headerValue,
           HeaderValueOption.HeaderAppendAction.valueOf(protoOption.getAppendAction().name())));

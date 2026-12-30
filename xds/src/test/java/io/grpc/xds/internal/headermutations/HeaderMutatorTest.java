@@ -19,16 +19,11 @@ package io.grpc.xds.internal.headermutations;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.testing.TestLogHandler;
 import com.google.protobuf.ByteString;
 import io.grpc.Metadata;
 import io.grpc.xds.internal.grpcservice.HeaderValue;
 import io.grpc.xds.internal.headermutations.HeaderMutations;
 import io.grpc.xds.internal.headermutations.HeaderValueOption.HeaderAppendAction;
-import java.util.logging.Level;
-import java.util.logging.Logger;
-import org.junit.After;
-import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -56,21 +51,6 @@ public class HeaderMutatorTest {
       Metadata.Key.of("overwrite-if-exists-absent-key", Metadata.ASCII_STRING_MARSHALLER);
 
   private final HeaderMutator headerMutator = HeaderMutator.HEADER_MUTATOR;
-
-  private static final TestLogHandler logHandler = new TestLogHandler();
-  private static final Logger logger = Logger.getLogger(HeaderMutator.class.getName());
-
-  @Before
-  public void setUp() {
-    logHandler.clear();
-    logger.addHandler(logHandler);
-    logger.setLevel(Level.WARNING);
-  }
-
-  @After
-  public void tearDown() {
-    logger.removeHandler(logHandler);
-  }
 
   private static HeaderValueOption header(String key, String value, HeaderAppendAction action) {
     return HeaderValueOption.create(HeaderValue.create(key, value), action);
@@ -277,32 +257,5 @@ public class HeaderMutatorTest {
     headerMutator.applyMutations(mutations, headers);
 
     assertThat(headers.containsKey(BINARY_KEY)).isFalse();
-  }
-
-  @Test
-  public void applyMutations_stringValueWithBinaryKey_ignored() {
-    Metadata headers = new Metadata();
-    HeaderValueOption option = HeaderValueOption.create(HeaderValue.create("some-key-bin", "value"),
-        HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD);
-
-    headerMutator.applyMutations(
-        HeaderMutations.create(ImmutableList.of(option), ImmutableList.of()), headers);
-
-    Metadata.Key<byte[]> key = Metadata.Key.of("some-key-bin", Metadata.BINARY_BYTE_MARSHALLER);
-    assertThat(headers.containsKey(key)).isFalse();
-  }
-
-  @Test
-  public void applyMutations_binaryValueWithAsciiKey_ignored() {
-    Metadata headers = new Metadata();
-    HeaderValueOption option = HeaderValueOption.create(
-        HeaderValue.create("some-key", ByteString.copyFrom(new byte[] {0x61})),
-        HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD);
-
-    headerMutator.applyMutations(
-        HeaderMutations.create(ImmutableList.of(option), ImmutableList.of()), headers);
-
-    Metadata.Key<String> key = Metadata.Key.of("some-key", Metadata.ASCII_STRING_MARSHALLER);
-    assertThat(headers.containsKey(key)).isFalse();
   }
 }

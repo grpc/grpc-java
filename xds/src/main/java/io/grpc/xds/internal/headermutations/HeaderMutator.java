@@ -73,20 +73,12 @@ public class HeaderMutator {
     HeaderValue header = option.header();
     HeaderAppendAction action = option.appendAction();
 
-    if (header.key().endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
-      if (header.rawValue().isPresent()) {
-        Metadata.Key<byte[]> key = Metadata.Key.of(header.key(), Metadata.BINARY_BYTE_MARSHALLER);
-        updateHeader(action, key, header.rawValue().get().toByteArray(), mutableHeaders);
-      } else {
-        logger.fine("Missing binary rawValue for header: " + header.key());
-      }
+    if (header.binaryValue().isPresent()) {
+      Metadata.Key<byte[]> key = Metadata.Key.of(header.key(), Metadata.BINARY_BYTE_MARSHALLER);
+      updateHeader(action, key, header.binaryValue().get().toByteArray(), mutableHeaders);
     } else {
-      if (header.value().isPresent()) {
-        Metadata.Key<String> key = Metadata.Key.of(header.key(), Metadata.ASCII_STRING_MARSHALLER);
-        updateHeader(action, key, header.value().get(), mutableHeaders);
-      } else {
-        logger.fine("Missing value for header: " + header.key());
-      }
+      Metadata.Key<String> key = Metadata.Key.of(header.key(), Metadata.ASCII_STRING_MARSHALLER);
+      updateHeader(action, key, header.asciiValue().get(), mutableHeaders);
     }
   }
 

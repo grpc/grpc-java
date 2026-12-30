@@ -20,6 +20,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.io.BaseEncoding;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Duration;
@@ -47,6 +48,7 @@ import io.grpc.xds.client.ConfiguredChannelCredentials;
 import io.grpc.xds.client.EnvoyProtoData.Node;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.grpcservice.GrpcServiceParseException;
+import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
 import java.io.InputStream;
 import java.util.Collections;
 import java.util.Optional;
@@ -158,11 +160,15 @@ public class GrpcServiceConfigParserTest {
     Any insecureCreds = Any.pack(InsecureCredentials.getDefaultInstance());
     io.envoyproxy.envoy.config.core.v3.HeaderValue asciiHeader =
         io.envoyproxy.envoy.config.core.v3.HeaderValue.newBuilder()
-            .setKey("test_key").setValue("test_value").build();
+            .setKey("test_key")
+            .setValue("legacy_ignored")
+            .setRawValue(ByteString.copyFromUtf8("test_value"))
+            .build();
+    byte[] binaryBytes = new byte[] {0x01, (byte) 0x80, 0x02};
     io.envoyproxy.envoy.config.core.v3.HeaderValue binaryHeader =
         io.envoyproxy.envoy.config.core.v3.HeaderValue.newBuilder()
             .setKey("test_key-bin")
-            .setRawValue(ByteString.copyFromUtf8("test_value_binary"))
+            .setRawValue(ByteString.copyFromUtf8(BaseEncoding.base64().encode(binaryBytes)))
             .build();
     GrpcService.GoogleGrpc googleGrpc = GrpcService.GoogleGrpc.newBuilder().setTargetUri("test_uri")
         .addChannelCredentialsPlugin(insecureCreds).build();
@@ -174,10 +180,10 @@ public class GrpcServiceConfigParserTest {
     // Assert initial metadata
     assertThat(config.initialMetadata()).hasSize(2);
     assertThat(config.initialMetadata().get(0).key()).isEqualTo("test_key");
-    assertThat(config.initialMetadata().get(0).value().get()).isEqualTo("test_value");
+    assertThat(config.initialMetadata().get(0).asciiValue().get()).isEqualTo("test_value");
     assertThat(config.initialMetadata().get(1).key()).isEqualTo("test_key-bin");
-    assertThat(config.initialMetadata().get(1).rawValue().get())
-        .isEqualTo(ByteString.copyFromUtf8("test_value_binary"));
+    assertThat(config.initialMetadata().get(1).binaryValue().get())
+        .isEqualTo(ByteString.copyFrom(binaryBytes));
   }
 
   @Test
@@ -194,6 +200,7 @@ public class GrpcServiceConfigParserTest {
     GrpcServiceParseException exception = assertThrows(GrpcServiceParseException.class,
         () -> parse(grpcService, dummyBootstrapInfo(), dummyServerInfo()));
     assertThat(exception).hasMessageThat().contains("Invalid initial metadata header: host");
+    assertThat(exception).hasCauseThat().isInstanceOf(HeaderValueParseException.class);
   }
 
   @Test
@@ -211,7 +218,7 @@ public class GrpcServiceConfigParserTest {
         () -> parse(grpcService, dummyBootstrapInfo(), dummyServerInfo()));
     assertThat(exception).hasMessageThat()
         .contains("Invalid initial metadata header: custom-header");
-    assertThat(exception).hasCauseThat().isInstanceOf(IllegalArgumentException.class);
+    assertThat(exception).hasCauseThat().isInstanceOf(HeaderValueParseException.class);
   }
 
   @Test

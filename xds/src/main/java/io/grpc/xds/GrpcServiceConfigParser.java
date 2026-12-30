@@ -40,7 +40,8 @@ import io.grpc.xds.client.ConfiguredChannelCredentials;
 import io.grpc.xds.internal.grpcservice.GrpcServiceConfig;
 import io.grpc.xds.internal.grpcservice.GrpcServiceParseException;
 import io.grpc.xds.internal.grpcservice.HeaderValue;
-import io.grpc.xds.internal.grpcservice.HeaderValueValidationUtils;
+import io.grpc.xds.internal.grpcservice.HeaderValueParseException;
+import io.grpc.xds.internal.grpcservice.HeaderValueParser;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.time.Duration;
@@ -97,20 +98,11 @@ final class GrpcServiceConfigParser {
     for (io.envoyproxy.envoy.config.core.v3.HeaderValue header : grpcServiceProto
         .getInitialMetadataList()) {
       String key = header.getKey();
-      HeaderValue headerValue;
       try {
-        if (key.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
-          headerValue = HeaderValue.create(key, header.getRawValue());
-        } else {
-          headerValue = HeaderValue.create(key, header.getValue());
-        }
-      } catch (IllegalArgumentException e) {
+        initialMetadata.add(HeaderValueParser.parse(header));
+      } catch (HeaderValueParseException e) {
         throw new GrpcServiceParseException("Invalid initial metadata header: " + key, e);
       }
-      if (HeaderValueValidationUtils.isDisallowed(headerValue)) {
-        throw new GrpcServiceParseException("Invalid initial metadata header: " + key);
-      }
-      initialMetadata.add(headerValue);
     }
     builder.initialMetadata(initialMetadata.build());
 

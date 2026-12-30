@@ -20,6 +20,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
+import com.google.protobuf.ByteString;
 import com.google.re2j.Pattern;
 import io.grpc.xds.internal.grpcservice.HeaderValue;
 import io.grpc.xds.internal.headermutations.HeaderValueOption.HeaderAppendAction;
@@ -35,6 +36,11 @@ public class HeaderMutationFilterTest {
         HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD);
   }
 
+  private static HeaderValueOption binaryHeader(String key, String value) {
+    return HeaderValueOption.create(HeaderValue.create(key, ByteString.copyFromUtf8(value)),
+        HeaderAppendAction.APPEND_IF_EXISTS_OR_ADD);
+  }
+
   @Test
   public void filter_validationRules_dropsInvalidHeaders() throws Exception {
     HeaderMutationFilter filter = new HeaderMutationFilter(Optional.empty());
@@ -43,7 +49,7 @@ public class HeaderMutationFilterTest {
             header("add-key", "add-value"), header(":authority", "new-authority"),
             header("host", "new-host"), header(":scheme", "https"), header(":method", "PUT"),
             header("resp-add-key", "resp-add-value"), header(":scheme", "https"),
-            header(":path", "/new-path"), header(":grpc-trace-bin", "binary-value"),
+            header(":path", "/new-path"), binaryHeader(":grpc-trace-bin", "binary-value"),
             header(":alt-svc", "h3=:443"), header("user-agent", "new-agent"),
             header("Valid-Key", "value"),
             header("grpc-timeout", "10S"), header("valid-key-lower", "value")),

@@ -17,6 +17,7 @@
 package io.grpc.xds.internal.grpcservice;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
 import com.google.protobuf.ByteString;
 import org.junit.Test;
@@ -30,19 +31,30 @@ public class HeaderValueTest {
   public void create_withStringValue_success() {
     HeaderValue headerValue = HeaderValue.create("key1", "value1");
     assertThat(headerValue.key()).isEqualTo("key1");
-    assertThat(headerValue.value().isPresent()).isTrue();
-    assertThat(headerValue.value().get()).isEqualTo("value1");
-    assertThat(headerValue.rawValue().isPresent()).isFalse();
+    assertThat(headerValue.asciiValue().isPresent()).isTrue();
+    assertThat(headerValue.asciiValue().get()).isEqualTo("value1");
+    assertThat(headerValue.binaryValue().isPresent()).isFalse();
   }
 
   @Test
   public void create_withByteStringValue_success() {
     ByteString rawValue = ByteString.copyFromUtf8("raw_value");
-    HeaderValue headerValue = HeaderValue.create("key2", rawValue);
-    assertThat(headerValue.key()).isEqualTo("key2");
-    assertThat(headerValue.rawValue().isPresent()).isTrue();
-    assertThat(headerValue.rawValue().get()).isEqualTo(rawValue);
-    assertThat(headerValue.value().isPresent()).isFalse();
+    HeaderValue headerValue = HeaderValue.create("key2-bin", rawValue);
+    assertThat(headerValue.key()).isEqualTo("key2-bin");
+    assertThat(headerValue.binaryValue().isPresent()).isTrue();
+    assertThat(headerValue.binaryValue().get()).isEqualTo(rawValue);
+    assertThat(headerValue.asciiValue().isPresent()).isFalse();
+  }
+
+  @Test
+  public void create_stringWithBinKey_throws() {
+    assertThrows(IllegalArgumentException.class, () -> HeaderValue.create("key-bin", "value"));
+  }
+
+  @Test
+  public void create_bytesWithAsciiKey_throws() {
+    assertThrows(IllegalArgumentException.class,
+        () -> HeaderValue.create("key", ByteString.copyFromUtf8("value")));
   }
 
   @Test(expected = IllegalArgumentException.class)
@@ -60,14 +72,14 @@ public class HeaderValueTest {
   public void create_maxLengthValue_succeeds() {
     String maxVal = new String(new char[32768]).replace('\0', 'v');
     HeaderValue headerValue = HeaderValue.create("key", maxVal);
-    assertThat(headerValue.value().get()).isEqualTo(maxVal);
+    assertThat(headerValue.asciiValue().get()).isEqualTo(maxVal);
   }
 
   @Test
   public void create_maxLengthRawValue_succeeds() {
     ByteString maxVal = ByteString.copyFrom(new byte[32768]);
     HeaderValue headerValue = HeaderValue.create("key-bin", maxVal);
-    assertThat(headerValue.rawValue().get()).isEqualTo(maxVal);
+    assertThat(headerValue.binaryValue().get()).isEqualTo(maxVal);
   }
 
   @Test(expected = IllegalArgumentException.class)
