@@ -301,6 +301,14 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
           target.compareTo(current) > 0 ? target : current);
     }
 
+    private static boolean isDrainCompleteMarker(BodyResponse bodyResponse) {
+      return bodyResponse.hasResponse()
+          && bodyResponse.getResponse().hasBodyMutation()
+          && bodyResponse.getResponse().getBodyMutation().hasStreamedResponse()
+          && bodyResponse.getResponse().getBodyMutation().getStreamedResponse()
+              .getDrainComplete();
+    }
+
     private boolean isRequestHeaderConfigured() {
       ProcessingMode.HeaderSendMode mode = currentProcessingMode.getRequestHeaderMode();
       return mode == ProcessingMode.HeaderSendMode.SEND
@@ -668,7 +676,14 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                       && !requestEosSent.get()
                       && !requestDrainComplete.get());
               RequestPhase phase = requestPhase.get();
-              if (!isRequestDrainActive && phase == RequestPhase.HEADERS_SENT) {
+              // A body must not be acted on before the request_headers response, including before
+              // request_headers has even been sent (IDLE). A drain_complete marker in IDLE carries
+              // no message and is left to the drain_complete validation.
+              if (!isRequestDrainActive
+                  && isRequestHeaderConfigured()
+                  && (phase == RequestPhase.HEADERS_SENT
+                      || (phase == RequestPhase.IDLE
+                          && !isDrainCompleteMarker(response.getRequestBody())))) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription(
                         "Protocol error: received request_body before request_headers response.")
@@ -697,8 +712,16 @@ final class ExternalProcessorClientInterceptor implements ClientInterceptor {
                   || (response.getRequestDrainResponses()
                       && !responseTrailersSent.get()
                       && !responseDrainComplete.get());
+              // A body must not be delivered before the response_headers response, including
+              // before the backend has even sent response headers (IDLE); otherwise the
+              // application could see onMessage() before onHeaders(). A drain_complete marker in
+              // IDLE carries no message and is left to the drain_complete validation.
+              ResponsePhase phase = responsePhase.get();
               if (!isResponseDrainActive
-                  && responsePhase.get() == ResponsePhase.HEADERS_SENT) {
+                  && isResponseHeaderConfigured()
+                  && (phase == ResponsePhase.HEADERS_SENT
+                      || (phase == ResponsePhase.IDLE
+                          && !isDrainCompleteMarker(response.getResponseBody())))) {
                 internalOnError(Status.UNAVAILABLE
                     .withDescription(
                         "Protocol error: received response_body before headers response.")
