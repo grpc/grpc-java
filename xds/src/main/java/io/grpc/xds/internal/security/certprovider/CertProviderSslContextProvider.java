@@ -140,12 +140,7 @@ abstract class CertProviderSslContextProvider extends DynamicSslContextProvider 
   @Nullable
   protected static CommonTlsContext.CertificateProviderInstance getRootCertProviderInstance(
       CommonTlsContext commonTlsContext) {
-    CertificateValidationContext certValidationContext = getStaticValidationContext(
-        commonTlsContext);
-    if (certValidationContext != null && certValidationContext.hasCaCertificateProviderInstance()) {
-      return CommonTlsContextUtil.convert(certValidationContext.getCaCertificateProviderInstance());
-    }
-    return null;
+    return CommonTlsContextUtil.getRootCertProviderInstance(commonTlsContext);
   }
 
   @Override

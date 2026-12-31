@@ -45,6 +45,7 @@ import io.envoyproxy.envoy.config.cluster.v3.Cluster.DiscoveryType;
 import io.envoyproxy.envoy.config.cluster.v3.Cluster.EdsClusterConfig;
 import io.envoyproxy.envoy.config.cluster.v3.Cluster.LbPolicy;
 import io.envoyproxy.envoy.config.cluster.v3.LoadBalancingPolicy;
+import io.envoyproxy.envoy.config.cluster.v3.OutlierDetection;
 import io.envoyproxy.envoy.config.core.v3.Address;
 import io.envoyproxy.envoy.config.core.v3.AggregatedConfigSource;
 import io.envoyproxy.envoy.config.core.v3.CidrRange;
@@ -61,6 +62,7 @@ import io.envoyproxy.envoy.config.core.v3.TrafficDirection;
 import io.envoyproxy.envoy.config.core.v3.TransportSocket;
 import io.envoyproxy.envoy.config.core.v3.TypedExtensionConfig;
 import io.envoyproxy.envoy.config.endpoint.v3.Endpoint;
+import io.envoyproxy.envoy.config.endpoint.v3.LedsClusterLocalityConfig;
 import io.envoyproxy.envoy.config.listener.v3.Filter;
 import io.envoyproxy.envoy.config.listener.v3.FilterChain;
 import io.envoyproxy.envoy.config.listener.v3.FilterChainMatch;
@@ -140,6 +142,7 @@ import io.grpc.xds.VirtualHost.Route.RouteMatch.PathMatcher;
 import io.grpc.xds.XdsClusterResource.CdsUpdate;
 import io.grpc.xds.client.BackendMetricPropagation;
 import io.grpc.xds.client.Bootstrapper.ServerInfo;
+import io.grpc.xds.client.BootstrapperImpl;
 import io.grpc.xds.client.LoadStatsManager2;
 import io.grpc.xds.client.XdsClient;
 import io.grpc.xds.client.XdsResourceType;
@@ -176,12 +179,14 @@ public class GrpcXdsClientImplDataTest {
   private boolean originalEnableRouteLookup;
   private boolean originalEnableLeastRequest;
   private boolean originalEnableUseSystemRootCerts;
+  private boolean originalEnableEndpointFallback;
 
   @Before
   public void setUp() {
     originalEnableRouteLookup = XdsRouteConfigureResource.enableRouteLookup;
     originalEnableLeastRequest = XdsClusterResource.enableLeastRequest;
     originalEnableUseSystemRootCerts = XdsClusterResource.enableSystemRootCerts;
+    originalEnableEndpointFallback = BootstrapperImpl.enableEndpointFallback;
   }
 
   @After
@@ -189,6 +194,7 @@ public class GrpcXdsClientImplDataTest {
     XdsRouteConfigureResource.enableRouteLookup = originalEnableRouteLookup;
     XdsClusterResource.enableLeastRequest = originalEnableLeastRequest;
     XdsClusterResource.enableSystemRootCerts = originalEnableUseSystemRootCerts;
+    BootstrapperImpl.enableEndpointFallback = originalEnableEndpointFallback;
   }
 
   @Test
@@ -1246,6 +1252,116 @@ public class GrpcXdsClientImplDataTest {
             .build();
     StructOrError<LocalityLbEndpoints> struct = XdsEndpointResource.parseLocalityLbEndpoints(proto);
     assertThat(struct.getErrorDetail()).isEqualTo("negative priority");
+  }
+
+  @Test
+  public void parseLocalityLbEndpoints_endpointWithoutAddress() throws ResourceInvalidException {
+    io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints proto =
+        io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints.newBuilder()
+            .setLocality(Locality.newBuilder()
+                .setRegion("region-foo").setZone("zone-foo").setSubZone("subZone-foo"))
+            .setLoadBalancingWeight(UInt32Value.newBuilder().setValue(100))  // locality weight
+            .setPriority(0)
+            .addLbEndpoints(io.envoyproxy.envoy.config.endpoint.v3.LbEndpoint.getDefaultInstance())
+            .build();
+    StructOrError<LocalityLbEndpoints> struct = XdsEndpointResource.parseLocalityLbEndpoints(proto);
+    assertThat(struct.getErrorDetail()).isEqualTo("LbEndpoint with no endpoint/address");
+  }
+
+  @Test
+  public void parseLocalityLbEndpoints_ledsClusterLocalityConfig()
+      throws ResourceInvalidException {
+    BootstrapperImpl.enableEndpointFallback = true;
+    io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints proto =
+        localityLbEndpointsWithLeds("collection-foo").build();
+    StructOrError<LocalityLbEndpoints> struct = XdsEndpointResource.parseLocalityLbEndpoints(proto);
+    assertThat(struct.getErrorDetail()).isNull();
+    assertThat(struct.getStruct()).isEqualTo(
+        LocalityLbEndpoints.createForCollectionName(
+            "collection-foo", 100, 1, ImmutableMap.of()));
+  }
+
+  @Test
+  public void parseLocalityLbEndpoints_ledsClusterLocalityConfig_ignoresLbEndpoints()
+      throws ResourceInvalidException {
+    BootstrapperImpl.enableEndpointFallback = true;
+    io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints proto =
+        localityLbEndpointsWithLeds("collection-foo")
+            .addLbEndpoints(io.envoyproxy.envoy.config.endpoint.v3.LbEndpoint.newBuilder()
+                .setEndpoint(Endpoint.newBuilder()
+                    .setAddress(Address.newBuilder()
+                        .setSocketAddress(
+                            SocketAddress.newBuilder()
+                                .setAddress("172.14.14.5").setPortValue(8888)))))
+            .build();
+    StructOrError<LocalityLbEndpoints> struct = XdsEndpointResource.parseLocalityLbEndpoints(proto);
+    assertThat(struct.getErrorDetail()).isNull();
+    assertThat(struct.getStruct().endpointCollection()).isNull();
+    assertThat(struct.getStruct().lbEndpointCollectionName()).isEqualTo("collection-foo");
+  }
+
+  @Test
+  public void parseLocalityLbEndpoints_ledsConfigNotSelf() throws ResourceInvalidException {
+    BootstrapperImpl.enableEndpointFallback = true;
+    io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints proto =
+        io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints.newBuilder()
+            .setLocality(Locality.newBuilder()
+                .setRegion("region-foo").setZone("zone-foo").setSubZone("subZone-foo"))
+            .setLoadBalancingWeight(UInt32Value.newBuilder().setValue(100))
+            .setPriority(1)
+            .setLedsClusterLocalityConfig(LedsClusterLocalityConfig.newBuilder()
+                .setLedsConfig(ConfigSource.getDefaultInstance())
+                .setLedsCollectionName("collection-foo"))
+            .build();
+    StructOrError<LocalityLbEndpoints> struct = XdsEndpointResource.parseLocalityLbEndpoints(proto);
+    assertThat(struct.getErrorDetail())
+        .isEqualTo("LedsClusterLocalityConfig with leds_config not set to self");
+  }
+
+  @Test
+  public void parseLocalityLbEndpoints_ledsGlobCollectionUnsupported()
+      throws ResourceInvalidException {
+    BootstrapperImpl.enableEndpointFallback = true;
+    io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints proto =
+        localityLbEndpointsWithLeds("xdstp://server/collection/*").build();
+    StructOrError<LocalityLbEndpoints> struct = XdsEndpointResource.parseLocalityLbEndpoints(proto);
+    assertThat(struct.getErrorDetail())
+        .isEqualTo("LEDS glob collections are not supported: xdstp://server/collection/*");
+  }
+
+  @Test
+  public void parseLocalityLbEndpoints_ledsIgnoredWhenEnvVarDisabled()
+      throws ResourceInvalidException {
+    BootstrapperImpl.enableEndpointFallback = false;
+    io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints proto =
+        localityLbEndpointsWithLeds("collection-foo")
+            .addLbEndpoints(io.envoyproxy.envoy.config.endpoint.v3.LbEndpoint.newBuilder()
+                .setEndpoint(Endpoint.newBuilder()
+                    .setAddress(Address.newBuilder()
+                        .setSocketAddress(
+                            SocketAddress.newBuilder()
+                                .setAddress("172.14.14.5").setPortValue(8888))))
+                .setLoadBalancingWeight(UInt32Value.newBuilder().setValue(20)))
+            .build();
+    StructOrError<LocalityLbEndpoints> struct = XdsEndpointResource.parseLocalityLbEndpoints(proto);
+    assertThat(struct.getErrorDetail()).isNull();
+    assertThat(struct.getStruct()).isEqualTo(
+        LocalityLbEndpoints.create(
+            Collections.singletonList(LbEndpoint.create("172.14.14.5", 8888,
+                20, true, "", ImmutableMap.of())),
+            100, 1, ImmutableMap.of()));
+  }
+
+  private static io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints.Builder
+      localityLbEndpointsWithLeds(String collectionName) {
+    return io.envoyproxy.envoy.config.endpoint.v3.LocalityLbEndpoints.newBuilder()
+        .setLocality(Locality.newBuilder()
+            .setRegion("region-foo").setZone("zone-foo").setSubZone("subZone-foo"))
+        .setLoadBalancingWeight(UInt32Value.newBuilder().setValue(100))
+        .setPriority(1)
+        .setLedsClusterLocalityConfig(LedsClusterLocalityConfig.newBuilder()
+            .setLedsConfig(ConfigSource.newBuilder().setSelf(SelfConfigSource.getDefaultInstance()))
+            .setLedsCollectionName(collectionName));
   }
 
   @Test
@@ -2397,6 +2513,29 @@ public class GrpcXdsClientImplDataTest {
   }
 
   @Test
+  public void parseCluster_outlierDetection_enforcingFailurePercentageUnset()
+      throws ResourceInvalidException {
+    Cluster cluster = Cluster.newBuilder()
+        .setName("cluster-foo.googleapis.com")
+        .setType(DiscoveryType.EDS)
+        .setEdsClusterConfig(
+            EdsClusterConfig.newBuilder()
+                .setEdsConfig(
+                    ConfigSource.newBuilder()
+                        .setAds(AggregatedConfigSource.getDefaultInstance()))
+                .setServiceName("service-foo.googleapis.com"))
+        .setLbPolicy(LbPolicy.ROUND_ROBIN)
+        .setOutlierDetection(
+            OutlierDetection.newBuilder().setFailurePercentageThreshold(UInt32Value.of(50)))
+        .build();
+
+    CdsUpdate update = XdsClusterResource.processCluster(
+        cluster, null, LRS_SERVER_INFO, LoadBalancerRegistry.getDefaultRegistry());
+    assertThat(update.outlierDetection().successRateEjection()).isNotNull();
+    assertThat(update.outlierDetection().failurePercentageEjection()).isNull();
+  }
+
+  @Test
   public void processCluster_parsesMetadata()
       throws ResourceInvalidException, InvalidProtocolBufferException {
     MetadataRegistry metadataRegistry = MetadataRegistry.getInstance();
@@ -3524,6 +3663,163 @@ public class GrpcXdsClientImplDataTest {
             ImmutableSet.of("")));
     assertThat(e).hasMessageThat().isEqualTo(
         "downstream-tls-context with ocsp_staple_policy value STRICT_STAPLING is not supported");
+  }
+
+  private static final String REQUIRE_CLIENT_CERT_NO_CA_ERROR =
+      "require_client_certificate is true but no ca_certificate_provider_instance is "
+          + "specified to validate client certificates in downstream-tls-context";
+
+  private static DownstreamTlsContext buildDownstreamTlsContextRequiringClientCert(
+      CommonTlsContext.Builder commonTlsContext, boolean requireClientCert) {
+    if (!commonTlsContext.hasTlsCertificateProviderInstance()) {
+      commonTlsContext.setTlsCertificateProviderInstance(
+          CertificateProviderPluginInstance.newBuilder().setInstanceName("cert1"));
+    }
+    return DownstreamTlsContext.newBuilder()
+        .setCommonTlsContext(commonTlsContext)
+        .setRequireClientCertificate(BoolValue.of(requireClientCert))
+        .build();
+  }
+
+  /** Istio 1.24 - 1.28 STRICT mTLS: identity in field 11 and client CA only in field 4. */
+  @Test
+  @SuppressWarnings("deprecation")
+  public void validateDownstreamTlsContext_requireClientCert_deprecatedRootField_accepted()
+      throws ResourceInvalidException {
+    DownstreamTlsContext downstreamTlsContext = DownstreamTlsContext.newBuilder()
+        .setCommonTlsContext(CommonTlsContext.newBuilder()
+            .setTlsCertificateCertificateProviderInstance(
+                CommonTlsContext.CertificateProviderInstance.newBuilder()
+                    .setInstanceName("cert1").setCertificateName("default"))
+            .setCombinedValidationContext(CombinedCertificateValidationContext.newBuilder()
+                .setDefaultValidationContext(CertificateValidationContext.getDefaultInstance())
+                .setValidationContextCertificateProviderInstance(
+                    CommonTlsContext.CertificateProviderInstance.newBuilder()
+                        .setInstanceName("root1").setCertificateName("ROOTCA"))))
+        .setRequireClientCertificate(BoolValue.of(true))
+        .build();
+    assertThat(XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1", "root1")))
+        .isSameInstanceAs(downstreamTlsContext);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_trustedCaOnly_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setValidationContext(CertificateValidationContext.newBuilder()
+                .setTrustedCa(DataSource.newBuilder().setFilename("/path/to/ca.pem"))),
+        /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  /** CA named only by the deprecated top-level CommonTlsContext field 12, which is unsupported. */
+  @Test
+  @SuppressWarnings("deprecation")
+  public void validateDownstreamTlsContext_requireClientCert_deprecatedField12Only_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setValidationContextCertificateProviderInstance(
+                CommonTlsContext.CertificateProviderInstance.newBuilder()
+                    .setInstanceName("root1")),
+        /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1", "root1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_certHashOnly_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setValidationContext(CertificateValidationContext.newBuilder()
+                .addVerifyCertificateHash(
+                    "0000000000000000000000000000000000000000000000000000000000000000")),
+        /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_noValidationContext_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder(), /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_combinedContextWithoutCa_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setCombinedValidationContext(CombinedCertificateValidationContext.newBuilder()
+                .setDefaultValidationContext(CertificateValidationContext.getDefaultInstance())),
+        /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_systemRootCerts_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setValidationContext(CertificateValidationContext.newBuilder()
+                .setSystemRootCerts(
+                    CertificateValidationContext.SystemRootCerts.getDefaultInstance())),
+        /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_combinedSystemRootCerts_throws() {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setCombinedValidationContext(CombinedCertificateValidationContext.newBuilder()
+                .setDefaultValidationContext(CertificateValidationContext.newBuilder()
+                    .setSystemRootCerts(
+                        CertificateValidationContext.SystemRootCerts.getDefaultInstance()))),
+        /* requireClientCert= */ true);
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")));
+    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_requireClientCert_caCertProviderInstance_accepted()
+      throws ResourceInvalidException {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder()
+            .setValidationContext(CertificateValidationContext.newBuilder()
+                .setCaCertificateProviderInstance(
+                    CertificateProviderPluginInstance.newBuilder().setInstanceName("root1"))),
+        /* requireClientCert= */ true);
+    assertThat(XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1", "root1")))
+        .isSameInstanceAs(downstreamTlsContext);
+  }
+
+  @Test
+  public void validateDownstreamTlsContext_clientCertNotRequired_noValidationContext_accepted()
+      throws ResourceInvalidException {
+    DownstreamTlsContext downstreamTlsContext = buildDownstreamTlsContextRequiringClientCert(
+        CommonTlsContext.newBuilder(), /* requireClientCert= */ false);
+    assertThat(XdsListenerResource.validateDownstreamTlsContext(
+            downstreamTlsContext, ImmutableSet.of("cert1")))
+        .isSameInstanceAs(downstreamTlsContext);
   }
 
   @Test

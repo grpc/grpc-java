@@ -263,11 +263,12 @@ public final class AltsTsiFrameProtector implements TsiFrameProtector {
           unhandledIdx++;
         }
       }
-      requiredProtectedBytes = header.readIntLE() - HEADER_TYPE_FIELD_BYTES;
+      int length = header.readIntLE();
+      requiredProtectedBytes = length - HEADER_TYPE_FIELD_BYTES;
       checkArgument(
           requiredProtectedBytes >= suffixBytes, "Invalid header field: frame size too small");
       checkArgument(
-          requiredProtectedBytes <= LIMIT_MAX_ALLOWED_FRAME_SIZE - HEADER_BYTES,
+          0 <= length && length <= LIMIT_MAX_ALLOWED_FRAME_SIZE,
           "Invalid header field: frame size too large");
       int frameType = header.readIntLE();
       checkArgument(frameType == HEADER_TYPE_DEFAULT, "Invalid header field: frame type");

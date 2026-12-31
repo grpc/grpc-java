@@ -396,14 +396,15 @@ public final class EnvoyServerProtoData {
       }
 
       FailurePercentageEjection failurePercentageEjection;
-      if (envoyOutlierDetection.hasEnforcingFailurePercentage()
-          && envoyOutlierDetection.getEnforcingFailurePercentage().getValue() == 0) {
+      // Unlike success rate enforcement, failure percentage enforcement defaults to 0 (off).
+      if (!envoyOutlierDetection.hasEnforcingFailurePercentage()
+          || envoyOutlierDetection.getEnforcingFailurePercentage().getValue() == 0) {
         failurePercentageEjection = null;
       } else {
         Integer threshold = envoyOutlierDetection.hasFailurePercentageThreshold()
             ? envoyOutlierDetection.getFailurePercentageThreshold().getValue() : null;
-        Integer enforcementPercentage = envoyOutlierDetection.hasEnforcingFailurePercentage()
-            ? envoyOutlierDetection.getEnforcingFailurePercentage().getValue() : null;
+        Integer enforcementPercentage =
+            envoyOutlierDetection.getEnforcingFailurePercentage().getValue();
         Integer minimumHosts = envoyOutlierDetection.hasFailurePercentageMinimumHosts()
             ? envoyOutlierDetection.getFailurePercentageMinimumHosts().getValue() : null;
         Integer requestVolume = envoyOutlierDetection.hasFailurePercentageRequestVolume()

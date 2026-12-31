@@ -19,6 +19,7 @@ package io.grpc.xds.internal;
 import com.google.common.collect.ImmutableList;
 import com.google.re2j.Pattern;
 import com.google.re2j.PatternSyntaxException;
+import io.envoyproxy.envoy.config.route.v3.HeaderMatcher;
 
 // TODO(zivy@): may reuse common matchers parsers.
 public final class MatcherParser {
@@ -33,8 +34,14 @@ public final class MatcherParser {
   }
 
   /** Translates envoy proto HeaderMatcher to internal HeaderMatcher.*/
-  public static Matchers.HeaderMatcher parseHeaderMatcher(
-          io.envoyproxy.envoy.config.route.v3.HeaderMatcher proto) {
+  public static Matchers.HeaderMatcher parseHeaderMatcher(HeaderMatcher proto) {
+    Matchers.HeaderMatcher matcher = parseHeaderMatcherSpecifier(proto);
+    return proto.getTreatMissingHeaderAsEmpty()
+        ? matcher.withTreatMissingHeaderAsEmpty(true)
+        : matcher;
+  }
+
+  private static Matchers.HeaderMatcher parseHeaderMatcherSpecifier(HeaderMatcher proto) {
     switch (proto.getHeaderMatchSpecifierCase()) {
       case EXACT_MATCH:
         @SuppressWarnings("deprecation") // gRFC A63: support indefinitely

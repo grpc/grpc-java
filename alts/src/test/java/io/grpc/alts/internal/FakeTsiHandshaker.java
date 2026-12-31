@@ -140,6 +140,11 @@ public class FakeTsiHandshaker implements TsiHandshaker {
   }
 
   @Override
+  public boolean expectsPeerInitiation() {
+    return !isClient;
+  }
+
+  @Override
   public void getBytesToSendToPeer(ByteBuffer bytes) throws GeneralSecurityException {
     Preconditions.checkNotNull(bytes);
 

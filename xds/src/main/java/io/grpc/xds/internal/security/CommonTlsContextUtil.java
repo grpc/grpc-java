@@ -17,7 +17,9 @@
 package io.grpc.xds.internal.security;
 
 import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.CertificateProviderPluginInstance;
+import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.CertificateValidationContext;
 import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.CommonTlsContext;
+import javax.annotation.Nullable;
 
 /** Class for utility functions for {@link CommonTlsContext}. */
 public final class CommonTlsContextUtil {
@@ -36,23 +38,44 @@ public final class CommonTlsContextUtil {
   }
 
   private static boolean hasValidationProviderInstance(CommonTlsContext commonTlsContext) {
-    if (commonTlsContext.hasValidationContext() && commonTlsContext.getValidationContext()
-        .hasCaCertificateProviderInstance()) {
-      return true;
+    return getRootCertProviderInstance(commonTlsContext) != null;
+  }
+
+  /**
+   * Returns the certificate provider instance that supplies the root (CA) certificates used to
+   * validate peer certificates, or {@code null} if none is configured.
+   *
+   * <p>This is the single source of truth for the root CA lookup, shared by xDS resource
+   * validation and by the {@code SslContext} providers, so that a config accepted as having a CA
+   * is always built with that CA. Precedence: {@code ca_certificate_provider_instance} in
+   * {@code validation_context} or in the combined context's {@code default_validation_context},
+   * then the combined context's deprecated {@code validation_context_certificate_provider_instance}
+   * (field 4) for backward compatibility with Istio.
+   */
+  @Nullable
+  public static CommonTlsContext.CertificateProviderInstance getRootCertProviderInstance(
+      CommonTlsContext commonTlsContext) {
+    if (commonTlsContext.hasValidationContext()) {
+      CertificateValidationContext validationContext = commonTlsContext.getValidationContext();
+      return validationContext.hasCaCertificateProviderInstance()
+          ? convert(validationContext.getCaCertificateProviderInstance())
+          : null;
     }
     if (commonTlsContext.hasCombinedValidationContext()) {
       CommonTlsContext.CombinedCertificateValidationContext combined =
           commonTlsContext.getCombinedValidationContext();
       if (combined.hasDefaultValidationContext()
           && combined.getDefaultValidationContext().hasCaCertificateProviderInstance()) {
-        return true;
+        return convert(combined.getDefaultValidationContext().getCaCertificateProviderInstance());
       }
-      // Check deprecated field (field 4) in CombinedValidationContext
       @SuppressWarnings("deprecation")
-      boolean hasDeprecatedField = combined.hasValidationContextCertificateProviderInstance();
-      return hasDeprecatedField;
+      CommonTlsContext.CertificateProviderInstance deprecatedInstance =
+          combined.hasValidationContextCertificateProviderInstance()
+              ? combined.getValidationContextCertificateProviderInstance()
+              : null;
+      return deprecatedInstance;
     }
-    return false;
+    return null;
   }
 
   /**

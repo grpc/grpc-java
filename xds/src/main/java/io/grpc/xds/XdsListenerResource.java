@@ -17,6 +17,7 @@
 package io.grpc.xds;
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static io.grpc.xds.XdsClusterResource.getRootCertInstanceName;
 import static io.grpc.xds.XdsClusterResource.validateCommonTlsContext;
 import static io.grpc.xds.XdsRouteConfigureResource.extractVirtualHosts;
 import static io.grpc.xds.client.XdsClient.ResourceUpdate;
@@ -302,6 +303,17 @@ class XdsListenerResource extends XdsResourceType<LdsUpdate> {
     } else {
       throw new ResourceInvalidException(
           "common-tls-context is required in downstream-tls-context");
+    }
+    // Per gRFC A29, if client certificates are required there must be a CA certificate provider
+    // instance to validate them with. Reject the resource rather than silently serving clients
+    // without certificates when the CA is specified in a way gRPC does not support on servers
+    // (e.g. trusted_ca, system_root_certs, the deprecated
+    // CommonTlsContext.validation_context_certificate_provider_instance) or not at all.
+    if (downstreamTlsContext.getRequireClientCertificate().getValue()
+        && getRootCertInstanceName(downstreamTlsContext.getCommonTlsContext()) == null) {
+      throw new ResourceInvalidException(
+          "require_client_certificate is true but no ca_certificate_provider_instance is "
+              + "specified to validate client certificates in downstream-tls-context");
     }
     if (downstreamTlsContext.hasRequireSni()) {
       throw new ResourceInvalidException(

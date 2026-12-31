@@ -348,9 +348,8 @@ public final class OkHttpServerBuilder extends ForwardingServerBuilder<OkHttpSer
   /**
    * Sets the maximum size of metadata allowed to be received. Defaults to 8 KiB.
    *
-   * <p>The implementation does not currently limit memory usage; this value is checked only after
-   * the metadata is decoded from the wire. It does prevent large metadata from being passed to the
-   * application.
+   * <p>Metadata larger than this limit is rejected. If the encoded or decoded size of a header
+   * block exceeds this limit by more than 8 KiB, decoding stops and the connection is closed.
    *
    * @param bytes the maximum size of received metadata
    * @return this

@@ -136,6 +136,40 @@ public class GrpcHttp2HeadersUtilsTest {
     assertThat(decodedHeaders.toString()).contains("[]");
   }
 
+  @Test
+  public void decode_responseHeadersAfterEmptyHeaders() throws Http2Exception {
+    Http2HeadersDecoder decoder =
+        new GrpcHttp2ClientHeadersDecoder(DEFAULT_MAX_HEADER_LIST_SIZE);
+
+    for (int id = 1; id < 21; id += 2) {
+      decoder.decodeHeaders(id, Unpooled.EMPTY_BUFFER);
+    }
+
+    encodedHeaders = Unpooled.buffer();
+    encodedHeaders.writeByte(0x88); // HPACK :status 200
+
+    Http2Headers decodedHeaders = decoder.decodeHeaders(21, encodedHeaders);
+
+    assertEquals(of("200"), decodedHeaders.status());
+  }
+
+  @Test
+  public void decode_requestHeadersAfterEmptyHeaders() throws Http2Exception {
+    Http2HeadersDecoder decoder =
+        new GrpcHttp2ServerHeadersDecoder(DEFAULT_MAX_HEADER_LIST_SIZE);
+
+    for (int id = 1; id < 21; id += 2) {
+      decoder.decodeHeaders(id, Unpooled.EMPTY_BUFFER);
+    }
+
+    encodedHeaders = Unpooled.buffer();
+    encodedHeaders.writeByte(0x82); // HPACK :method GET
+
+    Http2Headers decodedHeaders = decoder.decodeHeaders(21, encodedHeaders);
+
+    assertEquals(of("GET"), decodedHeaders.method());
+  }
+
   // contains() is used by Netty 4.1.75+. https://github.com/grpc/grpc-java/issues/8981
   // Just implement everything pseudo headers for all methods; too many recent breakages.
   @Test
@@ -325,6 +359,42 @@ public class GrpcHttp2HeadersUtilsTest {
     assertNextEntry(it, "notit2", AsciiString.of("val2"));
     assertNextEntry(it, "multiple", AsciiString.of("value2"));
     assertNextEntry(it, "notit3", AsciiString.of("val3"));
+    assertThat(it.hasNext()).isFalse();
+  }
+
+  @Test
+  public void headerIterator_withPseudoHeadersAndTe() {
+    Http2Headers http2Headers = new GrpcHttp2RequestHeaders(2);
+    http2Headers.add(AsciiString.of(":path"), AsciiString.of("mypath"));
+    http2Headers.add(AsciiString.of(":authority"), AsciiString.of("myauthority"));
+    http2Headers.add(AsciiString.of(":method"), AsciiString.of("mymethod"));
+    http2Headers.add(AsciiString.of(":scheme"), AsciiString.of("myscheme"));
+    http2Headers.add(AsciiString.of("te"), AsciiString.of("trailers"));
+    http2Headers.add(AsciiString.of("custom"), AsciiString.of("val"));
+    Iterator<Map.Entry<CharSequence, CharSequence>> it = http2Headers.iterator();
+
+    assertNextEntry(it, ":path", AsciiString.of("mypath"));
+    assertNextEntry(it, ":authority", AsciiString.of("myauthority"));
+    assertNextEntry(it, ":method", AsciiString.of("mymethod"));
+    assertNextEntry(it, ":scheme", AsciiString.of("myscheme"));
+    assertNextEntry(it, "te", AsciiString.of("trailers"));
+    assertNextEntry(it, "custom", AsciiString.of("val"));
+    assertThat(it.hasNext()).isFalse();
+  }
+
+  @Test
+  public void headerIterator_nullPseudoHeadersSkipped() {
+    Http2Headers http2Headers = new GrpcHttp2RequestHeaders(2);
+    http2Headers.add(AsciiString.of(":path"), AsciiString.of("mypath"));
+    http2Headers.add(AsciiString.of(":authority"), AsciiString.of("myauthority"));
+    http2Headers.remove(AsciiString.of(":authority"));
+    http2Headers.add(AsciiString.of(":scheme"), AsciiString.of("myscheme"));
+    http2Headers.add(AsciiString.of("custom"), AsciiString.of("val"));
+    Iterator<Map.Entry<CharSequence, CharSequence>> it = http2Headers.iterator();
+
+    assertNextEntry(it, ":path", AsciiString.of("mypath"));
+    assertNextEntry(it, ":scheme", AsciiString.of("myscheme"));
+    assertNextEntry(it, "custom", AsciiString.of("val"));
     assertThat(it.hasNext()).isFalse();
   }
 

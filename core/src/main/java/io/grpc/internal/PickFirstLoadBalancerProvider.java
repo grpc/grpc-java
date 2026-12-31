@@ -37,11 +37,11 @@ public final class PickFirstLoadBalancerProvider extends LoadBalancerProvider {
   private static final String SHUFFLE_ADDRESS_LIST_KEY = "shuffleAddressList";
 
   static boolean enableNewPickFirst =
-      GrpcUtil.getFlag("GRPC_EXPERIMENTAL_ENABLE_NEW_PICK_FIRST", false);
+      GrpcUtil.getFlag("GRPC_EXPERIMENTAL_ENABLE_NEW_PICK_FIRST", true);
 
   public static boolean isEnabledHappyEyeballs() {
 
-    return GrpcUtil.getFlag(GRPC_PF_USE_HAPPY_EYEBALLS, false);
+    return GrpcUtil.getFlag(GRPC_PF_USE_HAPPY_EYEBALLS, true);
   }
 
   @Override

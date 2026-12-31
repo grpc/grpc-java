@@ -19,10 +19,12 @@ package io.grpc.xds.internal;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import io.envoyproxy.envoy.config.route.v3.HeaderMatcher;
 import io.envoyproxy.envoy.type.matcher.v3.RegexMatcher;
 import io.envoyproxy.envoy.type.matcher.v3.StringMatcher;
 import io.envoyproxy.envoy.type.v3.FractionalPercent;
 import io.envoyproxy.envoy.type.v3.FractionalPercent.DenominatorType;
+import io.envoyproxy.envoy.type.v3.Int64Range;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -81,5 +83,95 @@ public class MatcherParserTest {
     IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
         () -> MatcherParser.parseFractionMatcher(unknownProto));
     assertThat(exception).hasMessageThat().contains("Unknown denominator type");
+  }
+
+  @Test
+  @SuppressWarnings("deprecation") // Testing deprecated Envoy HeaderMatcher fields.
+  public void parseHeaderMatcher_treatMissingHeaderAsEmpty() {
+    // Inverted exact match with treat_missing_header_as_empty=true matches absent headers.
+    Matchers.HeaderMatcher invertedExact = MatcherParser.parseHeaderMatcher(
+        HeaderMatcher.newBuilder()
+            .setName("x-access")
+            .setExactMatch("trusted")
+            .setInvertMatch(true)
+            .setTreatMissingHeaderAsEmpty(true)
+            .build());
+    assertThat(invertedExact.matches(null)).isTrue();
+    assertThat(invertedExact.matches("")).isTrue();
+    assertThat(invertedExact.matches("trusted")).isFalse();
+    assertThat(invertedExact.matches("other")).isTrue();
+
+    // Non-inverted empty exact match with treat_missing_header_as_empty=true matches absent.
+    Matchers.HeaderMatcher emptyExact = MatcherParser.parseHeaderMatcher(
+        HeaderMatcher.newBuilder()
+            .setName("x-access")
+            .setExactMatch("")
+            .setTreatMissingHeaderAsEmpty(true)
+            .build());
+    assertThat(emptyExact.matches(null)).isTrue();
+    assertThat(emptyExact.matches("")).isTrue();
+    assertThat(emptyExact.matches("x")).isFalse();
+
+    // string_match with treat_missing_header_as_empty=true.
+    Matchers.HeaderMatcher stringMatch = MatcherParser.parseHeaderMatcher(
+        HeaderMatcher.newBuilder()
+            .setName("x-access")
+            .setStringMatch(StringMatcher.newBuilder().setExact("trusted").build())
+            .setInvertMatch(true)
+            .setTreatMissingHeaderAsEmpty(true)
+            .build());
+    assertThat(stringMatch.matches(null)).isTrue();
+    assertThat(stringMatch.matches("trusted")).isFalse();
+
+    // safe_regex_match, prefix_match, suffix_match, contains_match, range_match.
+    assertThat(MatcherParser.parseHeaderMatcher(
+        HeaderMatcher.newBuilder()
+            .setName("x-h")
+            .setSafeRegexMatch(RegexMatcher.newBuilder().setRegex("^$").build())
+            .setTreatMissingHeaderAsEmpty(true)
+            .build()).matches(null)).isTrue();
+    assertThat(MatcherParser.parseHeaderMatcher(
+        HeaderMatcher.newBuilder()
+            .setName("x-h")
+            .setPrefixMatch("ok")
+            .setInvertMatch(true)
+            .setTreatMissingHeaderAsEmpty(true)
+            .build()).matches(null)).isTrue();
+    assertThat(MatcherParser.parseHeaderMatcher(
+        HeaderMatcher.newBuilder()
+            .setName("x-h")
+            .setSuffixMatch("ok")
+            .setInvertMatch(true)
+            .setTreatMissingHeaderAsEmpty(true)
+            .build()).matches(null)).isTrue();
+    assertThat(MatcherParser.parseHeaderMatcher(
+        HeaderMatcher.newBuilder()
+            .setName("x-h")
+            .setContainsMatch("ok")
+            .setInvertMatch(true)
+            .setTreatMissingHeaderAsEmpty(true)
+            .build()).matches(null)).isTrue();
+    assertThat(MatcherParser.parseHeaderMatcher(
+        HeaderMatcher.newBuilder()
+            .setName("x-h")
+            .setRangeMatch(Int64Range.newBuilder().setStart(1).setEnd(10).build())
+            .setInvertMatch(true)
+            .setTreatMissingHeaderAsEmpty(true)
+            .build()).matches(null)).isTrue();
+
+    // Envoy present_match x invert_match x treat_missing_header_as_empty
+    // truth table (missing header).
+    assertThat(MatcherParser.parseHeaderMatcher(HeaderMatcher.newBuilder()
+        .setName("x-h").setPresentMatch(true).setInvertMatch(false)
+        .setTreatMissingHeaderAsEmpty(true).build()).matches(null)).isTrue();
+    assertThat(MatcherParser.parseHeaderMatcher(HeaderMatcher.newBuilder()
+        .setName("x-h").setPresentMatch(true).setInvertMatch(true)
+        .setTreatMissingHeaderAsEmpty(true).build()).matches(null)).isFalse();
+    assertThat(MatcherParser.parseHeaderMatcher(HeaderMatcher.newBuilder()
+        .setName("x-h").setPresentMatch(false).setInvertMatch(false)
+        .setTreatMissingHeaderAsEmpty(true).build()).matches(null)).isFalse();
+    assertThat(MatcherParser.parseHeaderMatcher(HeaderMatcher.newBuilder()
+        .setName("x-h").setPresentMatch(false).setInvertMatch(true)
+        .setTreatMissingHeaderAsEmpty(true).build()).matches(null)).isTrue();
   }
 }

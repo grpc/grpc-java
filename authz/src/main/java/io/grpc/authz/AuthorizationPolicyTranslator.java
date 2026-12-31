@@ -76,9 +76,10 @@ class AuthorizationPolicyTranslator {
     if (key == null || key.isEmpty()) {
       throw new IllegalArgumentException("\"key\" is absent or empty");
     }
-    if (key.charAt(0) == ':'
-        || key.startsWith("grpc-")
-        || UNSUPPORTED_HEADERS.contains(key.toLowerCase(Locale.ROOT))) {
+    String lowerKey = key.toLowerCase(Locale.ROOT);
+    if (lowerKey.charAt(0) == ':'
+        || lowerKey.startsWith("grpc-")
+        || UNSUPPORTED_HEADERS.contains(lowerKey)) {
       throw new IllegalArgumentException(String.format("Unsupported \"key\" %s", key));
     }
     List<String> valuesList = JsonUtil.getListOfStrings(header, "values");

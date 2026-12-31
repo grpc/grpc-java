@@ -131,7 +131,7 @@ final class DelayedClientTransport implements ManagedClientTransport {
         }
         PickResult pickResult = null;
         if (state.lastPicker != null) {
-          pickResult = state.lastPicker.pickSubchannel(args);
+          pickResult = pickSubchannel(state.lastPicker, args);
           callOptions = args.getCallOptions();
           // User code provided authority takes precedence over the LB provided one.
           if (callOptions.getAuthority() == null
@@ -297,7 +297,7 @@ final class DelayedClientTransport implements ManagedClientTransport {
     ArrayList<PendingStream> toRemove = new ArrayList<>();
 
     for (final PendingStream stream : toProcess) {
-      PickResult pickResult = picker.pickSubchannel(stream.args);
+      PickResult pickResult = pickSubchannel(picker, stream.args);
       CallOptions callOptions = stream.args.getCallOptions();
       if (callOptions.isWaitForReady() && pickResult.hasResult()) {
         stream.lastPickStatus = pickResult.getStatus();
@@ -361,6 +361,15 @@ final class DelayedClientTransport implements ManagedClientTransport {
   @Override
   public InternalLogId getLogId() {
     return logId;
+  }
+
+  private static PickResult pickSubchannel(SubchannelPicker picker, PickSubchannelArgs args) {
+    try {
+      return picker.pickSubchannel(args);
+    } catch (RuntimeException e) {
+      return PickResult.withDrop(
+          Status.INTERNAL.withDescription("Exception when picking subchannel").withCause(e));
+    }
   }
 
   private static String determineQueuingDelayType(@Nullable PickResult pickResult) {

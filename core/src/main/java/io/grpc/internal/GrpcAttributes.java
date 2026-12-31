@@ -45,5 +45,13 @@ public final class GrpcAttributes {
   public static final Attributes.Key<AuthorityVerifier> ATTR_AUTHORITY_VERIFIER =
           Attributes.Key.create("io.grpc.internal.GrpcAttributes.authorityVerifier");
 
+  /**
+   * The locality of the addresses passed to a load balancing policy. The {@code weighted_target}
+   * policy sets it to each child's name, which under xDS is the locality. Absent when no {@code
+   * weighted_target} policy is above.
+   */
+  public static final Attributes.Key<String> ATTR_LOCALITY =
+      Attributes.Key.create("io.grpc.internal.GrpcAttributes.locality");
+
   private GrpcAttributes() {}
 }

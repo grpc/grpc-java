@@ -99,6 +99,12 @@ public class AltsTsiHandshakerTest {
   }
 
   @Test
+  public void expectsPeerInitiation() {
+    assertFalse(handshakerClient.expectsPeerInitiation());
+    assertTrue(handshakerServer.expectsPeerInitiation());
+  }
+
+  @Test
   public void processBytesFromPeerFalseStart() throws Exception {
     verify(mockClient, never()).startClientHandshake();
     verify(mockClient, never()).startServerHandshake(ArgumentMatchers.<ByteBuffer>any());

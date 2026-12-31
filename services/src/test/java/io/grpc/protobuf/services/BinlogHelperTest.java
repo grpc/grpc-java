@@ -867,6 +867,17 @@ public final class BinlogHelperTest {
   }
 
   @Test
+  public void neverLoggedMetadata_authorization() {
+    Metadata.Key<String> key = Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
+    Metadata metadata = new Metadata();
+    metadata.put(key, "value");
+    MaybeTruncated<io.grpc.binarylog.v1.Metadata.Builder> pair =
+        createMetadataProto(metadata, Integer.MAX_VALUE);
+    assertThat(pair.proto.getEntryList()).isEmpty();
+    assertThat(pair.truncated).isFalse();
+  }
+
+  @Test
   public void logRpcMessage() throws Exception {
     long seq = 1;
     long callId = 1000;

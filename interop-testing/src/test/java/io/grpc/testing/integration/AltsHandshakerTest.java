@@ -88,7 +88,7 @@ public class AltsHandshakerTest {
         .enableUntrustedAltsForTesting()
         .setHandshakerAddressForTesting("localhost:" + handshakerServer.getPort()).build();
     channel = grpcCleanup.register(
-        Grpc.newChannelBuilderForAddress("localhost", testServer.getPort(), channelCredentials)
+        Grpc.newChannelBuilderForAddress("127.0.0.1", testServer.getPort(), channelCredentials)
             .build());
   }
 

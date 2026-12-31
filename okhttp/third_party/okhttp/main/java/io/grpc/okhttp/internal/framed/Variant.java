@@ -35,6 +35,15 @@ public interface Variant {
   FrameReader newReader(BufferedSource source, boolean client);
 
   /**
+   * Like {@link #newReader(BufferedSource, boolean)}, but limits received header blocks based on
+   * {@code maxHeaderListSize} ({@link Integer#MAX_VALUE} disables the limit). The default
+   * implementation ignores the limit.
+   */
+  default FrameReader newReader(BufferedSource source, boolean client, int maxHeaderListSize) {
+    return newReader(source, client);
+  }
+
+  /**
    * @param client true if this is the HTTP client's writer, writing frames to a server.
    */
   FrameWriter newWriter(BufferedSink sink, boolean client);

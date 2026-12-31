@@ -84,6 +84,12 @@ public class NettyTsiHandshakerTest {
   }
 
   @Test
+  public void expectsPeerInitiation() {
+    assertFalse(clientHandshaker.expectsPeerInitiation());
+    assertTrue(serverHandshaker.expectsPeerInitiation());
+  }
+
+  @Test
   public void isInProgress() throws GeneralSecurityException {
     assertTrue(clientHandshaker.isInProgress());
     assertTrue(serverHandshaker.isInProgress());
