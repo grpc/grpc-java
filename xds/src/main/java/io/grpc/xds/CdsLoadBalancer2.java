@@ -275,6 +275,9 @@ final class CdsLoadBalancer2 extends LoadBalancer {
     if (googleGrpc.callCredentials().isPresent()) {
       creds = CompositeChannelCredentials.create(creds, googleGrpc.callCredentials().get());
     }
+    // TODO(shivaspeaks): Reconsider keepalive for the long-lived assignment stream if the
+    // autosharding gRFC A119 in future says which channel settings are required. This builder 
+    // can't set it, so the channel has the parent channel's keepalive, which is off by default.
     ManagedChannelBuilder<?> builder =
         helper.createResolvingOobChannelBuilder(googleGrpc.target(), creds);
     if (!grpcService.initialMetadata().isEmpty()) {
