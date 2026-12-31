@@ -20,8 +20,8 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.google.auto.value.AutoValue;
 import com.google.re2j.Pattern;
-import java.math.BigInteger;
 import java.net.InetAddress;
+import java.util.Arrays;
 import java.util.Locale;
 import javax.annotation.Nullable;
 
@@ -335,14 +335,25 @@ public final class Matchers {
       if (addr.length != cidr.length) {
         return false;
       }
-      BigInteger cidrInt = new BigInteger(1, cidr);
-      BigInteger addrInt = new BigInteger(1, addr);
-
-      int shiftAmount = 8 * cidr.length - prefixLen();
-
-      cidrInt = cidrInt.shiftRight(shiftAmount);
-      addrInt = addrInt.shiftRight(shiftAmount);
-      return cidrInt.equals(addrInt);
+      int prefixLen = prefixLen();
+      if (prefixLen <= 0) {
+        return true;
+      }
+      if (prefixLen >= addr.length * 8) {
+        return Arrays.equals(cidr, addr);
+      }
+      int fullBytes = prefixLen / 8;
+      for (int i = 0; i < fullBytes; i++) {
+        if (cidr[i] != addr[i]) {
+          return false;
+        }
+      }
+      int remainingBits = prefixLen & 7;
+      if (remainingBits == 0) {
+        return true;
+      }
+      int mask = (0xff << (8 - remainingBits)) & 0xff;
+      return ((cidr[fullBytes] ^ addr[fullBytes]) & mask) == 0;
     }
 
     /** Constructs a CidrMatcher with this prefix and prefix length.
