@@ -295,9 +295,9 @@ public final class GrpcAuthorizationEngine {
 
     /**
      * Returns null for unauthenticated connection.
-     * Returns empty string collection if no valid certificate and no
-     * principal names we are interested in.
-     * https://github.com/envoyproxy/envoy/blob/0fae6970ddaf93f024908ba304bbd2b34e997a51/envoy/ssl/connection.h#L70
+     * Returns a collection holding only the empty string if there is no client certificate.
+     * Otherwise returns all the URI SANs, all the DNS SANs and the subject of the client
+     * certificate. Per gRFC A41, a principal name matches if it matches any of them.
      */
     @Nullable
     private Collection<String> getPrincipalNames() {
@@ -318,27 +318,19 @@ public final class GrpcAuthorizationEngine {
         List<String> principalNames = new ArrayList<>();
         if (names != null) {
           for (List<?> name : names) {
-            if (URI_SAN == (Integer) name.get(0)) {
+            int type = (Integer) name.get(0);
+            if (type == URI_SAN || type == DNS_SAN) {
               principalNames.add((String) name.get(1));
             }
-          }
-          if (!principalNames.isEmpty()) {
-            return Collections.unmodifiableCollection(principalNames);
-          }
-          for (List<?> name : names) {
-            if (DNS_SAN == (Integer) name.get(0)) {
-              principalNames.add((String) name.get(1));
-            }
-          }
-          if (!principalNames.isEmpty()) {
-            return Collections.unmodifiableCollection(principalNames);
           }
         }
         if (cert.getSubjectX500Principal() == null
             || cert.getSubjectX500Principal().getName() == null) {
-          return Collections.singleton("");
+          principalNames.add("");
+        } else {
+          principalNames.add(cert.getSubjectX500Principal().getName());
         }
-        return Collections.singleton(cert.getSubjectX500Principal().getName());
+        return Collections.unmodifiableCollection(principalNames);
       } catch (SSLPeerUnverifiedException | CertificateParsingException ex) {
         log.log(Level.FINE, "Unexpected getPrincipalNames error.", ex);
         return Collections.singleton("");
