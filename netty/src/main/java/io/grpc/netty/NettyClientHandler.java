@@ -243,9 +243,16 @@ class NettyClientHandler extends AbstractNettyHandler {
     PingCountingFrameWriter pingCounter;
     frameWriter = pingCounter = new PingCountingFrameWriter(frameWriter);
 
-    StreamBufferingEncoder encoder =
-        new StreamBufferingEncoder(
-            new DefaultHttp2ConnectionEncoder(connection, frameWriter));
+    Http2ConnectionEncoder http2ConnectionEncoder =
+        new DefaultHttp2ConnectionEncoder(connection, frameWriter);
+
+    // Register first so we can inspect pending streams before StreamBufferingEncoder drains them.
+    FlushResetListener flushResetListener = new FlushResetListener();
+    connection.addListener(flushResetListener);
+
+    StreamBufferingEncoder encoder = new StreamBufferingEncoder(http2ConnectionEncoder);
+    // No streams can be closed before the handler is fully initialized.
+    flushResetListener.encoder = encoder;
 
     // Create the local flow controller configured to auto-refill the connection window.
     connection.local().flowController(
@@ -265,6 +272,7 @@ class NettyClientHandler extends AbstractNettyHandler {
     return new NettyClientHandler(
         decoder,
         encoder,
+        flushResetListener,
         settings,
         negotiationLogger,
         lifecycleManager,
@@ -296,9 +304,26 @@ class NettyClientHandler extends AbstractNettyHandler {
     };
   }
 
+  private static final class FlushResetListener extends Http2ConnectionAdapter {
+    private StreamBufferingEncoder encoder;
+    @Nullable private Http2Stream pendingReset;
+
+    @Override
+    public void onStreamClosed(Http2Stream stream) {
+      // A nested close can share the flush of the outer reset.
+      if (pendingReset == null
+          && stream.isResetSent()
+          && encoder.numBufferedStreams() > 0
+          && encoder.connection().local().canOpenStream()) {
+        pendingReset = stream;
+      }
+    }
+  }
+
   private NettyClientHandler(
       Http2ConnectionDecoder decoder,
       Http2ConnectionEncoder encoder,
+      FlushResetListener flushResetListener,
       Http2Settings settings,
       ChannelLogger negotiationLogger,
       ClientTransportLifecycleManager lifecycleManager,
@@ -366,6 +391,13 @@ class NettyClientHandler extends AbstractNettyHandler {
 
       @Override
       public void onStreamClosed(Http2Stream stream) {
+        if (flushResetListener.pendingReset == stream) {
+          flushResetListener.pendingReset = null;
+          // A reset can unblock buffered streams during a flush. Enqueue a no-op so
+          // WriteQueue schedules another flush when the current one finishes.
+          clientWriteQueue.enqueue(() -> { }, true);
+        }
+
         // Although streams with CALL_OPTIONS_RPC_OWNED_BY_BALANCER are not marked as "in-use" in
         // the first place, we don't propagate that option here, and it's safe to reset the in-use
         // state for them, which will be a cheap no-op.

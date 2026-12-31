@@ -283,7 +283,7 @@ final class ExternalProcessorServerInterceptor implements ServerInterceptor {
         new ConcurrentLinkedQueue<>();
     private volatile DataPlaneServerListener wrappedListener;
     private final HeaderMutationFilter mutationFilter;
-    private final HeaderMutator mutator = HeaderMutator.create();
+    private final HeaderMutator mutator = HeaderMutator.HEADER_MUTATOR;
     private final AtomicInteger pendingRequests = new AtomicInteger(0);
     private final ProcessingMode currentProcessingMode;
     private final MethodDescriptor<?, ?> method;

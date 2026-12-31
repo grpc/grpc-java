@@ -16321,8 +16321,9 @@ public class ExternalProcessorServerInterceptorTest {
                           .build());
                   extProcLatch.countDown();
                 } else if (request.hasResponseHeaders()) {
-                  String longVal = com.google.common.base.Strings.repeat(
-                      "a", HeaderValueValidationUtils.MAX_HEADER_LENGTH + 1);
+                  char[] longChars = new char[HeaderValueValidationUtils.MAX_HEADER_LENGTH + 1];
+                  java.util.Arrays.fill(longChars, 'a');
+                  String longVal = new String(longChars);
                   responseObserver.onNext(
                       ProcessingResponse.newBuilder()
                           .setResponseHeaders(
@@ -16435,8 +16436,9 @@ public class ExternalProcessorServerInterceptorTest {
                           .build());
                   extProcLatch.countDown();
                 } else if (request.hasResponseHeaders()) {
-                  String longVal = com.google.common.base.Strings.repeat(
-                      "a", HeaderValueValidationUtils.MAX_HEADER_LENGTH + 1);
+                  char[] longChars = new char[HeaderValueValidationUtils.MAX_HEADER_LENGTH + 1];
+                  java.util.Arrays.fill(longChars, 'a');
+                  String longVal = new String(longChars);
                   responseObserver.onNext(
                       ProcessingResponse.newBuilder()
                           .setResponseHeaders(

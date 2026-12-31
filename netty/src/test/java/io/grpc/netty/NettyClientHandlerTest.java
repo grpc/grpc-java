@@ -81,6 +81,7 @@ import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.EventLoop;
 import io.netty.handler.codec.http2.DefaultHttp2Connection;
@@ -296,6 +297,75 @@ public class NettyClientHandlerTest extends NettyHandlerTestBase<NettyClientHand
     verify(mockKeepAliveManager, times(1)).onTransportActive(); // onStreamActive
     verify(mockKeepAliveManager, times(1)).onTransportIdle(); // onStreamClosed
     verifyNoMoreInteractions(mockKeepAliveManager);
+  }
+
+  @Test
+  public void cancelActiveStreamShouldFlushBufferedStream() throws Exception {
+    receiveMaxConcurrentStreams(1);
+    assertTrue(createStream().isSuccess());
+    TransportStateImpl buffered = new TransportStateImpl(
+        handler(), channel().eventLoop(), DEFAULT_MAX_MESSAGE_SIZE, transportTracer);
+    buffered.setListener(mock(ClientStreamListener.class));
+    ChannelFuture headers =
+        writeQueue().enqueue(newCreateStreamCommand(grpcHeaders, buffered), false);
+    ChannelFuture data = enqueue(new SendGrpcFrameCommand(buffered, content(), true));
+    assertFalse(headers.isDone());
+    assertFalse(data.isDone());
+
+    assertTrue(cancelStream(Status.CANCELLED).isSuccess());
+
+    // Both frames must be flushed without further traffic on the connection.
+    assertTrue(headers.isSuccess());
+    assertTrue(data.isSuccess());
+  }
+
+  @Test
+  public void resetShouldFlushStreamBufferedWhileCloseIsPending() throws Exception {
+    receiveMaxConcurrentStreams(1);
+    assertTrue(createStream().isSuccess());
+    Http2Stream active = connection().stream(STREAM_ID);
+    ChannelPromise closeFuture = channel().newPromise();
+    active.resetSent();
+    handler().closeStream(active, closeFuture);
+
+    TransportStateImpl buffered = new TransportStateImpl(
+        handler(), channel().eventLoop(), DEFAULT_MAX_MESSAGE_SIZE, transportTracer);
+    buffered.setListener(mock(ClientStreamListener.class));
+    ChannelFuture headers = enqueue(newCreateStreamCommand(grpcHeaders, buffered));
+    assertFalse(headers.isDone());
+    closeFuture.setSuccess();
+    channel().runPendingTasks();
+    assertTrue(headers.isSuccess());
+  }
+
+  @Test
+  public void cancelDoesNotFlushAgainWhenStreamLimitIsZero() throws Exception {
+    receiveMaxConcurrentStreams(1);
+    assertTrue(createStream().isSuccess());
+    TransportStateImpl buffered = new TransportStateImpl(
+        handler(), channel().eventLoop(), DEFAULT_MAX_MESSAGE_SIZE, transportTracer);
+    buffered.setListener(mock(ClientStreamListener.class));
+    ChannelFuture headers = enqueue(newCreateStreamCommand(grpcHeaders, buffered));
+    receiveMaxConcurrentStreams(0);
+    FlushCounter counter = new FlushCounter();
+    channel().pipeline().addLast(counter);
+
+    assertTrue(cancelStream(Status.CANCELLED).isSuccess());
+    assertFalse(headers.isDone());
+    assertEquals(1, counter.count);
+
+    receiveMaxConcurrentStreams(1);
+    assertTrue(headers.isSuccess());
+  }
+
+  private static final class FlushCounter extends ChannelOutboundHandlerAdapter {
+    int count;
+
+    @Override
+    public void flush(ChannelHandlerContext ctx) {
+      count++;
+      ctx.flush();
+    }
   }
 
   @Test
