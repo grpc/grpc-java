@@ -158,7 +158,8 @@ public final class CelEnvironmentTest {
     // Ensure "te" is also excluded from keySet() and size()
     assertThat(headers.keySet()).doesNotContain("te");
     assertThat(headers.keySet()).doesNotContain("TE");
-    assertThat(headers.size()).isEqualTo(4); // Pseudo (:method, :path, :authority) + "host" = 4
+    // Pseudo (:method, :path, :authority) + "host" + "content-type" = 5
+    assertThat(headers.size()).isEqualTo(5);
   }
 
   @Test
@@ -336,8 +337,50 @@ public final class CelEnvironmentTest {
 
     HeadersWrapper headers = new HeadersWrapper(context);
     
-    // 2 custom headers + 3 pseudo headers (:method, :authority, :path) + "host" alias = 6
-    assertThat(headers.size()).isEqualTo(6);
+    // 2 custom headers + 3 pseudo headers (:method, :authority, :path) + "host" alias
+    // + "content-type" = 7
+    assertThat(headers.size()).isEqualTo(7);
+  }
+
+  @Test
+  public void headersWrapper_nullHost_omittedFromContainsKeySetAndSize() {
+    Metadata metadata = new Metadata();
+    metadata.put(Metadata.Key.of("x-custom", Metadata.ASCII_STRING_MARSHALLER), "v");
+    metadata.put(Metadata.Key.of("host", Metadata.ASCII_STRING_MARSHALLER), "ignored");
+    MatchContext context = MatchContext.newBuilder()
+        .setMetadata(metadata)
+        .setPath("/p")
+        .setMethod("POST")
+        .build();
+
+    HeadersWrapper headers = new HeadersWrapper(context);
+    assertThat(headers.get("host")).isNull();
+    assertThat(headers.get(":authority")).isNull();
+    assertThat(headers.containsKey("host")).isFalse();
+    assertThat(headers.containsKey(":authority")).isFalse();
+    assertThat(headers.containsKey(":path")).isTrue();
+    assertThat(headers.containsKey(":method")).isTrue();
+    assertThat(headers.containsKey("x-custom")).isTrue();
+    assertThat(headers.keySet()).containsExactly("x-custom", ":path", ":method", "content-type");
+    assertThat(headers.size()).isEqualTo(4);
+  }
+
+  @Test
+  public void headersWrapper_contentType_prefersMetadataOverDefault() {
+    Metadata metadata = new Metadata();
+    HeadersWrapper headers =
+        new HeadersWrapper(MatchContext.newBuilder().setMetadata(metadata).build());
+    assertThat(headers.get("content-type")).isEqualTo("application/grpc");
+    assertThat(headers.containsKey("content-type")).isTrue();
+    assertThat(headers.keySet()).containsExactly(":method", "content-type");
+    assertThat(headers.size()).isEqualTo(2);
+
+    metadata.put(Metadata.Key.of("content-type", Metadata.ASCII_STRING_MARSHALLER),
+        "application/grpc+proto");
+    assertThat(headers.get("content-type")).isEqualTo("application/grpc+proto");
+    assertThat(headers.containsKey("content-type")).isTrue();
+    assertThat(headers.keySet()).containsExactly(":method", "content-type");
+    assertThat(headers.size()).isEqualTo(2);
   }
 
   @Test

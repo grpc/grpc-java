@@ -24,15 +24,21 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput;
 import io.grpc.Metadata;
 import java.util.Locale;
+import java.util.regex.Pattern;
+import javax.annotation.Nullable;
 
 /**
  * MatchInput for extracting HTTP headers.
  */
 final class HeaderMatchInput implements MatchInput {
-  private static final BaseEncoding BASE64 = BaseEncoding.base64();
+  private static final BaseEncoding BASE64 = BaseEncoding.base64().omitPadding();
+  // The characters Metadata.Key allows, after the leading colon.
+  private static final Pattern PSEUDO_HEADER_NAME = Pattern.compile(":[a-z0-9._-]+");
+
   private final String headerName;
-  private final Metadata.Key<byte[]> binaryKey;
-  private final Metadata.Key<String> stringKey;
+  // Both are null for pseudo-headers, "te", and HeadersWrapper.RESERVED_HEADERS.
+  @Nullable private final Metadata.Key<byte[]> binaryKey;
+  @Nullable private final Metadata.Key<String> stringKey;
 
   static final String TYPE_URL =
       "type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput";
@@ -46,23 +52,30 @@ final class HeaderMatchInput implements MatchInput {
     if (!headerName.equals(headerName.toLowerCase(Locale.ROOT))) {
       throw new IllegalArgumentException("Header name must be lowercase: " + headerName);
     }
+    boolean pseudo = headerName.startsWith(":");
+    if (pseudo && !PSEUDO_HEADER_NAME.matcher(headerName).matches()) {
+      throw new IllegalArgumentException("Invalid header name: " + headerName);
+    }
+    if (pseudo || "te".equals(headerName) || HeadersWrapper.RESERVED_HEADERS.contains(headerName)) {
+      binaryKey = null;
+      stringKey = null;
+      return;
+    }
+    boolean binary = headerName.endsWith(Metadata.BINARY_HEADER_SUFFIX);
     try {
-      if (headerName.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
-        this.binaryKey = Metadata.Key.of(headerName, Metadata.BINARY_BYTE_MARSHALLER);
-        this.stringKey = null;
-      } else {
-        this.binaryKey = null;
-        this.stringKey = Metadata.Key.of(headerName, Metadata.ASCII_STRING_MARSHALLER);
-      }
+      binaryKey = binary ? Metadata.Key.of(headerName, Metadata.BINARY_BYTE_MARSHALLER) : null;
+      stringKey = binary ? null : Metadata.Key.of(headerName, Metadata.ASCII_STRING_MARSHALLER);
     } catch (IllegalArgumentException e) {
       throw new IllegalArgumentException("Invalid header name: " + headerName, e);
     }
   }
-    
+
   @Override
+  @Nullable
   public String apply(MatchContext context) {
-    if ("te".equals(headerName)) {
-      return null;
+    if (stringKey != null) {
+      Iterable<String> values = context.getMetadata().getAll(stringKey);
+      return values != null ? String.join(",", values) : null;
     }
     if (binaryKey != null) {
       Iterable<byte[]> values = context.getMetadata().getAll(binaryKey);
@@ -80,12 +93,7 @@ final class HeaderMatchInput implements MatchInput {
       }
       return sb.toString();
     }
-    Metadata metadata = context.getMetadata();
-    Iterable<String> values = metadata.getAll(stringKey);
-    if (values == null) {
-      return null;
-    }
-    return String.join(",", values);
+    return HeadersWrapper.getReservedHeader(context, headerName);
   }
 
   @Override

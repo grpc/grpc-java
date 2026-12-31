@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.io.BaseEncoding;
 import com.google.errorprone.annotations.DoNotCall;
 import io.grpc.Metadata;
+import io.grpc.internal.GrpcUtil;
 import java.util.AbstractMap;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -29,12 +30,32 @@ import javax.annotation.Nullable;
  * Supports efficient lookup of headers and pseudo-headers without unnecessary copying.
  */
 final class HeadersWrapper extends AbstractMap<String, String> {
-  private static final ImmutableSet<String> PSEUDO_HEADERS =
-      ImmutableSet.of(":method", ":authority", ":path");
+  static final ImmutableSet<String> RESERVED_HEADERS =
+      ImmutableSet.of(":method", ":authority", ":path", "host", "content-type");
   private final MatchContext context;
 
   HeadersWrapper(MatchContext context) {
     this.context = context;
+  }
+
+  @Nullable
+  static String getReservedHeader(MatchContext context, String headerName) {
+    switch (headerName) {
+      case ":method":
+        return context.getMethod();
+      case ":authority":
+      case "host":
+        return context.getHost();
+      case ":path":
+        return context.getPath();
+      case "content-type":
+        // gRFC A41: use the value the client sent, which servers have in Metadata. On the client
+        // the transport adds this header after filters run, so fall back to what it will send.
+        Iterable<String> values = context.getMetadata().getAll(GrpcUtil.CONTENT_TYPE_KEY);
+        return values != null ? String.join(",", values) : GrpcUtil.CONTENT_TYPE_GRPC;
+      default:
+        return null;
+    }
   }
 
   @Override
@@ -50,13 +71,10 @@ final class HeadersWrapper extends AbstractMap<String, String> {
     if (headerName.equals("te")) {
       return null;
     }
-    switch (headerName) {
-      case ":method": return context.getMethod();
-      case ":authority": return context.getHost();
-      case "host": return context.getHost();
-      case ":path": return context.getPath();
-      default: return getHeader(headerName);
+    if (RESERVED_HEADERS.contains(headerName)) {
+      return getReservedHeader(context, headerName);
     }
+    return getHeader(headerName);
   }
 
   @Nullable
@@ -102,8 +120,8 @@ final class HeadersWrapper extends AbstractMap<String, String> {
     if (headerName.equals("te")) {
       return false;
     }
-    if (PSEUDO_HEADERS.contains(headerName) || headerName.equals("host")) {
-      return true;
+    if (RESERVED_HEADERS.contains(headerName)) {
+      return getReservedHeader(context, headerName) != null;
     }
     try {
       if (headerName.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
@@ -136,15 +154,17 @@ final class HeadersWrapper extends AbstractMap<String, String> {
     for (String key : context.getMetadata().keys()) {
       String lowerKey = key.toLowerCase(java.util.Locale.ROOT);
       // Filter out any keys we provide specialized aliases/values for.
-      if (!lowerKey.equals("te") 
-          && !lowerKey.equals("host") 
-          && !PSEUDO_HEADERS.contains(lowerKey)
+      if (!lowerKey.equals("te")
+          && !RESERVED_HEADERS.contains(lowerKey)
           && isMetadataKeyResolvable(lowerKey)) {
         builder.add(key);
       }
     }
-    builder.addAll(PSEUDO_HEADERS);
-    builder.add("host");
+    for (String reserved : RESERVED_HEADERS) {
+      if (getReservedHeader(context, reserved) != null) {
+        builder.add(reserved);
+      }
+    }
     return builder.build();
   }
 
@@ -153,14 +173,18 @@ final class HeadersWrapper extends AbstractMap<String, String> {
     int count = 0;
     for (String key : context.getMetadata().keys()) {
       String lowerKey = key.toLowerCase(java.util.Locale.ROOT);
-      if (!lowerKey.equals("te") 
-          && !lowerKey.equals("host") 
-          && !PSEUDO_HEADERS.contains(lowerKey)
+      if (!lowerKey.equals("te")
+          && !RESERVED_HEADERS.contains(lowerKey)
           && isMetadataKeyResolvable(lowerKey)) {
         count++;
       }
     }
-    return count + PSEUDO_HEADERS.size() + 1; // +1 for "host" alias
+    for (String reserved : RESERVED_HEADERS) {
+      if (getReservedHeader(context, reserved) != null) {
+        count++;
+      }
+    }
+    return count;
   }
 
   @Override
