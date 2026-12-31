@@ -96,6 +96,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nonnull;
 import org.junit.After;
 import org.junit.Before;
@@ -317,6 +318,40 @@ public class RlsLoadBalancerTest {
     assertThat(res.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
     assertThat(subchannelIsReady(res.getSubchannel())).isFalse();
     verifyLongCounterAdd("grpc.lb.rls.target_picks", 1, 1, "wilderness", "fail");
+  }
+
+  @Test
+  public void backendReceivesRlsHeaderData() throws Exception {
+    String serverName = "fake-bigtable.googleapis.com";
+    AtomicReference<Metadata> receivedHeaders = new AtomicReference<>();
+    grpcCleanupRule.register(
+        InProcessServerBuilder.forName(serverName)
+            .addService(fakeRlsServerImpl)
+            .addService(ServerServiceDefinition.builder("com.google")
+                .addMethod(fakeRescueMethod, (call, headers) -> {
+                  receivedHeaders.set(headers);
+                  call.sendHeaders(new Metadata());
+                  call.sendMessage(null);
+                  call.close(Status.OK, new Metadata());
+                  return new ServerCall.Listener<Void>() {};
+                })
+                .build())
+            .directExecutor()
+            .build()
+            .start());
+    ManagedChannel channel = grpcCleanupRule.register(
+        InProcessChannelBuilder.forName(serverName)
+            // Match the host key in the fake RLS server's lookup table.
+            .overrideAuthority(serverName)
+            .defaultServiceConfig(parseJson(getServiceConfigJsonStr()))
+            .directExecutor()
+            .build());
+
+    ClientCalls.blockingUnaryCall(channel, fakeRescueMethod,
+        CallOptions.DEFAULT.withDeadlineAfter(10, TimeUnit.SECONDS), null);
+
+    assertThat(receivedHeaders.get().getAll(CachingRlsLbClient.RLS_DATA_KEY))
+        .containsExactly("you are safe");
   }
 
   @Test
