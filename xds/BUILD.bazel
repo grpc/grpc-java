@@ -27,6 +27,7 @@ java_library(
         "//alts",
         "//api",
         "//auth",
+        "//autosharding",
         "//context",
         "//core:internal",
         "//netty",
