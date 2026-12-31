@@ -308,21 +308,21 @@ abstract class Inbound<L extends StreamListener, T extends BinderTransport>
   @GuardedBy("this")
   protected abstract void deliverCloseAbnormal(Status status);
 
-  final void onTransportReady() {
+  void onTransportReady() {
     // Report transport readiness to the listener, and the outbound data.
-    Outbound outbound = null;
-    StreamListener listener = null;
+    Outbound outbound;
     synchronized (this) {
-      // closed() is always the listener's final callback.
-      if (!isClosed()) {
-        listener = this.listener;
+      if (isClosed()) {
+        return;
       }
-      // But poke the Outbound even if we're closed since a server stream's close could be sitting
-      // in it, blocked on flow control.
+      if (listener != null) {
+        listener.onReady();
+      }
+      // The listener may have cancelled or closed the stream in onReady().
+      if (isClosed()) {
+        return;
+      }
       outbound = this.outbound;
-    }
-    if (listener != null) {
-      listener.onReady();
     }
     if (outbound != null) {
       try {
@@ -718,12 +718,34 @@ abstract class Inbound<L extends StreamListener, T extends BinderTransport>
       }
     }
 
-    @GuardedBy("this")
-    void onCloseSent(Status status) {
-      if (!isClosed()) {
-        onDeliveryState(State.CLOSED);
-        statsTraceContext.streamClosed(status);
-        listener.closed(Status.OK);
+    @Override
+    void onTransportReady() {
+      super.onTransportReady();
+      closeIfSuffixSent();
+    }
+
+    void closeIfSuffixSent() {
+      Outbound.ServerOutbound outbound;
+      synchronized (this) {
+        if (isClosed()) {
+          return;
+        }
+        outbound = (Outbound.ServerOutbound) this.outbound;
+      }
+      if (outbound == null) {
+        return;
+      }
+      Status status;
+      synchronized (outbound) {
+        status = outbound.getCloseStatusIfSent();
+      }
+      synchronized (this) {
+        if (status != null && !isClosed()) {
+          onDeliveryState(State.CLOSED);
+          unregister();
+          statsTraceContext.streamClosed(status);
+          listener.closed(Status.OK);
+        }
       }
     }
   }
