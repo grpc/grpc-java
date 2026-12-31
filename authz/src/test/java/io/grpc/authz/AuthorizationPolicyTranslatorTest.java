@@ -101,6 +101,62 @@ public class AuthorizationPolicyTranslatorTest {
   }
 
   @Test
+  public void duplicateRuleName() throws Exception {
+    String policy = "{"
+        + " \"name\" : \"authz\" ,"
+        + " \"deny_rules\" : ["
+        + "   {"
+        + "     \"name\": \"deny_policy\","
+        + "     \"request\": { \"paths\": [\"/pkg.Service/Secret\"] }"
+        + "   },"
+        + "   {"
+        + "     \"name\": \"deny_policy\","
+        + "     \"request\": { \"paths\": [\"/pkg.Service/Admin\"] }"
+        + "   }"
+        + " ],"
+        + " \"allow_rules\" : [ { \"name\": \"allow_all\" } ]"
+        + "}";
+    assertInvalid(policy, "duplicate rule name \"deny_policy\"");
+  }
+
+  @Test
+  public void unknownFields() throws Exception {
+    assertInvalid(
+        "{ \"name\": \"authz\","
+            + " \"deny_rule\": [ { \"name\": \"deny\" } ],"
+            + " \"allow_rules\": [ { \"name\": \"allow_all\" } ] }",
+        "Authorization policy contains unknown field \"deny_rule\"");
+    assertInvalid(
+        policyWithAllowRule("\"sources\": { \"principals\": [\"spiffe://foo.com\"] }"),
+        "rule \"allow\" contains unknown field \"sources\"");
+    assertInvalid(
+        policyWithAllowRule("\"source\": { \"principal\": [\"spiffe://foo.com\"] }"),
+        "\"source\" contains unknown field \"principal\"");
+    assertInvalid(
+        policyWithAllowRule("\"request\": { \"path\": [\"/pkg.Service/Foo\"] }"),
+        "\"request\" contains unknown field \"path\"");
+    assertInvalid(
+        policyWithAllowRule(
+            "\"request\": { \"headers\": ["
+                + " { \"key\": \"foo\", \"values\": [\"bar\"], \"invert\": true } ] }"),
+        "\"headers\" contains unknown field \"invert\"");
+  }
+
+  private static String policyWithAllowRule(String fields) {
+    return "{ \"name\": \"authz\","
+        + " \"allow_rules\": [ { \"name\": \"allow\", " + fields + " } ] }";
+  }
+
+  private static void assertInvalid(String policy, String message) throws Exception {
+    try {
+      AuthorizationPolicyTranslator.translate(policy);
+      fail("exception expected");
+    } catch (IllegalArgumentException iae) {
+      assertThat(iae).hasMessageThat().isEqualTo(message);
+    }
+  }
+
+  @Test
   public void missingSourceAndRequest() throws Exception {
     String policy = "{"
         + " \"name\" : \"authz\" ,"
