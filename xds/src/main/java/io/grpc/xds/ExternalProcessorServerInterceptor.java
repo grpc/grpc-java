@@ -1320,6 +1320,8 @@ final class ExternalProcessorServerInterceptor implements ServerInterceptor {
     @Override
     public void sendMessage(InputStream message) {
       if (dataPlaneCallClosed.get()) {
+        // The message is dropped; release any buffers backing it.
+        GrpcUtil.closeQuietly(message);
         return;
       }
 
@@ -1329,7 +1331,12 @@ final class ExternalProcessorServerInterceptor implements ServerInterceptor {
       }
 
       try {
-        ByteString bodyByteString = outboundStreamToByteString(message);
+        ByteString bodyByteString;
+        try {
+          bodyByteString = outboundStreamToByteString(message);
+        } finally {
+          GrpcUtil.closeQuietly(message);
+        }
         ProcessingRequest requestToSend = null;
         boolean sendRawImmediately = false;
 
