@@ -80,6 +80,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.annotation.concurrent.GuardedBy;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -261,11 +262,48 @@ public class ExternalProcessorServerInterceptorTest {
             InProcessChannelBuilder.forName(dataPlaneServerName).directExecutor().build());
   }
 
+  /**
+   * A minimal raw {@link ServerCall} for driving the interceptor directly. Unlike the base
+   * {@link ServerCall#triggerEvent}, which is a no-op, it delivers triggered events to the
+   * listener returned by {@code interceptCall} (see {@link #startCall}), as a real transport would.
+   * Events triggered before that listener is known (i.e. during {@code interceptCall}) are queued
+   * and delivered, in order, once it is set.
+   */
   private static class SimpleServerCall extends ServerCall<InputStream, InputStream> {
     private final MethodDescriptor<InputStream, InputStream> method;
+    private final Object lock = new Object();
+    @GuardedBy("lock")
+    private ServerCall.Listener<InputStream> listener;
+    @GuardedBy("lock")
+    private final List<Object> pendingEvents = new ArrayList<>();
 
     SimpleServerCall(MethodDescriptor<InputStream, InputStream> method) {
       this.method = method;
+    }
+
+    void setListener(ServerCall.Listener<InputStream> listener) {
+      List<Object> toDeliver;
+      synchronized (lock) {
+        this.listener = listener;
+        toDeliver = new ArrayList<>(pendingEvents);
+        pendingEvents.clear();
+      }
+      for (Object event : toDeliver) {
+        listener.onEvent(event);
+      }
+    }
+
+    @Override
+    public void triggerEvent(Object event) {
+      ServerCall.Listener<InputStream> current;
+      synchronized (lock) {
+        current = listener;
+        if (current == null) {
+          pendingEvents.add(event);
+          return;
+        }
+      }
+      current.onEvent(event);
     }
 
     @Override
@@ -289,6 +327,22 @@ public class ExternalProcessorServerInterceptorTest {
     public MethodDescriptor<InputStream, InputStream> getMethodDescriptor() {
       return method;
     }
+  }
+
+  /**
+   * Starts a call through the interceptor and, for a {@link SimpleServerCall}, connects the
+   * returned listener so that events the interceptor triggers on the call are delivered.
+   */
+  private static ServerCall.Listener<InputStream> startCall(
+      ExternalProcessorServerInterceptor interceptor,
+      ServerCall<InputStream, InputStream> call,
+      Metadata headers,
+      ServerCallHandler<InputStream, InputStream> next) {
+    ServerCall.Listener<InputStream> listener = interceptor.interceptCall(call, headers, next);
+    if (call instanceof SimpleServerCall) {
+      ((SimpleServerCall) call).setListener(listener);
+    }
+    return listener;
   }
 
   private static class InProcessNameResolverProvider extends NameResolverProvider {
@@ -574,7 +628,7 @@ public class ExternalProcessorServerInterceptorTest {
         };
 
     try {
-      interceptor.interceptCall(
+      startCall(interceptor, 
           new SimpleServerCall(METHOD_SAY_HELLO_RAW), new Metadata(), nextHandler);
 
       assertThat(capturedExecutor.get()).isNotNull();
@@ -694,7 +748,7 @@ public class ExternalProcessorServerInterceptorTest {
         };
 
     try {
-      interceptor.interceptCall(
+      startCall(interceptor, 
           new SimpleServerCall(METHOD_SAY_HELLO_RAW), new Metadata(), nextHandler);
 
       assertThat(capturedDeadline.get()).isNotNull();
@@ -809,9 +863,7 @@ public class ExternalProcessorServerInterceptorTest {
     try {
       @SuppressWarnings("unchecked")
       ServerCall.Listener<InputStream> serverListener =
-          (ServerCall.Listener<InputStream>)
-              (ServerCall.Listener<?>)
-                  interceptor.interceptCall(dummyCall, new Metadata(), nextHandler);
+          startCall(interceptor, dummyCall, new Metadata(), nextHandler);
 
       // Invoke onMessage() while the call is IDLE (headers response has not been sent)
       byte[] messageBytes = "hello".getBytes(StandardCharsets.UTF_8);
@@ -925,7 +977,7 @@ public class ExternalProcessorServerInterceptorTest {
     SimpleServerCall dummyCall = new SimpleServerCall(METHOD_SAY_HELLO_RAW);
     try {
       ServerCall.Listener<InputStream> serverListener =
-          interceptor.interceptCall(dummyCall, new Metadata(), nextHandler);
+          startCall(interceptor, dummyCall, new Metadata(), nextHandler);
 
       byte[] messageBytes = "hello".getBytes(StandardCharsets.UTF_8);
       serverListener.onMessage(new ByteArrayInputStream(messageBytes));
@@ -2089,9 +2141,7 @@ public class ExternalProcessorServerInterceptorTest {
 
     @SuppressWarnings("unchecked")
     ServerCall.Listener<InputStream> serverListener =
-        (ServerCall.Listener<InputStream>)
-            (ServerCall.Listener<?>)
-                interceptor.interceptCall(dummyCall, new Metadata(), dummyNext);
+        startCall(interceptor, dummyCall, new Metadata(), dummyNext);
 
     // Invocate onMessage() while the call is IDLE (headers response has not been sent)
     byte[] messageBytes = "hello".getBytes(StandardCharsets.UTF_8);
@@ -2192,9 +2242,7 @@ public class ExternalProcessorServerInterceptorTest {
     try {
       @SuppressWarnings("unchecked")
       ServerCall.Listener<InputStream> serverListener =
-          (ServerCall.Listener<InputStream>)
-              (ServerCall.Listener<?>)
-                  interceptor.interceptCall(dummyCall, new Metadata(), dummyNext);
+          startCall(interceptor, dummyCall, new Metadata(), dummyNext);
 
       // Invocate onMessage() while the call is IDLE (headers response has not been sent)
       byte[] messageBytes = "hello".getBytes(StandardCharsets.UTF_8);
@@ -6720,7 +6768,7 @@ public class ExternalProcessorServerInterceptorTest {
         };
 
     try {
-      interceptor.interceptCall(rawCall, new Metadata(), nextHandler);
+      startCall(interceptor, rawCall, new Metadata(), nextHandler);
 
       // Wait for activation (ext_proc response received)
       long startTime = System.currentTimeMillis();
@@ -6841,7 +6889,7 @@ public class ExternalProcessorServerInterceptorTest {
     final AtomicReference<ServerCall<InputStream, InputStream>> interceptedCallRef =
         new AtomicReference<>();
     try {
-      interceptor.interceptCall(
+      startCall(interceptor, 
           rawCall,
           new Metadata(),
           (call, headers) -> {
@@ -6961,7 +7009,7 @@ public class ExternalProcessorServerInterceptorTest {
     final AtomicReference<ServerCall<InputStream, InputStream>> interceptedCallRef =
         new AtomicReference<>();
     try {
-      interceptor.interceptCall(
+      startCall(interceptor, 
           rawCall,
           new Metadata(),
           (call, headers) -> {
@@ -7104,7 +7152,7 @@ public class ExternalProcessorServerInterceptorTest {
         };
 
     try {
-      interceptor.interceptCall(
+      startCall(interceptor, 
           new SimpleServerCall(METHOD_SAY_HELLO_RAW), new Metadata(), nextHandler);
 
       // Wait for sidecar call to start and listener to be captured
@@ -7226,7 +7274,7 @@ public class ExternalProcessorServerInterceptorTest {
         };
 
     try {
-      interceptor.interceptCall(
+      startCall(interceptor, 
           new SimpleServerCall(METHOD_SAY_HELLO_RAW), new Metadata(), nextHandler);
 
       assertThat(drainLatch.await(5, TimeUnit.SECONDS)).isTrue();
@@ -7382,7 +7430,7 @@ public class ExternalProcessorServerInterceptorTest {
         };
 
     try {
-      interceptor.interceptCall(
+      startCall(interceptor, 
           rawCall,
           new Metadata(),
           (call, headers) -> {
@@ -7592,7 +7640,7 @@ public class ExternalProcessorServerInterceptorTest {
 
     try {
       ServerCall.Listener<InputStream> interceptedListener =
-          interceptor.interceptCall(
+          startCall(interceptor, 
               rawCall,
               new Metadata(),
               (call, headers) -> {
@@ -7797,7 +7845,7 @@ public class ExternalProcessorServerInterceptorTest {
         };
 
     try {
-      interceptor.interceptCall(
+      startCall(interceptor, 
           rawCall,
           new Metadata(),
           (call, headers) -> {
@@ -8056,7 +8104,7 @@ public class ExternalProcessorServerInterceptorTest {
         };
 
     try {
-      interceptor.interceptCall(
+      startCall(interceptor, 
           rawCall,
           new Metadata(),
           (call, headers) -> {
@@ -8290,7 +8338,7 @@ public class ExternalProcessorServerInterceptorTest {
 
     try {
       ServerCall.Listener<InputStream> interceptedListener =
-          interceptor.interceptCall(
+          startCall(interceptor, 
               rawCall,
               new Metadata(),
               (call, headers) -> {
@@ -8518,7 +8566,7 @@ public class ExternalProcessorServerInterceptorTest {
 
     try {
       ServerCall.Listener<InputStream> interceptedListener =
-          interceptor.interceptCall(
+          startCall(interceptor, 
               rawCall,
               new Metadata(),
               (call, headers) -> {
@@ -8711,7 +8759,7 @@ public class ExternalProcessorServerInterceptorTest {
 
     try {
       ServerCall.Listener<InputStream> interceptedListener =
-          interceptor.interceptCall(
+          startCall(interceptor, 
               rawCall,
               new Metadata(),
               (call, headers) -> {
@@ -8833,7 +8881,7 @@ public class ExternalProcessorServerInterceptorTest {
         };
 
     try {
-      interceptor.interceptCall(
+      startCall(interceptor, 
           rawCall,
           new Metadata(),
           (call, headers) -> {
@@ -9178,7 +9226,7 @@ public class ExternalProcessorServerInterceptorTest {
         };
 
     try {
-      interceptor.interceptCall(rawCall, new Metadata(), nextHandler);
+      startCall(interceptor, rawCall, new Metadata(), nextHandler);
 
       // Wait for sidecar call to start and listener to be captured
       long startTime = System.currentTimeMillis();
@@ -9327,7 +9375,7 @@ public class ExternalProcessorServerInterceptorTest {
         };
 
     try {
-      interceptor.interceptCall(rawCall, new Metadata(), nextHandler);
+      startCall(interceptor, rawCall, new Metadata(), nextHandler);
 
       assertThat(drainLatch.await(5, TimeUnit.SECONDS)).isTrue();
       assertThat(interceptedCallRef.get()).isNotNull();
@@ -9477,7 +9525,7 @@ public class ExternalProcessorServerInterceptorTest {
 
     try {
       ServerCall.Listener<InputStream> rawListener =
-          interceptor.interceptCall(rawCall, new Metadata(), nextHandler);
+          startCall(interceptor, rawCall, new Metadata(), nextHandler);
 
       assertThat(drainLatch.await(5, TimeUnit.SECONDS)).isTrue();
       assertThat(interceptedCallRef.get()).isNotNull();
@@ -12779,7 +12827,7 @@ public class ExternalProcessorServerInterceptorTest {
 
     try {
       ServerCall.Listener<InputStream> listener =
-          interceptor.interceptCall(rawCall, new Metadata(), nextHandler);
+          startCall(interceptor, rawCall, new Metadata(), nextHandler);
 
       // Client cancels the RPC
       listener.onCancel();
@@ -12918,7 +12966,7 @@ public class ExternalProcessorServerInterceptorTest {
         };
 
     try {
-      interceptor.interceptCall(rawCall, new Metadata(), nextHandler);
+      startCall(interceptor, rawCall, new Metadata(), nextHandler);
 
       // Wait for sidecar call to start and listener to be captured
       long startTime = System.currentTimeMillis();
@@ -13078,7 +13126,7 @@ public class ExternalProcessorServerInterceptorTest {
         };
 
     try {
-      interceptor.interceptCall(rawCall, new Metadata(), nextHandler);
+      startCall(interceptor, rawCall, new Metadata(), nextHandler);
 
       // Wait for sidecar call to start and listener to be captured
       long startTime = System.currentTimeMillis();
@@ -18840,7 +18888,7 @@ public class ExternalProcessorServerInterceptorTest {
 
     try {
       ServerCall.Listener<InputStream> interceptorListener =
-          interceptor.interceptCall(rawCall, new Metadata(), nextHandler);
+          startCall(interceptor, rawCall, new Metadata(), nextHandler);
 
       Metadata responseHeaders = new Metadata();
       interceptedCallRef.get().sendHeaders(responseHeaders);

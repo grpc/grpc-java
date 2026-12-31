@@ -238,7 +238,6 @@ final class ExternalProcessorServerInterceptor implements ServerInterceptor {
       extends SimpleForwardingServerCall<InputStream, InputStream> {
 
     private final ServerCall<InputStream, InputStream> rawCall;
-    private final boolean isSimpleServerCall;
     private final ExternalProcessorGrpc.ExternalProcessorStub extProcStub;
     private final ExternalProcessorFilterConfig config;
     private final ScheduledExecutorService scheduler;
@@ -429,25 +428,6 @@ final class ExternalProcessorServerInterceptor implements ServerInterceptor {
 
     boolean isExtProcStreamFailed() {
       return extProcStreamState.get().isFailed();
-    }
-
-    private boolean isSimpleServerCall(Class<?> clazz) {
-      if (clazz == null) {
-        return false;
-      }
-      if (clazz.getName().contains("SimpleServerCall")) {
-        return true;
-      }
-      return isSimpleServerCall(clazz.getSuperclass());
-    }
-
-    @Override
-    public void triggerEvent(Object event) {
-      if (isSimpleServerCall(rawCall.getClass())) {
-        wrappedListener.onEvent(event);
-      } else {
-        super.triggerEvent(event);
-      }
     }
 
     private void activateCall() {
