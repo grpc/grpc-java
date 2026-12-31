@@ -65,6 +65,7 @@ import io.grpc.xds.Filter.FilterContext;
 import io.grpc.xds.client.Bootstrapper;
 import io.grpc.xds.client.EnvoyProtoData.Node;
 import io.grpc.xds.internal.grpcservice.CachedChannelManager;
+import io.grpc.xds.internal.grpcservice.HeaderValueValidationUtils;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -161,6 +162,21 @@ public class ExternalProcessorServerInterceptorTest {
           .setResponseMarshaller(new InputStreamMarshaller())
           .build();
 
+  /**
+   * A request/response method served by the unary {@link DataPlaneServiceHandler#sayHello}
+   * handler, but declared as streaming. Since gRPC defers delivering the request of a unary call
+   * until the client half-closes, tests that need the interceptor to see request messages before
+   * the client half-closes (or to see more than one message) use this method instead of
+   * {@link #METHOD_SAY_HELLO_RAW}.
+   */
+  private static final MethodDescriptor<InputStream, InputStream> METHOD_SAY_HELLO_EAGER =
+      MethodDescriptor.<InputStream, InputStream>newBuilder()
+          .setType(MethodDescriptor.MethodType.BIDI_STREAMING)
+          .setFullMethodName("test.TestService/SayHelloEager")
+          .setRequestMarshaller(new InputStreamMarshaller())
+          .setResponseMarshaller(new InputStreamMarshaller())
+          .build();
+
   private static final MethodDescriptor<InputStream, InputStream>
       METHOD_SAY_HELLO_CLIENT_STREAMING =
           MethodDescriptor.<InputStream, InputStream>newBuilder()
@@ -242,6 +258,26 @@ public class ExternalProcessorServerInterceptorTest {
                 METHOD_SAY_HELLO_BIDI,
                 io.grpc.stub.ServerCalls.asyncBidiStreamingCall(
                     responseObserver -> dataPlaneHandler.sayHelloBidi(responseObserver)))
+            .addMethod(
+                METHOD_SAY_HELLO_EAGER,
+                io.grpc.stub.ServerCalls.asyncBidiStreamingCall(
+                    responseObserver -> new StreamObserver<InputStream>() {
+                      private boolean firstRequest = true;
+
+                      @Override
+                      public void onNext(InputStream request) {
+                        if (firstRequest) {
+                          firstRequest = false;
+                          dataPlaneHandler.sayHello(request, responseObserver);
+                        }
+                      }
+
+                      @Override
+                      public void onError(Throwable t) {}
+
+                      @Override
+                      public void onCompleted() {}
+                    }))
             .addMethod(
                 METHOD_SAY_HELLO_CLIENT_STREAMING,
                 io.grpc.stub.ServerCalls.asyncClientStreamingCall(
@@ -5665,7 +5701,7 @@ public class ExternalProcessorServerInterceptorTest {
     startDataPlane(capturingInterceptor, interceptor);
 
     io.grpc.ClientCall<InputStream, InputStream> clientCall =
-        dataPlaneChannel.newCall(METHOD_SAY_HELLO_RAW, io.grpc.CallOptions.DEFAULT);
+        dataPlaneChannel.newCall(METHOD_SAY_HELLO_EAGER, io.grpc.CallOptions.DEFAULT);
 
     try {
       clientCall.start(new io.grpc.ClientCall.Listener<InputStream>() {}, new Metadata());
@@ -5828,7 +5864,7 @@ public class ExternalProcessorServerInterceptorTest {
     startDataPlane(capturingInterceptor, interceptor);
 
     io.grpc.ClientCall<InputStream, InputStream> clientCall =
-        dataPlaneChannel.newCall(METHOD_SAY_HELLO_RAW, io.grpc.CallOptions.DEFAULT);
+        dataPlaneChannel.newCall(METHOD_SAY_HELLO_EAGER, io.grpc.CallOptions.DEFAULT);
 
     try {
       clientCall.start(new io.grpc.ClientCall.Listener<InputStream>() {}, new Metadata());
@@ -6336,7 +6372,7 @@ public class ExternalProcessorServerInterceptorTest {
     startDataPlane(capturingInterceptor, interceptor);
 
     io.grpc.ClientCall<InputStream, InputStream> clientCall =
-        dataPlaneChannel.newCall(METHOD_SAY_HELLO_RAW, io.grpc.CallOptions.DEFAULT);
+        dataPlaneChannel.newCall(METHOD_SAY_HELLO_EAGER, io.grpc.CallOptions.DEFAULT);
 
     try {
       clientCall.start(new io.grpc.ClientCall.Listener<InputStream>() {}, new Metadata());
@@ -6484,7 +6520,7 @@ public class ExternalProcessorServerInterceptorTest {
     startDataPlane(capturingInterceptor, interceptor);
 
     io.grpc.ClientCall<InputStream, InputStream> clientCall =
-        dataPlaneChannel.newCall(METHOD_SAY_HELLO_RAW, io.grpc.CallOptions.DEFAULT);
+        dataPlaneChannel.newCall(METHOD_SAY_HELLO_EAGER, io.grpc.CallOptions.DEFAULT);
 
     try {
       clientCall.start(new io.grpc.ClientCall.Listener<InputStream>() {}, new Metadata());
@@ -6633,7 +6669,7 @@ public class ExternalProcessorServerInterceptorTest {
     startDataPlane(capturingInterceptor, interceptor);
 
     io.grpc.ClientCall<InputStream, InputStream> clientCall =
-        dataPlaneChannel.newCall(METHOD_SAY_HELLO_RAW, io.grpc.CallOptions.DEFAULT);
+        dataPlaneChannel.newCall(METHOD_SAY_HELLO_EAGER, io.grpc.CallOptions.DEFAULT);
 
     try {
       clientCall.start(new io.grpc.ClientCall.Listener<InputStream>() {}, new Metadata());
@@ -10776,7 +10812,7 @@ public class ExternalProcessorServerInterceptorTest {
     startDataPlane(interceptor);
 
     io.grpc.ClientCall<InputStream, InputStream> clientCall =
-        dataPlaneChannel.newCall(METHOD_SAY_HELLO_RAW, io.grpc.CallOptions.DEFAULT);
+        dataPlaneChannel.newCall(METHOD_SAY_HELLO_EAGER, io.grpc.CallOptions.DEFAULT);
 
     final CountDownLatch callCompletedLatch = new CountDownLatch(1);
     final AtomicReference<Status> closedStatus = new AtomicReference<>();
@@ -16285,7 +16321,8 @@ public class ExternalProcessorServerInterceptorTest {
                           .build());
                   extProcLatch.countDown();
                 } else if (request.hasResponseHeaders()) {
-                  String longVal = com.google.common.base.Strings.repeat("a", 16385);
+                  String longVal = com.google.common.base.Strings.repeat(
+                      "a", HeaderValueValidationUtils.MAX_HEADER_LENGTH + 1);
                   responseObserver.onNext(
                       ProcessingResponse.newBuilder()
                           .setResponseHeaders(
@@ -16398,7 +16435,8 @@ public class ExternalProcessorServerInterceptorTest {
                           .build());
                   extProcLatch.countDown();
                 } else if (request.hasResponseHeaders()) {
-                  String longVal = com.google.common.base.Strings.repeat("a", 16385);
+                  String longVal = com.google.common.base.Strings.repeat(
+                      "a", HeaderValueValidationUtils.MAX_HEADER_LENGTH + 1);
                   responseObserver.onNext(
                       ProcessingResponse.newBuilder()
                           .setResponseHeaders(
@@ -16582,7 +16620,7 @@ public class ExternalProcessorServerInterceptorTest {
     startDataPlane(interceptor);
 
     io.grpc.ClientCall<InputStream, InputStream> clientCall =
-        dataPlaneChannel.newCall(METHOD_SAY_HELLO_RAW, io.grpc.CallOptions.DEFAULT);
+        dataPlaneChannel.newCall(METHOD_SAY_HELLO_EAGER, io.grpc.CallOptions.DEFAULT);
 
     final CountDownLatch callCompletedLatch = new CountDownLatch(1);
     clientCall.start(
@@ -16888,7 +16926,7 @@ public class ExternalProcessorServerInterceptorTest {
     startDataPlane(interceptor);
 
     ClientCall<InputStream, InputStream> clientCall =
-        dataPlaneChannel.newCall(METHOD_SAY_HELLO_RAW, io.grpc.CallOptions.DEFAULT);
+        dataPlaneChannel.newCall(METHOD_SAY_HELLO_CLIENT_STREAMING, io.grpc.CallOptions.DEFAULT);
 
     final CountDownLatch callCompletedLatch = new CountDownLatch(1);
     clientCall.start(
@@ -17032,7 +17070,7 @@ public class ExternalProcessorServerInterceptorTest {
     startDataPlane(interceptor);
 
     io.grpc.ClientCall<InputStream, InputStream> clientCall =
-        dataPlaneChannel.newCall(METHOD_SAY_HELLO_RAW, io.grpc.CallOptions.DEFAULT);
+        dataPlaneChannel.newCall(METHOD_SAY_HELLO_EAGER, io.grpc.CallOptions.DEFAULT);
 
     clientCall.start(new io.grpc.ClientCall.Listener<InputStream>() {}, new Metadata());
     clientCall.request(1);
