@@ -18,6 +18,7 @@ package io.grpc.internal;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
@@ -324,6 +325,165 @@ public class AbstractServerStreamTest {
     InputStream input = mock(InputStream.class, delegatesTo(new ByteArrayInputStream(new byte[1])));
     stream.writeMessage(input);
     verify(input).close();
+  }
+
+  @Test
+  public void writeMessage_framingFailure_sendsStatusInTrailers() throws Exception {
+    stream.transportState().setListener(new ServerStreamListenerBase());
+    stream.writeHeaders(new Metadata(), true);
+    stream.framer().setMaxOutboundMessageSize(1);
+    InputStream input = mock(InputStream.class, delegatesTo(new ByteArrayInputStream(new byte[2])));
+
+    // Must not throw
+    stream.writeMessage(input);
+
+    ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+    verify(sink).writeTrailers(metadataCaptor.capture(), eq(true), statusCaptor.capture());
+    Status status = statusCaptor.getValue();
+    assertEquals(Status.Code.RESOURCE_EXHAUSTED, status.getCode());
+    assertTrue(status.getDescription(), status.getDescription().contains("message too large"));
+    assertEquals(
+        Status.Code.RESOURCE_EXHAUSTED,
+        metadataCaptor.getValue().get(InternalStatus.CODE_KEY).getCode());
+    assertTrue(stream.framer().isClosed());
+    verify(input).close();
+    verify(sink, never()).writeFrame(any(WritableBuffer.class), anyBoolean(), anyInt());
+    verify(sink, never()).cancel(any(Status.class));
+
+    // Further writes and closes are no-ops
+    stream.writeMessage(new ByteArrayInputStream(new byte[1]));
+    stream.flush();
+    stream.close(Status.OK, new Metadata());
+    verify(sink).writeTrailers(any(Metadata.class), anyBoolean(), any(Status.class));
+    verify(sink, never()).writeFrame(any(WritableBuffer.class), anyBoolean(), anyInt());
+  }
+
+  @Test
+  public void writeMessage_framingFailure_completeReportsFailureToListener() throws Exception {
+    final SettableFuture<Status> closedFuture = SettableFuture.create();
+    stream.transportState().setListener(new ServerStreamListenerBase() {
+      @Override
+      public void closed(Status status) {
+        closedFuture.set(status);
+      }
+    });
+    stream.writeHeaders(new Metadata(), true);
+    stream.framer().setMaxOutboundMessageSize(1);
+
+    stream.writeMessage(new ByteArrayInputStream(new byte[2]));
+    // The application closing afterwards must not change what the listener sees
+    stream.close(Status.OK, new Metadata());
+    // Trailers were sent; the transport completes the stream normally
+    stream.transportState().complete();
+
+    // The listener must not see closed(OK), which would mean the application closed the call
+    Status status = closedFuture.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    assertEquals(Status.Code.RESOURCE_EXHAUSTED, status.getCode());
+    assertTrue(status.getDescription(), status.getDescription().contains("message too large"));
+  }
+
+  @Test
+  public void writeMessage_framingFailure_queuedBytesInDeframer_reportsFailureToListener()
+      throws Exception {
+    final SettableFuture<Status> closedFuture = SettableFuture.create();
+    stream.transportState().setListener(new ServerStreamListenerBase() {
+      @Override
+      public void closed(Status status) {
+        closedFuture.set(status);
+      }
+    });
+    stream.writeHeaders(new Metadata(), true);
+    stream.framer().setMaxOutboundMessageSize(1);
+    // Queue bytes in deframer so closing the listener is deferred until the deframer closes
+    stream.transportState().inboundDataReceived(ReadableBuffers.wrap(new byte[] {1}), false);
+
+    stream.writeMessage(new ByteArrayInputStream(new byte[2]));
+    stream.transportState().complete();
+
+    assertEquals(
+        Status.Code.RESOURCE_EXHAUSTED,
+        closedFuture.get(TIMEOUT_MS, TimeUnit.MILLISECONDS).getCode());
+  }
+
+  @Test
+  public void writeMessage_framingFailure_transportReportStatusWins() throws Exception {
+    ServerStreamListener listener = mock(ServerStreamListener.class);
+    stream.transportState().setListener(listener);
+    stream.writeHeaders(new Metadata(), true);
+    stream.framer().setMaxOutboundMessageSize(1);
+
+    stream.writeMessage(new ByteArrayInputStream(new byte[2]));
+    // e.g., the client reset the stream before the trailers were written
+    stream.transportState().transportReportStatus(Status.CANCELLED);
+    stream.transportState().complete();
+
+    verify(listener).closed(Status.CANCELLED);
+    verify(listener, never()).closed(Status.OK);
+  }
+
+  @Test
+  public void writeMessage_inputStreamThrows_closesStream() throws Exception {
+    final SettableFuture<Status> closedFuture = SettableFuture.create();
+    stream.transportState().setListener(new ServerStreamListenerBase() {
+      @Override
+      public void closed(Status status) {
+        closedFuture.set(status);
+      }
+    });
+    stream.writeHeaders(new Metadata(), true);
+    final RuntimeException error = new RuntimeException("fake marshaller failure");
+    InputStream input = new InputStream() {
+      @Override
+      public int read() {
+        throw error;
+      }
+    };
+
+    stream.writeMessage(input);
+
+    ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+    verify(sink).writeTrailers(any(Metadata.class), eq(true), statusCaptor.capture());
+    assertEquals(Status.Code.INTERNAL, statusCaptor.getValue().getCode());
+    assertTrue(stream.framer().isClosed());
+
+    stream.transportState().complete();
+    Status closedStatus = closedFuture.get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    assertEquals(Status.Code.INTERNAL, closedStatus.getCode());
+    assertSame(error, closedStatus.getCause());
+  }
+
+  @Test
+  public void writeMessage_inputStreamThrowsError_rethrowsWithoutClosing() throws Exception {
+    stream.writeHeaders(new Metadata(), true);
+    final Error error = new Error("fake error");
+    InputStream input = mock(InputStream.class, delegatesTo(new InputStream() {
+      @Override
+      public int read() {
+        throw error;
+      }
+    }));
+
+    // Errors are left to the caller (ServerCallImpl), which closes the RPC and rethrows
+    Error thrown = assertThrows(Error.class, () -> stream.writeMessage(input));
+
+    assertSame(error, thrown);
+    assertTrue(stream.framer().isClosed());
+    verify(input).close();
+    verify(sink, never()).writeTrailers(any(Metadata.class), anyBoolean(), any(Status.class));
+    verify(sink, never()).cancel(any(Status.class));
+  }
+
+  @Test
+  public void close_thenComplete_reportsOkToListener() throws Exception {
+    ServerStreamListener listener = mock(ServerStreamListener.class);
+    stream.transportState().setListener(listener);
+    stream.writeHeaders(new Metadata(), true);
+
+    stream.close(Status.INTERNAL, new Metadata());
+    stream.transportState().complete();
+
+    // When the application closes the stream, the listener sees OK regardless of the status
+    verify(listener).closed(Status.OK);
   }
 
   @Test
