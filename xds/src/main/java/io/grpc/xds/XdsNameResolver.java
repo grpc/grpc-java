@@ -884,6 +884,9 @@ final class XdsNameResolver extends NameResolver {
         String name = namedFilter.name;
         FilterConfig config = namedFilter.filterConfig;
         FilterConfig overrideConfig = selectedOverrideConfigs.get(name);
+        if (namedFilter.isDisabled(overrideConfig)) {
+          continue;
+        }
         String filterKey = namedFilter.filterStateKey();
 
         Filter filter = activeFilters.get(filterKey);

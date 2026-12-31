@@ -183,15 +183,43 @@ interface Filter extends Closeable {
     }
   }
 
+  /** Override config that disables a filter, whatever the type of the filter is. */
+  enum DisabledFilterConfig implements FilterConfig {
+    INSTANCE;
+
+    @Override
+    public String typeUrl() {
+      return "type.googleapis.com/envoy.config.route.v3.FilterConfig";
+    }
+  }
+
   /** Filter config with instance name. */
   final class NamedFilterConfig {
     // filter instance name
     final String name;
     final FilterConfig filterConfig;
+    // Whether the filter is disabled unless an override config enables it.
+    final boolean disabled;
 
     NamedFilterConfig(String name, FilterConfig filterConfig) {
+      this(name, filterConfig, false);
+    }
+
+    NamedFilterConfig(String name, FilterConfig filterConfig, boolean disabled) {
       this.name = name;
       this.filterConfig = filterConfig;
+      this.disabled = disabled;
+    }
+
+    /**
+     * Returns true if the filter must not be used together with the given override config, which is
+     * the most specific one for the route.
+     */
+    boolean isDisabled(@Nullable FilterConfig overrideConfig) {
+      if (overrideConfig == null) {
+        return disabled;
+      }
+      return overrideConfig == DisabledFilterConfig.INSTANCE;
     }
 
     String filterStateKey() {
@@ -208,12 +236,13 @@ interface Filter extends Closeable {
       }
       NamedFilterConfig that = (NamedFilterConfig) o;
       return Objects.equals(name, that.name)
-          && Objects.equals(filterConfig, that.filterConfig);
+          && Objects.equals(filterConfig, that.filterConfig)
+          && disabled == that.disabled;
     }
 
     @Override
     public int hashCode() {
-      return Objects.hash(name, filterConfig);
+      return Objects.hash(name, filterConfig, disabled);
     }
 
     @Override
@@ -221,6 +250,7 @@ interface Filter extends Closeable {
       return MoreObjects.toStringHelper(this)
           .add("name", name)
           .add("filterConfig", filterConfig)
+          .add("disabled", disabled)
           .toString();
     }
   }

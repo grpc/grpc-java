@@ -229,15 +229,6 @@ public class ExtAuthzFilterTest {
   }
 
   @Test
-  public void buildClientInterceptor_withOverride_returnsNull() {
-    extAuthzConfig = buildExtAuthzConfig();
-    ClientInterceptor interceptor =
-        filter.buildClientInterceptor(new ExtAuthzFilter.ExtAuthzFilterConfig(extAuthzConfig),
-            new ExtAuthzFilter.ExtAuthzFilterConfigOverride(), scheduler);
-    assertThat(interceptor).isNull();
-  }
-
-  @Test
   public void buildClientInterceptor_wrongConfigType_returnsNull() {
     ClientInterceptor interceptor =
         filter.buildClientInterceptor(mock(Filter.FilterConfig.class), null, scheduler);
@@ -425,6 +416,43 @@ public class ExtAuthzFilterTest {
     ExtAuthzFilter.ExtAuthzFilterConfig filterConfig =
         new ExtAuthzFilter.ExtAuthzFilterConfig(extAuthzConfig);
     ClientInterceptor interceptor = filter.buildClientInterceptor(filterConfig, null, scheduler);
+    assertThat(interceptor).isNotNull();
+
+    ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(
+        SimpleServiceGrpc.getUnaryRpcMethod(), callOptions, channel);
+    CapturingListener<SimpleResponse> listener = new CapturingListener<>();
+    call.start(listener, new Metadata());
+
+    // Assert: RPC fails with PERMISSION_DENIED
+    assertThat(listener.closeStatus).isNotNull();
+    assertThat(listener.closeStatus.getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+
+    // Assert: Authz service WAS contacted
+    verify(mockAuthzService).check(any(CheckRequest.class), any());
+    verifyMetric(CLIENT_DENIED);
+    verifyNoMoreInteractions(metricRecorder);
+  }
+
+  @Test
+  public void interceptCall_withOverride_authzDenies_rpcFails() {
+    when(mockRandom.nextInt(100)).thenReturn(50);
+    extAuthzConfig = buildExtAuthzConfig();
+
+    // Configure mock authz service to return DENY (non-OK status)
+    doAnswer(invocation -> {
+      StreamObserver<CheckResponse> observer = invocation.getArgument(1);
+      observer.onNext(CheckResponse.newBuilder().setStatus(
+          com.google.rpc.Status.newBuilder().setCode(com.google.rpc.Code.PERMISSION_DENIED_VALUE))
+          .build());
+      observer.onCompleted();
+      return null;
+    }).when(mockAuthzService).check(any(CheckRequest.class), any());
+
+    // Use buildClientInterceptor which creates real internal components
+    ExtAuthzFilter.ExtAuthzFilterConfig filterConfig =
+        new ExtAuthzFilter.ExtAuthzFilterConfig(extAuthzConfig);
+    ClientInterceptor interceptor = filter.buildClientInterceptor(
+        filterConfig, new ExtAuthzFilter.ExtAuthzFilterConfigOverride(), scheduler);
     assertThat(interceptor).isNotNull();
 
     ClientCall<SimpleRequest, SimpleResponse> call = interceptor.interceptCall(

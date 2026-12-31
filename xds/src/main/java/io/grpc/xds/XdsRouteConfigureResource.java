@@ -72,6 +72,11 @@ class XdsRouteConfigureResource extends XdsResourceType<RdsUpdate> {
       "GRPC_EXPERIMENTAL_XDS_AUTHORITY_REWRITE", true);
   @VisibleForTesting
   static boolean enableRouteLookup = GrpcUtil.getFlag("GRPC_EXPERIMENTAL_XDS_RLS_LB", true);
+  // Whether the "disabled" field of HttpFilter and FilterConfig is honored.
+  @VisibleForTesting
+  static boolean enableFilterDisabledField =
+      GrpcUtil.getFlag("GRPC_EXPERIMENTAL_XDS_EXT_AUTHZ_ON_CLIENT", false)
+          || GrpcUtil.getFlag("GRPC_EXPERIMENTAL_XDS_EXT_PROC_ON_CLIENT", false);
 
   static final String ADS_TYPE_URL_RDS =
       "type.googleapis.com/envoy.config.route.v3.RouteConfiguration";
@@ -228,6 +233,10 @@ class XdsRouteConfigureResource extends XdsResourceType<RdsUpdate> {
         } catch (InvalidProtocolBufferException e) {
           return StructOrError.fromError(
               "FilterConfig [" + name + "] contains invalid proto: " + e);
+        }
+        if (enableFilterDisabledField && filterConfig.getDisabled()) {
+          overrideConfigs.put(name, Filter.DisabledFilterConfig.INSTANCE);
+          continue;
         }
         isOptional = filterConfig.getIsOptional();
         anyConfig = filterConfig.getConfig();
