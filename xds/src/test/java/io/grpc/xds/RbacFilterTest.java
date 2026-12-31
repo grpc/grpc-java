@@ -25,6 +25,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import com.github.xds.type.matcher.v3.Matcher;
 import com.google.api.expr.v1alpha1.Expr;
 import com.google.common.collect.ImmutableList;
 import com.google.protobuf.Any;
@@ -420,6 +421,32 @@ public class RbacFilterTest {
     ConfigOrError<RbacConfig> result =
                     FILTER_PROVIDER.parseFilterConfig(Any.pack(rawProto), getFilterContext());
     assertThat(result.config).isEqualTo(RbacConfig.create(null));
+  }
+
+  @Test
+  public void matcherWithoutRules_rejected() {
+    io.envoyproxy.envoy.extensions.filters.http.rbac.v3.RBAC rbac =
+        io.envoyproxy.envoy.extensions.filters.http.rbac.v3.RBAC.newBuilder()
+            .setMatcher(Matcher.getDefaultInstance())
+            .build();
+    assertThat(FILTER_PROVIDER.parseFilterConfig(Any.pack(rbac), getFilterContext()).errorDetail)
+        .isEqualTo("RBAC.matcher without RBAC.rules is not supported");
+    RBACPerRoute rbacPerRoute = RBACPerRoute.newBuilder().setRbac(rbac).build();
+    assertThat(FILTER_PROVIDER.parseFilterConfigOverride(Any.pack(rbacPerRoute), getFilterContext())
+        .errorDetail)
+        .isEqualTo("RBAC.matcher without RBAC.rules is not supported");
+  }
+
+  @Test
+  public void matcherWithRules_accepted() {
+    Message rawProto = io.envoyproxy.envoy.extensions.filters.http.rbac.v3.RBAC.newBuilder()
+        .setMatcher(Matcher.getDefaultInstance())
+        .setRules(RBAC.getDefaultInstance())
+        .build();
+    ConfigOrError<RbacConfig> result =
+        FILTER_PROVIDER.parseFilterConfig(Any.pack(rawProto), getFilterContext());
+    assertThat(result.errorDetail).isNull();
+    assertThat(result.config.authConfig()).isNotNull();
   }
 
   @Test
