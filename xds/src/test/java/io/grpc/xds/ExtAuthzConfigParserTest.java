@@ -17,6 +17,7 @@
 package io.grpc.xds;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 
 import com.google.protobuf.Any;
@@ -293,5 +294,57 @@ public class ExtAuthzConfigParserTest {
     } catch (ExtAuthzParseException e) {
       assertThat(e).hasMessageThat().isEqualTo("Unknown denominator type: UNRECOGNIZED");
     }
+  }
+
+  @Test
+  public void parse_filterEnabled_aboveHundredPercent_isCapped() throws ExtAuthzParseException {
+    ExtAuthz extAuthz = extAuthzBuilder
+        .setFilterEnabled(RuntimeFractionalPercent.newBuilder().setDefaultValue(FractionalPercent
+            .newBuilder().setNumerator(-1).setDenominator(DenominatorType.HUNDRED).build()).build())
+        .build();
+
+    ExtAuthzConfig config = ExtAuthzConfigParser.parse(extAuthz,
+          dummyBootstrapInfo(),
+          dummyServerInfo());
+
+    assertThat(config.filterEnabled()).isEqualTo(Matchers.FractionMatcher.create(100, 100));
+  }
+
+  @Test
+  public void parse_filterEnabled_missingDefaultValue_throws() {
+    ExtAuthz extAuthz = extAuthzBuilder
+        .setFilterEnabled(RuntimeFractionalPercent.newBuilder().setRuntimeKey("key").build())
+        .build();
+
+    ExtAuthzParseException e = assertThrows(ExtAuthzParseException.class,
+        () -> ExtAuthzConfigParser.parse(extAuthz, dummyBootstrapInfo(), dummyServerInfo()));
+
+    assertThat(e).hasMessageThat().isEqualTo("filter_enabled must have a default_value");
+  }
+
+  @Test
+  public void parse_denyAtDisable_missingDefaultValue_throws() {
+    ExtAuthz extAuthz = extAuthzBuilder
+        .setDenyAtDisable(RuntimeFeatureFlag.newBuilder().setRuntimeKey("key").build())
+        .build();
+
+    ExtAuthzParseException e = assertThrows(ExtAuthzParseException.class,
+        () -> ExtAuthzConfigParser.parse(extAuthz, dummyBootstrapInfo(), dummyServerInfo()));
+
+    assertThat(e).hasMessageThat().isEqualTo("deny_at_disable must have a default_value");
+  }
+
+  @Test
+  public void parse_denyAtDisable_false() throws ExtAuthzParseException {
+    ExtAuthz extAuthz = extAuthzBuilder
+        .setDenyAtDisable(
+            RuntimeFeatureFlag.newBuilder().setDefaultValue(BoolValue.of(false)).build())
+        .build();
+
+    ExtAuthzConfig config = ExtAuthzConfigParser.parse(extAuthz,
+          dummyBootstrapInfo(),
+          dummyServerInfo());
+
+    assertThat(config.denyAtDisable()).isFalse();
   }
 }

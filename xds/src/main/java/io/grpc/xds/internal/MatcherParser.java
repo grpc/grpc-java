@@ -149,7 +149,10 @@ public final class MatcherParser {
     return value;
   }
 
-  /** Translates envoy proto FractionalPercent to internal FractionMatcher. */
+  /**
+   * Translates envoy proto FractionalPercent to internal FractionMatcher. Values above 100% are
+   * treated as 100%.
+   */
   public static Matchers.FractionMatcher parseFractionMatcher(
       io.envoyproxy.envoy.type.v3.FractionalPercent proto) {
     int denominator;
@@ -167,6 +170,10 @@ public final class MatcherParser {
       default:
         throw new IllegalArgumentException("Unknown denominator type: " + proto.getDenominator());
     }
-    return Matchers.FractionMatcher.create(proto.getNumerator(), denominator);
+    // The numerator is a uint32, so values above Integer.MAX_VALUE are negative here.
+    int numerator = Integer.compareUnsigned(proto.getNumerator(), denominator) > 0
+        ? denominator
+        : proto.getNumerator();
+    return Matchers.FractionMatcher.create(numerator, denominator);
   }
 }
