@@ -359,10 +359,12 @@ final class ExternalProcessorServerInterceptor implements ServerInterceptor {
     @GuardedBy("streamLock")
     private boolean flowControlInitSent = false;
 
-    private long clientHeadersStartNanos;
-    private long clientHalfCloseStartNanos;
-    private long serverHeadersStartNanos;
-    private long serverTrailersStartNanos;
+    // Written and read from different threads (e.g. the application thread and the ext_proc
+    // stream callbacks), so volatile for visibility.
+    private volatile long clientHeadersStartNanos;
+    private volatile long clientHalfCloseStartNanos;
+    private volatile long serverHeadersStartNanos;
+    private volatile long serverTrailersStartNanos;
 
     final AtomicReference<DataPlaneCallState> dataPlaneCallState =
         new AtomicReference<>(DataPlaneCallState.IDLE);
