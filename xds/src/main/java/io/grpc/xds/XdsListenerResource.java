@@ -161,6 +161,12 @@ class XdsListenerResource extends XdsResourceType<LdsUpdate> {
       throw new ResourceInvalidException(
           "Listener " + proto.getName() + " cannot have use_original_dst set to true");
     }
+    if (proto.hasFilterChainMatcher()) {
+      // It replaces the filter_chain_match of the filter chains, so ignoring it would select the
+      // wrong filter chain.
+      throw new ResourceInvalidException(
+          "Listener " + proto.getName() + " cannot have filter_chain_matcher");
+    }
 
     String address = null;
     SocketAddress socketAddress = null;
@@ -461,6 +467,12 @@ class XdsListenerResource extends XdsResourceType<LdsUpdate> {
   private static FilterChainMatch parseFilterChainMatch(
       io.envoyproxy.envoy.config.listener.v3.FilterChainMatch proto)
       throws ResourceInvalidException {
+    if (proto.getDirectSourcePrefixRangesCount() > 0) {
+      // Ignoring it would use the filter chain, with its security config, for connections that it
+      // isn't meant for.
+      throw new ResourceInvalidException(
+          "FilterChainMatch with direct_source_prefix_ranges is not supported");
+    }
     ImmutableList.Builder<CidrRange> prefixRanges = ImmutableList.builder();
     ImmutableList.Builder<CidrRange> sourcePrefixRanges = ImmutableList.builder();
     try {
