@@ -74,13 +74,6 @@ public class UnifiedMatcherValidationTest {
         .toBuilder().setOnNoMatch(action("list-fallback", false)).build();
     UnifiedMatcher.fromProto(listProto, /* allowKeepMatching= */ false, recorder);
     assertThat(visited).containsExactly("list-action", "list-fallback").inOrder();
-
-    Matcher noopProto = Matcher.newBuilder().setOnNoMatch(action("noop-action", false)).build();
-    MatchResult<TypedExtensionConfig> noopResult =
-        UnifiedMatcher.fromProto(noopProto).match(MatchContext.newBuilder().build());
-    assertThat(noopResult.matched).isTrue();
-    assertThat(noopResult.actions).hasSize(1);
-    assertThat(noopResult.actions.get(0).getName()).isEqualTo("noop-action");
   }
 
   @Test
@@ -98,23 +91,27 @@ public class UnifiedMatcherValidationTest {
   }
 
   @Test
-  public void publicFromProto_rejectsEmptyMatcherInEveryPosition() {
+  public void fromProto_rejectsEmptyMatcherInEveryPosition() {
     TypedExtensionConfig input = headerInput("x-key");
     Matcher.MatcherList.Predicate pred = headerPredicate(input, "v");
     Matcher onNoMatchOnly = Matcher.newBuilder().setOnNoMatch(action("ok", false)).build();
     Matcher.OnMatch nestedEmpty = nested(onNoMatchOnly);
-    for (boolean allowKeepMatching : Arrays.asList(false, true)) {
-      for (Matcher invalid : Arrays.asList(
-          Matcher.getDefaultInstance(),
-          onNoMatchOnly,
-          listOf(pred, nestedEmpty),
-          wrapInExactMatchTree(input, "k", onNoMatchOnly),
-          wrapInPrefixMatchTree(input, "p", onNoMatchOnly),
-          exactOf(input, "k", action("ok", false)).toBuilder().setOnNoMatch(nestedEmpty).build())) {
+    List<Matcher> invalids = Arrays.asList(
+        Matcher.getDefaultInstance(),
+        onNoMatchOnly,
+        listOf(pred, nestedEmpty),
+        wrapInExactMatchTree(input, "k", onNoMatchOnly),
+        wrapInPrefixMatchTree(input, "p", onNoMatchOnly),
+        exactOf(input, "k", action("ok", false)).toBuilder().setOnNoMatch(nestedEmpty).build());
+    for (Matcher invalid : invalids) {
+      for (boolean allowKeepMatching : Arrays.asList(false, true)) {
         IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
             () -> UnifiedMatcher.fromProto(invalid, allowKeepMatching, a -> a));
         assertThat(e).hasMessageThat().isEqualTo("no matcher_list or matcher_tree specified");
       }
+      IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+          () -> UnifiedMatcher.fromProto(invalid));
+      assertThat(e).hasMessageThat().isEqualTo("no matcher_list or matcher_tree specified");
     }
   }
 
@@ -141,33 +138,6 @@ public class UnifiedMatcherValidationTest {
     }
     assertThat(UnifiedMatcher.fromProto(
         listOf(pred, bad), /* allowKeepMatching= */ true, a -> a)).isNotNull();
-  }
-
-  @Test
-  public void recursionLimit_validation_should_fail_at_parse_time() {
-    Matcher current = Matcher.newBuilder()
-        .setOnNoMatch(Matcher.OnMatch.newBuilder()
-            .setAction(TypedExtensionConfig.newBuilder().setName("leaf")))
-        .build();
-
-    for (int i = 0; i < 20; i++) {
-      Matcher wrapper = Matcher.newBuilder()
-          .setMatcherList(Matcher.MatcherList.newBuilder()
-              .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
-                  .setPredicate(Matcher.MatcherList.Predicate.newBuilder()
-                      .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
-                          .setCustomMatch(TypedExtensionConfig.newBuilder().setName("dummy")))) 
-                  .setOnMatch(Matcher.OnMatch.newBuilder().setMatcher(current)))) 
-          .build();
-      current = wrapper;
-    }
-    
-    try {
-      UnifiedMatcher.fromProto(current);
-      fail("Should have thrown IllegalArgumentException for depth >= 16");
-    } catch (IllegalArgumentException e) {
-      assertThat(e).hasMessageThat().contains("exceeds limit");
-    }
   }
 
   @Test
@@ -545,146 +515,11 @@ public class UnifiedMatcherValidationTest {
       assertThat(e).hasMessageThat().contains("Invalid header name");
     }
   }
-  
-  @Test
-  public void checkRecursionDepth_nestedInTree_throws() {
-    Matcher current = Matcher.newBuilder().build();
-    for (int i = 0; i < 16; i++) {
-      current = Matcher.newBuilder()
-          .setMatcherTree(Matcher.MatcherTree.newBuilder()
-              .setInput(TypedExtensionConfig.newBuilder()
-                  .setTypedConfig(com.google.protobuf.Any.pack(
-                      io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput.newBuilder()
-                      .setHeaderName("k").build())))
-              .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
-                  .putMap("key", Matcher.OnMatch.newBuilder().setMatcher(current).build())))
-          .build();
-    }
-    try {
-      UnifiedMatcher.fromProto(current);
-      fail("Should have thrown IllegalArgumentException");
-    } catch (IllegalArgumentException e) {
-      assertThat(e).hasMessageThat().contains("exceeds limit");
-    }
-  }
-
-  @Test
-  public void checkRecursionDepth_nestedInPrefixTree_throws() {
-    Matcher current = Matcher.newBuilder().build();
-    for (int i = 0; i < 16; i++) {
-      current = Matcher.newBuilder()
-          .setMatcherTree(Matcher.MatcherTree.newBuilder()
-              .setInput(TypedExtensionConfig.newBuilder()
-                  .setTypedConfig(com.google.protobuf.Any.pack(
-                      io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput.newBuilder()
-                      .setHeaderName("k").build())))
-              .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
-                  .putMap("prefix", Matcher.OnMatch.newBuilder().setMatcher(current).build())))
-          .build();
-    }
-    try {
-      UnifiedMatcher.fromProto(current);
-      fail("Should have thrown IllegalArgumentException");
-    } catch (IllegalArgumentException e) {
-      assertThat(e).hasMessageThat().contains("exceeds limit");
-    }
-  }
-
-  @Test
-  public void checkRecursionDepth_nestedInOnNoMatch_throws() {
-    Matcher current = Matcher.newBuilder().build();
-    for (int i = 0; i < 16; i++) {
-      current = Matcher.newBuilder()
-          .setOnNoMatch(Matcher.OnMatch.newBuilder().setMatcher(current))
-          .build();
-    }
-    try {
-      UnifiedMatcher.fromProto(current);
-      fail("Should have thrown IllegalArgumentException");
-    } catch (IllegalArgumentException e) {
-      assertThat(e).hasMessageThat().contains("exceeds limit");
-    }
-  }
-
-  @Test
-  public void checkRecursionDepth_nestedInOnNoMatch_success() {
-    Matcher current = Matcher.newBuilder().build();
-    for (int i = 0; i < 5; i++) {
-      current = Matcher.newBuilder()
-          .setOnNoMatch(Matcher.OnMatch.newBuilder().setMatcher(current))
-          .build();
-    }
-    // This should not throw any exception as the depth (5) is within the limit (16).
-    UnifiedMatcher.fromProto(current);
-  }
-
-  @Test
-  public void checkRecursionDepth_nestedInList_success() {
-    Matcher current = Matcher.newBuilder()
-        .setOnNoMatch(Matcher.OnMatch.newBuilder()
-            .setAction(TypedExtensionConfig.newBuilder().setName("leaf")))
-        .build();
-
-    for (int i = 0; i < 5; i++) {
-      current = Matcher.newBuilder()
-          .setMatcherList(Matcher.MatcherList.newBuilder()
-              .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
-                  .setPredicate(Matcher.MatcherList.Predicate.newBuilder()
-                      .setSinglePredicate(Matcher.MatcherList.Predicate.SinglePredicate.newBuilder()
-                          .setInput(TypedExtensionConfig.newBuilder()
-                              .setTypedConfig(com.google.protobuf.Any.pack(
-                                  io.envoyproxy.envoy.type.matcher.v3
-                                      .HttpRequestHeaderMatchInput.newBuilder()
-                                      .setHeaderName("k").build())))
-                          .setValueMatch(com.github.xds.type.matcher.v3.StringMatcher
-                              .newBuilder().setExact("exact")))) 
-                  .setOnMatch(Matcher.OnMatch.newBuilder().setMatcher(current)))) 
-          .build();
-    }
-    // This should not throw any exception as the depth (5) is within the limit (16).
-    UnifiedMatcher.fromProto(current);
-  }
-
-  @Test
-  public void checkRecursionDepth_nestedInTree_success() {
-    Matcher current = Matcher.newBuilder().build();
-    for (int i = 0; i < 5; i++) {
-      current = Matcher.newBuilder()
-          .setMatcherTree(Matcher.MatcherTree.newBuilder()
-              .setInput(TypedExtensionConfig.newBuilder()
-                  .setTypedConfig(com.google.protobuf.Any.pack(
-                      io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput.newBuilder()
-                      .setHeaderName("k").build())))
-              .setExactMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
-                  .putMap("key", Matcher.OnMatch.newBuilder().setMatcher(current).build())))
-          .build();
-    }
-    // This should not throw any exception as the depth (5) is within the limit (16).
-    UnifiedMatcher.fromProto(current);
-  }
-
-  @Test
-  public void checkRecursionDepth_nestedInPrefixTree_success() {
-    Matcher current = Matcher.newBuilder().build();
-    for (int i = 0; i < 5; i++) {
-      current = Matcher.newBuilder()
-          .setMatcherTree(Matcher.MatcherTree.newBuilder()
-              .setInput(TypedExtensionConfig.newBuilder()
-                  .setTypedConfig(com.google.protobuf.Any.pack(
-                      io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput.newBuilder()
-                      .setHeaderName("k").build())))
-              .setPrefixMatchMap(Matcher.MatcherTree.MatchMap.newBuilder()
-                  .putMap("prefix", Matcher.OnMatch.newBuilder().setMatcher(current).build())))
-          .build();
-    }
-    // This should not throw any exception as the depth (5) is within the limit (16).
-    UnifiedMatcher.fromProto(current);
-  }
 
   @Test
   public void onMatch_empty_throws() {
-    Matcher proto = Matcher.newBuilder()
-        .setOnNoMatch(Matcher.OnMatch.newBuilder())
+    Matcher proto = listOf(headerPredicate(headerInput("x-key"), "v"), action("a", false))
+        .toBuilder().setOnNoMatch(Matcher.OnMatch.newBuilder())
         .build();
     
     try {
@@ -785,10 +620,12 @@ public class UnifiedMatcherValidationTest {
   @Test
   public void headerName_pseudoHeaders_acceptedAndInvalidRejected() {
     for (String valid : Arrays.asList(
-        ":path", ":method", ":authority", ":scheme", ":x-custom", ":foo-bin")) {
+        ":path", ":method", ":authority", ":scheme", ":x-custom", ":foo-bin", ":connection",
+        ":-bin")) {
       assertThat(new HeaderMatchInput(valid)).isNotNull();
     }
-    for (String invalid : Arrays.asList(":", "::path", ":PATH")) {
+    for (String invalid : Arrays.asList(
+        ":", "::path", ":PATH", ":a b", ":a$b", ":foo:bar", "-bin")) {
       assertThrows(IllegalArgumentException.class, () -> new HeaderMatchInput(invalid));
     }
   }

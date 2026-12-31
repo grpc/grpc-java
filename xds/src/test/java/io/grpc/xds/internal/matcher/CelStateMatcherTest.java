@@ -313,10 +313,10 @@ public class CelStateMatcherTest {
     // request.headers == {'a':'1','b':'2','c':'3'} requires entrySet(),
     // which throws UnsupportedOperationException
     // We want to ensure this is caught and treated as a mismatch or error, not a crash.
-    // HeadersWrapper has 3 pseudo headers and 1 host alias when populated, so size is 4.
+    // HeadersWrapper has 3 pseudo headers, 1 host alias, and content-type when populated (size 5).
     // We match size to force entrySet check.
     CelMatcher celMatcher = createCelMatcher(
-        "request.headers == {'a':'1','b':'2','c':'3','d':'4'}");
+        "request.headers == {'a':'1','b':'2','c':'3','d':'4','e':'5'}");
     Matcher proto = Matcher.newBuilder()
         .setMatcherList(Matcher.MatcherList.newBuilder()
             .addMatchers(Matcher.MatcherList.FieldMatcher.newBuilder()
@@ -341,6 +341,7 @@ public class CelStateMatcherTest {
         .setMethod("POST")
         .setHost("h")
         .build();
+    assertThat(new HeadersWrapper(context).size()).isEqualTo(5);
     MatchResult<TypedExtensionConfig> result = matcher.match(context);
 
     assertThat(result.matched).isTrue();

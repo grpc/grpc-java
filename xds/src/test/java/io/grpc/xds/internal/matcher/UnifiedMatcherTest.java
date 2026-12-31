@@ -30,6 +30,7 @@ import io.envoyproxy.envoy.type.matcher.v3.HttpRequestHeaderMatchInput;
 import io.grpc.Metadata;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -48,7 +49,7 @@ public class UnifiedMatcherTest {
     Matcher.MatcherList.FieldMatcher fm1 = Matcher.MatcherList.FieldMatcher.newBuilder()
         .setPredicate(createHeaderMatchPredicate("h", "v"))
         .setOnMatch(Matcher.OnMatch.newBuilder()
-            .setMatcher(Matcher.newBuilder())) // nested matcher that doesn't match
+            .setMatcher(singleRule("h", "other", action("nested", false))))
         .build();
     Matcher.MatcherList.FieldMatcher fm2 = Matcher.MatcherList.FieldMatcher.newBuilder()
         .setPredicate(createHeaderMatchPredicate("h", "v"))
@@ -105,8 +106,7 @@ public class UnifiedMatcherTest {
 
   @Test
   public void matcherTree_exactMatch_fallsBackToOnNoMatch_ifNestedNoMatch() {
-    Matcher nestedNoMatch = Matcher.newBuilder()
-        .build();
+    Matcher nestedNoMatch = singleRule("key", "other", action("nested", false));
 
     Matcher proto = Matcher.newBuilder()
         .setMatcherTree(Matcher.MatcherTree.newBuilder()
@@ -262,7 +262,7 @@ public class UnifiedMatcherTest {
   public void matchInput_headerName_binary() {
     String headerName = "test-bin";
     byte[] bytes = new byte[] {1, 2, 3};
-    String expected = BaseEncoding.base64().encode(bytes);
+    String expected = BaseEncoding.base64().omitPadding().encode(bytes);
     
     Metadata metadata = new Metadata();
     metadata.put(Metadata.Key.of(headerName, Metadata.BINARY_BYTE_MARSHALLER), bytes);
@@ -283,10 +283,8 @@ public class UnifiedMatcherTest {
   @Test
   public void matchInput_headerName_binary_aggregation() {
     String headerName = "test-bin";
-    byte[] v1 = new byte[] {1, 2, 3};
-    byte[] v2 = new byte[] {4, 5, 6};
-    String expected = BaseEncoding.base64().encode(v1) + "," 
-        + BaseEncoding.base64().encode(v2);
+    byte[] v1 = new byte[] {1};
+    byte[] v2 = new byte[] {4, 5};
     
     Metadata metadata = new Metadata();
     metadata.put(Metadata.Key.of(headerName, Metadata.BINARY_BYTE_MARSHALLER), v1);
@@ -302,7 +300,8 @@ public class UnifiedMatcherTest {
         TypedExtensionConfig.newBuilder()
             .setTypedConfig(Any.pack(proto)).build());
     
-    assertThat(input.apply(context)).isEqualTo(expected);
+    assertThat(input.apply(context)).isEqualTo("AQ,BAU");
+    assertThat(input.apply(context)).isEqualTo(new HeadersWrapper(context).get(headerName));
   }
 
   @Test
@@ -322,7 +321,7 @@ public class UnifiedMatcherTest {
   }
 
   @Test
-  public void matchInput_headerName_reservedHeadersUnknownPseudoAndPaddedBinary() {
+  public void matchInput_headerName_reservedHeadersUnknownPseudoAndBinary() {
     byte[] fourBytes = new byte[] {0, 1, 2, 3};
     Metadata metadata = new Metadata();
     metadata.put(Metadata.Key.of("x-custom", Metadata.ASCII_STRING_MARSHALLER), "from-meta");
@@ -343,13 +342,16 @@ public class UnifiedMatcherTest {
     assertThat(new HeaderMatchInput(":method").apply(context)).isEqualTo("POST");
     assertThat(new HeaderMatchInput(":authority").apply(context)).isEqualTo("ctx-host");
     assertThat(new HeaderMatchInput("host").apply(context)).isEqualTo("ctx-host");
-    assertThat(new HeaderMatchInput("content-type").apply(context)).isEqualTo("application/grpc");
+    assertThat(new HeaderMatchInput("content-type").apply(context))
+        .isEqualTo("application/grpc+proto");
     assertThat(new HeaderMatchInput(":scheme").apply(context)).isNull();
     assertThat(new HeaderMatchInput(":x-custom").apply(context)).isNull();
     assertThat(new HeaderMatchInput(":foo-bin").apply(context)).isNull();
+    assertThat(new HeaderMatchInput(":connection").apply(context)).isNull();
+    assertThat(new HeaderMatchInput(":-bin").apply(context)).isNull();
     String encoded = new HeaderMatchInput("four-bin").apply(context);
-    assertThat(encoded).isEqualTo(BaseEncoding.base64().encode(fourBytes));
-    assertThat(encoded).endsWith("==");
+    assertThat(encoded).isEqualTo("AAECAw");
+    assertThat(encoded).isEqualTo(new HeadersWrapper(context).get("four-bin"));
 
     MatchContext nullHostCtx = MatchContext.newBuilder()
         .setMetadata(metadata)
@@ -382,25 +384,9 @@ public class UnifiedMatcherTest {
   }
 
   @Test
-  public void noOpMatcher_delegatesToOnNoMatch() {
-    Matcher proto = Matcher.newBuilder()
-        .setOnNoMatch(Matcher.OnMatch.newBuilder()
-            .setAction(TypedExtensionConfig.newBuilder().setName("no-match-action")))
-        .build();
-    UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
-    MatchResult<TypedExtensionConfig> result = matcher.match(MatchContext.newBuilder().build());
-    
-    assertThat(result.matched).isTrue();
-    assertThat(result.actions).isNotEmpty();
-    assertThat(result.actions.get(result.actions.size() - 1).getName())
-        .isEqualTo("no-match-action");
-  }
-
-  @Test
   public void matcherRunner_checkMatch_returnsActions() {
-    Matcher proto = Matcher.newBuilder()
-        .setOnNoMatch(Matcher.OnMatch.newBuilder()
-            .setAction(TypedExtensionConfig.newBuilder().setName("action")))
+    Matcher proto = singleRule("h", "v", action("unused", false)).toBuilder()
+        .setOnNoMatch(action("action", false))
         .build();
     UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     List<TypedExtensionConfig> actions =
@@ -411,8 +397,7 @@ public class UnifiedMatcherTest {
 
   @Test
   public void matcherRunner_checkMatch_returnsNullOnNoMatch() {
-    Matcher proto = Matcher.newBuilder()
-        .build();
+    Matcher proto = singleRule("h", "v", action("unused", false));
     UnifiedMatcher<TypedExtensionConfig> matcher = UnifiedMatcher.fromProto(proto);
     List<TypedExtensionConfig> actions =
         MatcherRunner.checkMatch(matcher, MatchContext.newBuilder().build());
@@ -738,35 +723,20 @@ public class UnifiedMatcherTest {
   }
 
   @Test
-  public void noOpMatcher_onNoMatch_keepMatchingTrue_returnsNoMatchAndContinuesOuter() {
-    MatchContext emptyCtx = MatchContext.newBuilder().build();
-    Matcher noOpLeaf = Matcher.newBuilder().setOnNoMatch(action("noop_action", true)).build();
-    assertMatchNames(noOpLeaf, emptyCtx, false, "noop_action");
-
-    Matcher noOpNested = Matcher.newBuilder()
-        .setOnNoMatch(Matcher.OnMatch.newBuilder()
-            .setMatcher(Matcher.newBuilder().setOnNoMatch(action("nested_action", false)))
-            .setKeepMatching(true))
-        .build();
-    assertMatchNames(noOpNested, emptyCtx, false, "nested_action");
-
-    Matcher outer = Matcher.newBuilder()
-        .setMatcherList(Matcher.MatcherList.newBuilder()
-            .addMatchers(fieldMatcher(createHeaderMatchPredicate("h", "v"),
-                Matcher.OnMatch.newBuilder().setMatcher(noOpLeaf).build())))
-        .setOnNoMatch(action("outer_fallback", false))
-        .build();
-    assertMatchNames(outer, MatchContext.newBuilder().setMetadata(metadataWith("h", "v")).build(),
-        true, "noop_action", "outer_fallback");
-  }
-
-  @Test
   public void matchContext_builderValidationAndDefaults() {
     assertThrows(NullPointerException.class, () -> MatchContext.newBuilder().setMetadata(null));
+    assertThrows(NullPointerException.class, () -> MatchContext.newBuilder().setPath(null));
+    assertThrows(NullPointerException.class, () -> MatchContext.newBuilder().setMethod(null));
     MatchContext defaultCtx = MatchContext.newBuilder().setHost(null).build();
     assertThat(defaultCtx.getMetadata()).isNotNull();
     assertThat(defaultCtx.getMetadata().keys()).isEmpty();
     assertThat(defaultCtx.getHost()).isNull();
+    assertThat(defaultCtx.getMethod()).isEqualTo("POST");
+    for (String header : Arrays.asList(":method", "content-type")) {
+      String expected = ":method".equals(header) ? "POST" : "application/grpc";
+      assertThat(new HeaderMatchInput(header).apply(defaultCtx)).isEqualTo(expected);
+      assertThat(new HeadersWrapper(defaultCtx).get(header)).isEqualTo(expected);
+    }
   }
 
   @Test
@@ -919,6 +889,13 @@ public class UnifiedMatcherTest {
     return Matcher.OnMatch.newBuilder()
         .setAction(TypedExtensionConfig.newBuilder().setName(name))
         .setKeepMatching(keepMatching)
+        .build();
+  }
+
+  private static Matcher singleRule(String header, String value, Matcher.OnMatch onMatch) {
+    return Matcher.newBuilder()
+        .setMatcherList(Matcher.MatcherList.newBuilder()
+            .addMatchers(fieldMatcher(createHeaderMatchPredicate(header, value), onMatch)))
         .build();
   }
 
