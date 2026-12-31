@@ -1410,6 +1410,35 @@ public class CompositeFilterTest {
     }
   }
 
+  @Test
+  public void contentTypeMatching_clientIgnoresCallerOverride_serverPreservesInbound()
+      throws Exception {
+    FilterRegistry reg = registryWith();
+    CompositeFilterConfig clientHeaderCfg = parseComposite(reg, compositeAny(matcherList(
+        headerMatcher("content-type", "application/grpc", skip()))));
+    CompositeFilterConfig clientCelCfg = parseComposite(reg, compositeAny(matcherList(
+        celMatcher("request.headers['content-type'] == 'application/grpc'", skip()))));
+    CompositeFilterConfig serverCfg = parseComposite(reg, compositeAny(matcherList(
+        headerMatcher("content-type", "application/grpc+proto", skip()))));
+
+    Channel clientChan = ClientInterceptors.intercept(
+        startInProcess(new EchoService()),
+        buildClient(reg, clientHeaderCfg),
+        buildClient(reg, clientCelCfg));
+    assertThat(unaryStatus(clientChan, new Metadata())).isEqualTo(Status.OK);
+    // Even if the app sets content-type in client Metadata, Netty/OkHttp replace it with
+    // "application/grpc" on the wire, so client matching must still see "application/grpc".
+    assertThat(unaryStatus(clientChan, headers("content-type", "text/plain")))
+        .isEqualTo(Status.OK);
+
+    // Server matching preserves the inbound content-type (e.g. application/grpc+proto).
+    Channel serverChan = startInProcess(new EchoService(), buildServer(reg, serverCfg));
+    assertThat(unaryStatus(serverChan, headers("content-type", "application/grpc+proto")))
+        .isEqualTo(Status.OK);
+    assertThat(unaryStatus(serverChan, new Metadata()).getCode())
+        .isEqualTo(Status.Code.UNAVAILABLE);
+  }
+
   // -----------------------------------------------------------------------------------------------
   // Helpers
   // -----------------------------------------------------------------------------------------------

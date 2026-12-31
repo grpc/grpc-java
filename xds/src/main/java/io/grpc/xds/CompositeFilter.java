@@ -45,6 +45,7 @@ import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 import io.grpc.StatusOr;
+import io.grpc.internal.GrpcUtil;
 import io.grpc.xds.internal.MatcherParser;
 import io.grpc.xds.internal.Matchers.FractionMatcher;
 import io.grpc.xds.internal.matcher.MatchContext;
@@ -589,9 +590,16 @@ final class CompositeFilter implements Filter {
       Preconditions.checkState(delegate == null, "Already started");
       Preconditions.checkState(!cancelled, "Call was cancelled");
 
+      // The transport replaces any content-type set by the application, so don't match on it.
+      Metadata matchHeaders = headers;
+      if (headers.containsKey(GrpcUtil.CONTENT_TYPE_KEY)) {
+        matchHeaders = new Metadata();
+        matchHeaders.merge(headers);
+        matchHeaders.discardAll(GrpcUtil.CONTENT_TYPE_KEY);
+      }
       // Client match host is the channel authority, matching xDS virtual-host routing.
       StatusOr<ClientInterceptor> selected = selectInterceptor(
-          matcher, interceptorsMap, headers, method.getFullMethodName(), next.authority());
+          matcher, interceptorsMap, matchHeaders, method.getFullMethodName(), next.authority());
       if (!selected.hasValue()) {
         delegate = noopCall();
         Executor callExecutor = callOptions.getExecutor() != null
