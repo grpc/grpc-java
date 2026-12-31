@@ -577,8 +577,7 @@ class XdsRouteConfigureResource extends XdsResourceType<RdsUpdate> {
     List<Status.Code> retryableStatusCodes = retryableStatusCodesBuilder.build();
     return StructOrError.fromStruct(
         VirtualHost.Route.RouteAction.RetryPolicy.create(
-            maxAttempts, retryableStatusCodes, initialBackoff, maxBackoff,
-            /* perAttemptRecvTimeout= */ null));
+            maxAttempts, retryableStatusCodes, initialBackoff, maxBackoff));
   }
 
   @VisibleForTesting

@@ -143,11 +143,6 @@ public final class ServiceConfigUtil {
     return JsonUtil.getNumberAsDouble(retryPolicy, "backoffMultiplier");
   }
 
-  @Nullable
-  static Long getPerAttemptRecvTimeoutNanosFromRetryPolicy(Map<String, ?> retryPolicy) {
-    return JsonUtil.getStringAsDuration(retryPolicy, "perAttemptRecvTimeout");
-  }
-
   private static Set<Status.Code> getListOfStatusCodesAsSet(Map<String, ?> obj, String key) {
     List<?> statuses = JsonUtil.getList(obj, key);
     if (statuses == null) {

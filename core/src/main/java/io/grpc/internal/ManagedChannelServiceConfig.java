@@ -42,6 +42,12 @@ import javax.annotation.Nullable;
  */
 final class ManagedChannelServiceConfig {
 
+  // Temporary escape hatch. perAttemptRecvTimeout was never implemented, but older releases
+  // accepted it in place of retryableStatusCodes. When true, keep accepting such configs.
+  @VisibleForTesting
+  static boolean allowEmptyRetryableCodesWithPerAttemptRecvTimeout =
+      GrpcUtil.getFlag("GRPC_ALLOW_EMPTY_RETRYABLE_CODES_WITH_PER_ATTEMPT_RECV_TIMEOUT", false);
+
   @Nullable
   private final MethodInfo defaultMethodConfig;
   private final Map<String, MethodInfo> serviceMethodMap;
@@ -359,22 +365,22 @@ final class ManagedChannelServiceConfig {
           "backoffMultiplier must be greater than 0: %s",
           backoffMultiplier);
 
-      Long perAttemptRecvTimeout =
-          ServiceConfigUtil.getPerAttemptRecvTimeoutNanosFromRetryPolicy(retryPolicy);
-      checkArgument(
-          perAttemptRecvTimeout == null || perAttemptRecvTimeout >= 0,
-          "perAttemptRecvTimeout cannot be negative: %s",
-          perAttemptRecvTimeout);
-
       Set<Code> retryableCodes =
           ServiceConfigUtil.getRetryableStatusCodesFromRetryPolicy(retryPolicy);
+      Long perAttemptRecvTimeout = null;
+      if (allowEmptyRetryableCodesWithPerAttemptRecvTimeout && retryableCodes.isEmpty()) {
+        perAttemptRecvTimeout = JsonUtil.getStringAsDuration(retryPolicy, "perAttemptRecvTimeout");
+        checkArgument(
+            perAttemptRecvTimeout == null || perAttemptRecvTimeout >= 0,
+            "perAttemptRecvTimeout cannot be negative: %s",
+            perAttemptRecvTimeout);
+      }
       checkArgument(
-          perAttemptRecvTimeout != null || !retryableCodes.isEmpty(),
-          "retryableStatusCodes cannot be empty without perAttemptRecvTimeout");
+          !retryableCodes.isEmpty() || perAttemptRecvTimeout != null,
+          "retryableStatusCodes cannot be empty");
 
       return new RetryPolicy(
-          maxAttempts, initialBackoffNanos, maxBackoffNanos, backoffMultiplier,
-          perAttemptRecvTimeout, retryableCodes);
+          maxAttempts, initialBackoffNanos, maxBackoffNanos, backoffMultiplier, retryableCodes);
     }
 
     private static HedgingPolicy hedgingPolicy(

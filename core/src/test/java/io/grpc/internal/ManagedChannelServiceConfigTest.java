@@ -151,7 +151,6 @@ public class ManagedChannelServiceConfigTest {
             .put("initialBackoff", "1s")
             .put("maxBackoff", "10s")
             .put("backoffMultiplier", 1.5D)
-            .put("perAttemptRecvTimeout", "2.5s")
             .put("retryableStatusCodes", ImmutableList.of("UNAVAILABLE"))
             .buildOrThrow());
     Map<String, ?> defaultMethodConfig = ImmutableMap.of(
@@ -179,8 +178,6 @@ public class ManagedChannelServiceConfigTest {
     methodInfo = serviceConfig.getMethodConfig(methodForName("service1", "method1"));
     assertThat(methodInfo.timeoutNanos).isEqualTo(MILLISECONDS.toNanos(1234));
     assertThat(methodInfo.retryPolicy.maxAttempts).isEqualTo(2);
-    assertThat(methodInfo.retryPolicy.perAttemptRecvTimeoutNanos)
-        .isEqualTo(MILLISECONDS.toNanos(2500));
     assertThat(methodInfo.retryPolicy.retryableStatusCodes).containsExactly(UNAVAILABLE);
     methodInfo = serviceConfig.getMethodConfig(methodForName("service1", "methodX"));
     assertThat(methodInfo.timeoutNanos).isEqualTo(MILLISECONDS.toNanos(4321));
@@ -208,7 +205,7 @@ public class ManagedChannelServiceConfigTest {
   }
 
   @Test
-  public void retryConfig_emptyRetriableStatusCodesAllowedWithPerAttemptRecvTimeoutGiven() {
+  public void retryConfig_emptyRetriableStatusCodesNotAllowedWithPerAttemptRecvTimeoutGiven() {
     Map<String, ?> retryPolicy = ImmutableMap.<String, Object>builder()
         .put("maxAttempts", 3.0D)
         .put("initialBackoff", "1s")
@@ -221,25 +218,61 @@ public class ManagedChannelServiceConfigTest {
         "name", ImmutableList.of(ImmutableMap.of()), "retryPolicy", retryPolicy);
     Map<String, ?> rawServiceConfig =
         ImmutableMap.of("methodConfig", ImmutableList.of(methodConfig));
-    assertThat(ManagedChannelServiceConfig.fromServiceConfig(rawServiceConfig, true, 5, 5, null))
-        .isNotNull();
+
+    IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+        () -> ManagedChannelServiceConfig.fromServiceConfig(rawServiceConfig, true, 5, 5, null));
+    assertThat(e).hasMessageThat().isEqualTo("retryableStatusCodes cannot be empty");
   }
 
   @Test
-  public void retryConfig_PerAttemptRecvTimeoutUnsetAllowedIfRetryableStatusCodesNonempty() {
+  public void retryConfig_flagAllowsEmptyRetriableStatusCodesWithPerAttemptRecvTimeout() {
     Map<String, ?> retryPolicy = ImmutableMap.<String, Object>builder()
         .put("maxAttempts", 3.0D)
         .put("initialBackoff", "1s")
         .put("maxBackoff", "10s")
         .put("backoffMultiplier", 1.5D)
-        .put("retryableStatusCodes", ImmutableList.of("UNAVAILABLE"))
+        .put("perAttemptRecvTimeout", "2.5s")
+        .put("retryableStatusCodes", ImmutableList.of())
         .buildOrThrow();
     Map<String, ?> methodConfig = ImmutableMap.of(
         "name", ImmutableList.of(ImmutableMap.of()), "retryPolicy", retryPolicy);
     Map<String, ?> rawServiceConfig =
         ImmutableMap.of("methodConfig", ImmutableList.of(methodConfig));
-    assertThat(ManagedChannelServiceConfig.fromServiceConfig(rawServiceConfig, true, 5, 5, null))
-        .isNotNull();
+
+    ManagedChannelServiceConfig.allowEmptyRetryableCodesWithPerAttemptRecvTimeout = true;
+    try {
+      ManagedChannelServiceConfig serviceConfig =
+          ManagedChannelServiceConfig.fromServiceConfig(rawServiceConfig, true, 5, 5, null);
+      MethodInfo methodInfo = serviceConfig.getMethodConfig(methodForName("service1", "method1"));
+      assertThat(methodInfo.retryPolicy.retryableStatusCodes).isEmpty();
+    } finally {
+      ManagedChannelServiceConfig.allowEmptyRetryableCodesWithPerAttemptRecvTimeout = false;
+    }
+  }
+
+  @Test
+  public void retryConfig_flagRejectsNegativePerAttemptRecvTimeout() {
+    Map<String, ?> retryPolicy = ImmutableMap.<String, Object>builder()
+        .put("maxAttempts", 3.0D)
+        .put("initialBackoff", "1s")
+        .put("maxBackoff", "10s")
+        .put("backoffMultiplier", 1.5D)
+        .put("perAttemptRecvTimeout", "-1s")
+        .put("retryableStatusCodes", ImmutableList.of())
+        .buildOrThrow();
+    Map<String, ?> methodConfig = ImmutableMap.of(
+        "name", ImmutableList.of(ImmutableMap.of()), "retryPolicy", retryPolicy);
+    Map<String, ?> rawServiceConfig =
+        ImmutableMap.of("methodConfig", ImmutableList.of(methodConfig));
+    ManagedChannelServiceConfig.allowEmptyRetryableCodesWithPerAttemptRecvTimeout = true;
+    try {
+      ManagedChannelServiceConfig.fromServiceConfig(rawServiceConfig, true, 5, 5, null);
+      fail("The expected IllegalArgumentException is not thrown");
+    } catch (IllegalArgumentException e) {
+      assertThat(e).hasMessageThat().contains("perAttemptRecvTimeout cannot be negative");
+    } finally {
+      ManagedChannelServiceConfig.allowEmptyRetryableCodesWithPerAttemptRecvTimeout = false;
+    }
   }
 
   @Test
@@ -259,30 +292,8 @@ public class ManagedChannelServiceConfigTest {
       ManagedChannelServiceConfig.fromServiceConfig(rawServiceConfig, true, 5, 5, null);
       fail("The expected IllegalArgumentException is not thrown");
     } catch (IllegalArgumentException e) {
-      assertThat(e).hasMessageThat().contains(
-          "retryableStatusCodes cannot be empty without perAttemptRecvTimeout");
+      assertThat(e).hasMessageThat().contains("retryableStatusCodes cannot be empty");
     }
-  }
-
-  // For now we allow perAttemptRecvTimeout being zero although it does not make sense.
-  // TODO(zdapeng): disallow zero perAttemptRecvTimeout if hedging is not enabled once we support
-  //   hedge_on_per_try_timeout.
-  @Test
-  public void retryConfig_AllowPerAttemptRecvTimeoutZero() {
-    Map<String, ?> retryPolicy = ImmutableMap.<String, Object>builder()
-        .put("maxAttempts", 3.0D)
-        .put("initialBackoff", "1s")
-        .put("maxBackoff", "10s")
-        .put("backoffMultiplier", 1.5D)
-        .put("perAttemptRecvTimeout", "0s")
-        .put("retryableStatusCodes", ImmutableList.of())
-        .buildOrThrow();
-    Map<String, ?> methodConfig = ImmutableMap.of(
-        "name", ImmutableList.of(ImmutableMap.of()), "retryPolicy", retryPolicy);
-    Map<String, ?> rawServiceConfig =
-        ImmutableMap.of("methodConfig", ImmutableList.of(methodConfig));
-    assertThat(ManagedChannelServiceConfig.fromServiceConfig(rawServiceConfig, true, 5, 5, null))
-        .isNotNull();
   }
 
   private static MethodDescriptor<?, ?> methodForName(String service, String method) {

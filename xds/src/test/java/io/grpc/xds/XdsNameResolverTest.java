@@ -782,7 +782,7 @@ public class XdsNameResolverTest {
     FakeXdsClient xdsClient = (FakeXdsClient) resolver.getXdsClient();
     RetryPolicy retryPolicy = RetryPolicy.create(
         4, ImmutableList.of(Code.UNAVAILABLE), Durations.fromMillis(100),
-        Durations.fromMillis(200), null);
+        Durations.fromMillis(200));
     xdsClient.deliverLdsUpdate(
         Collections.singletonList(
             Route.forAction(
@@ -811,7 +811,6 @@ public class XdsNameResolverTest {
             .add("initialBackoffNanos", TimeUnit.MILLISECONDS.toNanos(100))
             .add("maxBackoffNanos", TimeUnit.MILLISECONDS.toNanos(200))
             .add("backoffMultiplier", 2D)
-            .add("perAttemptRecvTimeoutNanos", null)
             .add("retryableStatusCodes", ImmutableList.of(Code.UNAVAILABLE))
             .toString());
   }
@@ -2089,9 +2088,9 @@ public class XdsNameResolverTest {
     long timeoutNano = TimeUnit.SECONDS.toNanos(1L) + 1L; // 1.0000000001s
     RetryPolicy retryPolicy = RetryPolicy.create(
         4, ImmutableList.of(Code.UNAVAILABLE, Code.CANCELLED), Durations.fromMillis(100),
-        Durations.fromMillis(200), null);
+        Durations.fromMillis(200));
     RetryPolicy retryPolicyWithEmptyStatusCodes = RetryPolicy.create(
-        4, ImmutableList.of(), Durations.fromMillis(100), Durations.fromMillis(200), null);
+        4, ImmutableList.of(), Durations.fromMillis(100), Durations.fromMillis(200));
 
     // timeout only
     String expectedServiceConfigJson = "{\n"
