@@ -23,6 +23,7 @@ import static org.mockito.Mockito.verify;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.MoreExecutors;
+import io.grpc.Attributes;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ClientCall;
@@ -37,6 +38,7 @@ import io.grpc.internal.ManagedChannelImpl.ConfigSelectingClientCall;
 import io.grpc.internal.ManagedChannelServiceConfig.MethodInfo;
 import io.grpc.testing.TestMethodDescriptors;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -165,6 +167,39 @@ public class ConfigSelectingClientCallTest {
 
     // The call should not delegate to null and fail methods with NPE.
     configSelectingClientCall.request(1);
+  }
+
+  @Test
+  public void selectionError_callUsableFromOnClose() {
+    InternalConfigSelector configSelector = new InternalConfigSelector() {
+      @Override
+      public Result selectConfig(PickSubchannelArgs args) {
+        return Result.forError(Status.UNAVAILABLE);
+      }
+    };
+
+    final ClientCall<Void, Void> configSelectingClientCall = new ConfigSelectingClientCall<>(
+        configSelector,
+        channel,
+        MoreExecutors.directExecutor(),
+        method,
+        CallOptions.DEFAULT);
+    final AtomicReference<Status> closeStatus = new AtomicReference<>();
+    final AtomicReference<Attributes> attributesInOnClose = new AtomicReference<>();
+    // Interceptors such as OpenTelemetry's call getAttributes() from onClose(). With a direct
+    // executor onClose() runs before start() returns, so the call must already be usable.
+    ClientCall.Listener<Void> listener = new ClientCall.Listener<Void>() {
+      @Override
+      public void onClose(Status status, Metadata trailers) {
+        attributesInOnClose.set(configSelectingClientCall.getAttributes());
+        configSelectingClientCall.request(1);
+        closeStatus.set(status);
+      }
+    };
+    configSelectingClientCall.start(listener, new Metadata());
+
+    assertThat(closeStatus.get().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    assertThat(attributesInOnClose.get()).isEqualTo(Attributes.EMPTY);
   }
 
   private final class TestChannel extends Channel {
