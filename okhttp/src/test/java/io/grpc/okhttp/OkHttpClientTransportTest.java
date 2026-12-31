@@ -787,6 +787,182 @@ public class OkHttpClientTransportTest {
     shutdownAndVerify();
   }
 
+  /**
+   * Regression test for b/427727093. While startGoAway() is failing the active streams, a stream
+   * listener that runs inline (e.g., the application uses a direct executor) cancels another
+   * stream on the same transport. That reentrantly calls finishStream(), which used to remove the
+   * other stream from the streams map while startGoAway() was still iterating it.
+   */
+  @Test
+  public void startGoAway_listenerCancelsAnotherActiveStreamInline() throws Exception {
+    initTransport();
+    CancelOnCloseListener listener1 = new CancelOnCloseListener();
+    MockStreamListener listener2 = new MockStreamListener();
+    startStream(listener1);
+    ClientStream stream2 = startStream(listener2);
+    listener1.streamToCancel = stream2;
+    assertEquals(2, activeStreamCount());
+    // HashMap iterates Integer keys 3 then 5, so stream1 (id 3) is failed first.
+    assertContainStream(3);
+    assertContainStream(5);
+
+    // Same code path as ClientFrameHandler.run() when the reader loop ends with an exception.
+    clientTransport.onException(new IOException(NETWORK_ISSUE_MESSAGE));
+
+    listener1.waitUntilStreamClosed();
+    listener2.waitUntilStreamClosed();
+    assertEquals(0, activeStreamCount());
+    assertEquals(Status.UNAVAILABLE.getCode(), listener1.status.getCode());
+    assertEquals(REFUSED, listener1.rpcProgress);
+    verify(transportListener, timeout(TIME_OUT_MS)).transportShutdown(isA(Status.class),
+        any(DisconnectError.class));
+    verify(transportListener, timeout(TIME_OUT_MS)).transportTerminated();
+    shutdownAndVerify();
+  }
+
+  /**
+   * While startGoAway() is failing the active streams, a listener cancels another active stream.
+   * finishStream() then calls startPendingStreams(), which must not start a pending stream on a
+   * transport that is going away; the pending stream must be failed as MISCARRIED instead.
+   */
+  @Test
+  public void startGoAway_listenerCancelsActiveStreamInline_doesNotStartPendingStream()
+      throws Exception {
+    initTransport();
+    setMaxConcurrentStreams(2);
+    CancelOnCloseListener listener1 = new CancelOnCloseListener();
+    MockStreamListener listener2 = new MockStreamListener();
+    MockStreamListener listener3 = new MockStreamListener();
+    startStream(listener1);
+    ClientStream stream2 = startStream(listener2);
+    listener1.streamToCancel = stream2;
+    // The third stream should be pending.
+    startStream(listener3);
+    waitForStreamPending(1);
+    assertEquals(2, activeStreamCount());
+
+    clientTransport.onException(new IOException(NETWORK_ISSUE_MESSAGE));
+
+    listener1.waitUntilStreamClosed();
+    listener2.waitUntilStreamClosed();
+    listener3.waitUntilStreamClosed();
+    assertEquals(0, activeStreamCount());
+    assertEquals(0, clientTransport.getPendingStreamSize());
+    assertEquals(Status.UNAVAILABLE.getCode(), listener3.status.getCode());
+    assertEquals(MISCARRIED, listener3.rpcProgress);
+    verify(frameWriter, never())
+        .synStream(anyBoolean(), anyBoolean(), eq(7), anyInt(), anyListHeader());
+    verify(transportListener, timeout(TIME_OUT_MS)).transportTerminated();
+    shutdownAndVerify();
+  }
+
+  /**
+   * While startGoAway() is failing the pending streams, a pending stream's listener cancels
+   * another pending stream, which used to remove it from pendingStreams while startGoAway() was
+   * iterating it.
+   */
+  @Test
+  public void startGoAway_pendingStreamListenerCancelsAnotherPendingStreamInline()
+      throws Exception {
+    initTransport();
+    setMaxConcurrentStreams(0);
+    CancelOnCloseListener listener1 = new CancelOnCloseListener();
+    MockStreamListener listener2 = new MockStreamListener();
+    MockStreamListener listener3 = new MockStreamListener();
+    startStream(listener1);
+    startStream(listener2);
+    ClientStream stream3 = startStream(listener3);
+    listener1.streamToCancel = stream3;
+    waitForStreamPending(3);
+
+    clientTransport.onException(new IOException(NETWORK_ISSUE_MESSAGE));
+
+    listener1.waitUntilStreamClosed();
+    listener2.waitUntilStreamClosed();
+    listener3.waitUntilStreamClosed();
+    assertEquals(0, clientTransport.getPendingStreamSize());
+    assertEquals(Status.UNAVAILABLE.getCode(), listener1.status.getCode());
+    assertEquals(MISCARRIED, listener1.rpcProgress);
+    assertEquals(Status.UNAVAILABLE.getCode(), listener2.status.getCode());
+    assertEquals(MISCARRIED, listener2.rpcProgress);
+    assertEquals(Status.CANCELLED.getCode(), listener3.status.getCode());
+    verify(transportListener, timeout(TIME_OUT_MS)).transportTerminated();
+    shutdownAndVerify();
+  }
+
+  /** Same as the startGoAway() variant, for the active-stream loop in shutdownNow(). */
+  @Test
+  public void shutdownNow_listenerCancelsAnotherActiveStreamInline() throws Exception {
+    initTransport();
+    CancelOnCloseListener listener1 = new CancelOnCloseListener();
+    MockStreamListener listener2 = new MockStreamListener();
+    startStream(listener1);
+    ClientStream stream2 = startStream(listener2);
+    listener1.streamToCancel = stream2;
+    assertEquals(2, activeStreamCount());
+
+    clientTransport.shutdownNow(Status.UNAVAILABLE.withDescription("shutdownNow"));
+
+    listener1.waitUntilStreamClosed();
+    listener2.waitUntilStreamClosed();
+    assertEquals(0, activeStreamCount());
+    assertEquals(Status.UNAVAILABLE.getCode(), listener1.status.getCode());
+    verify(transportListener, timeout(TIME_OUT_MS)).transportTerminated();
+    shutdownAndVerify();
+  }
+
+  /** Same as the startGoAway() variant, for the pending-stream loop in shutdownNow(). */
+  @Test
+  public void shutdownNow_pendingStreamListenerCancelsAnotherPendingStreamInline()
+      throws Exception {
+    initTransport();
+    setMaxConcurrentStreams(0);
+    CancelOnCloseListener listener1 = new CancelOnCloseListener();
+    MockStreamListener listener2 = new MockStreamListener();
+    MockStreamListener listener3 = new MockStreamListener();
+    startStream(listener1);
+    startStream(listener2);
+    ClientStream stream3 = startStream(listener3);
+    listener1.streamToCancel = stream3;
+    waitForStreamPending(3);
+
+    clientTransport.shutdownNow(Status.UNAVAILABLE.withDescription("shutdownNow"));
+
+    listener1.waitUntilStreamClosed();
+    listener2.waitUntilStreamClosed();
+    listener3.waitUntilStreamClosed();
+    assertEquals(0, clientTransport.getPendingStreamSize());
+    assertEquals(Status.UNAVAILABLE.getCode(), listener1.status.getCode());
+    assertEquals(MISCARRIED, listener1.rpcProgress);
+    assertEquals(Status.UNAVAILABLE.getCode(), listener2.status.getCode());
+    assertEquals(MISCARRIED, listener2.rpcProgress);
+    assertEquals(Status.CANCELLED.getCode(), listener3.status.getCode());
+    verify(transportListener, timeout(TIME_OUT_MS)).transportTerminated();
+    shutdownAndVerify();
+  }
+
+  private ClientStream startStream(ClientStreamListener listener) {
+    ClientStream stream =
+        clientTransport.newStream(method, new Metadata(), CallOptions.DEFAULT, tracers);
+    stream.start(listener);
+    return stream;
+  }
+
+  /**
+   * Cancels {@link #streamToCancel} from inside {@link #closed}, i.e., inline on the thread that
+   * is closing this stream while holding the transport lock, like an application callback running
+   * on a direct executor.
+   */
+  private static class CancelOnCloseListener extends MockStreamListener {
+    ClientStream streamToCancel;
+
+    @Override
+    public void closed(Status status, RpcProgress rpcProgress, Metadata trailers) {
+      super.closed(status, rpcProgress, trailers);
+      streamToCancel.cancel(Status.CANCELLED.withDescription("cancelled by another listener"));
+    }
+  }
+
   @Test
   public void readMessages() throws Exception {
     initTransport();

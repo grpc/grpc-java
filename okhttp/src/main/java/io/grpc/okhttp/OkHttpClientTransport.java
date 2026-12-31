@@ -89,6 +89,7 @@ import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.EnumMap;
@@ -1015,22 +1016,26 @@ class OkHttpClientTransport implements ConnectionClientTransport, TransportExcep
   public void shutdownNow(Status reason, DisconnectError disconnectError) {
     shutdown(reason);
     synchronized (lock) {
-      Iterator<Map.Entry<Integer, OkHttpClientStream>> it = streams.entrySet().iterator();
-      while (it.hasNext()) {
-        Map.Entry<Integer, OkHttpClientStream> entry = it.next();
-        it.remove();
-        entry.getValue().transportState().transportReportStatus(reason, false, new Metadata());
-        maybeClearInUse(entry.getValue());
+      // Detach all streams before notifying any of them. Listeners may run inline and reenter
+      // the transport (e.g., cancel another stream), which must not mutate a collection that is
+      // being iterated.
+      List<OkHttpClientStream> activeStreamsToFail = new ArrayList<>(streams.values());
+      streams.clear();
+      List<OkHttpClientStream> pendingStreamsToFail = new ArrayList<>(pendingStreams);
+      pendingStreams.clear();
+
+      for (OkHttpClientStream stream : activeStreamsToFail) {
+        stream.transportState().transportReportStatus(reason, false, new Metadata());
+        maybeClearInUse(stream);
       }
 
-      for (OkHttpClientStream stream : pendingStreams) {
+      for (OkHttpClientStream stream : pendingStreamsToFail) {
         // in cases such as the connection fails to ACK keep-alive, pending streams should have a
         // chance to retry and be routed to another connection.
         stream.transportState().transportReportStatus(
             reason, RpcProgress.MISCARRIED, true, new Metadata());
         maybeClearInUse(stream);
       }
-      pendingStreams.clear();
 
       stopIfNecessary();
     }
@@ -1117,23 +1122,32 @@ class OkHttpClientTransport implements ConnectionClientTransport, TransportExcep
         frameWriter.goAway(0, errorCode, new byte[0]);
       }
 
+      // Detach the streams to fail before notifying any of them. Listeners may run inline and
+      // reenter the transport (e.g., cancel another stream, which calls finishStream() and may
+      // start pending streams), which must not mutate a collection that is being iterated.
+      List<OkHttpClientStream> activeStreamsToFail = new ArrayList<>();
       Iterator<Map.Entry<Integer, OkHttpClientStream>> it = streams.entrySet().iterator();
       while (it.hasNext()) {
         Map.Entry<Integer, OkHttpClientStream> entry = it.next();
         if (entry.getKey() > lastKnownStreamId) {
           it.remove();
-          entry.getValue().transportState().transportReportStatus(
-              status, RpcProgress.REFUSED, false, new Metadata());
-          maybeClearInUse(entry.getValue());
+          activeStreamsToFail.add(entry.getValue());
         }
       }
+      List<OkHttpClientStream> pendingStreamsToFail = new ArrayList<>(pendingStreams);
+      pendingStreams.clear();
 
-      for (OkHttpClientStream stream : pendingStreams) {
+      for (OkHttpClientStream stream : activeStreamsToFail) {
+        stream.transportState().transportReportStatus(
+            status, RpcProgress.REFUSED, false, new Metadata());
+        maybeClearInUse(stream);
+      }
+
+      for (OkHttpClientStream stream : pendingStreamsToFail) {
         stream.transportState().transportReportStatus(
             status, RpcProgress.MISCARRIED, true, new Metadata());
         maybeClearInUse(stream);
       }
-      pendingStreams.clear();
 
       stopIfNecessary();
     }
