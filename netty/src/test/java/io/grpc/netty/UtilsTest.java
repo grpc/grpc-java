@@ -203,8 +203,8 @@ public class UtilsTest {
   public void defaultEventLoopGroup_whenEpollIsAvailable() {
     assume().that(Utils.isEpollAvailable()).isTrue();
 
-    EventLoopGroup defaultBossGroup = Utils.DEFAULT_BOSS_EVENT_LOOP_GROUP.create();
-    EventLoopGroup defaultWorkerGroup = Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP.create();
+    EventLoopGroup defaultBossGroup = Utils.defaultBossEventLoopGroup().create();
+    EventLoopGroup defaultWorkerGroup = Utils.defaultWorkerEventLoopGroup().create();
 
     assertThat(defaultBossGroup.getClass().getName())
         .isEqualTo("io.netty.channel.epoll.EpollEventLoopGroup");
@@ -219,7 +219,7 @@ public class UtilsTest {
   public void defaultClientChannelType_whenEpollIsAvailable() {
     assume().that(Utils.isEpollAvailable()).isTrue();
 
-    Class<? extends Channel> clientChannelType = Utils.DEFAULT_CLIENT_CHANNEL_TYPE;
+    Class<? extends Channel> clientChannelType = Utils.defaultClientChannelType();
 
     assertThat(clientChannelType.getName())
         .isEqualTo("io.netty.channel.epoll.EpollSocketChannel");
@@ -229,7 +229,7 @@ public class UtilsTest {
   public void defaultServerChannelFactory_whenEpollIsAvailable() {
     assume().that(Utils.isEpollAvailable()).isTrue();
 
-    ChannelFactory<? extends ServerChannel> channelFactory = Utils.DEFAULT_SERVER_CHANNEL_FACTORY;
+    ChannelFactory<? extends ServerChannel> channelFactory = Utils.defaultServerChannelFactory();
 
     assertThat(channelFactory.toString())
         .isEqualTo("ReflectiveChannelFactory(EpollServerSocketChannel.class)");

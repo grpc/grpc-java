@@ -89,11 +89,6 @@ public final class NettyChannelBuilder extends ForwardingChannelBuilder2<NettyCh
 
   private static final long AS_LARGE_AS_INFINITE = TimeUnit.DAYS.toNanos(1000L);
 
-  private static final ChannelFactory<? extends Channel> DEFAULT_CHANNEL_FACTORY =
-      new ReflectiveChannelFactory<>(Utils.DEFAULT_CLIENT_CHANNEL_TYPE);
-  private static final ObjectPool<? extends EventLoopGroup> DEFAULT_EVENT_LOOP_GROUP_POOL =
-      SharedResourcePool.forResource(Utils.DEFAULT_WORKER_EVENT_LOOP_GROUP);
-
   static {
     String autoFlowControl = System.getenv("GRPC_EXPERIMENTAL_AUTOFLOWCONTROL");
     if (autoFlowControl == null) {
@@ -105,8 +100,8 @@ public final class NettyChannelBuilder extends ForwardingChannelBuilder2<NettyCh
   private final ManagedChannelImplBuilder managedChannelImplBuilder;
   private TransportTracer.Factory transportTracerFactory = TransportTracer.getDefaultFactory();
   private final Map<ChannelOption<?>, Object> channelOptions = new HashMap<>();
-  private ChannelFactory<? extends Channel> channelFactory = DEFAULT_CHANNEL_FACTORY;
-  private ObjectPool<? extends EventLoopGroup> eventLoopGroupPool = DEFAULT_EVENT_LOOP_GROUP_POOL;
+  private ChannelFactory<? extends Channel> channelFactory;
+  private ObjectPool<? extends EventLoopGroup> eventLoopGroupPool;
   private boolean autoFlowControl = DEFAULT_AUTO_FLOW_CONTROL;
   private int flowControlWindow = DEFAULT_FLOW_CONTROL_WINDOW;
   private final Set<AsciiString> neverIndexedMetadataKeys = new HashSet<>();
@@ -275,7 +270,7 @@ public final class NettyChannelBuilder extends ForwardingChannelBuilder2<NettyCh
    * {@link Channel} implementation has no no-args constructor.
    *
    * <p>It's an optional parameter. If the user has not provided an Channel type or ChannelFactory
-   * when the channel is built, the builder will use the default one which is static.
+   * when the channel is built, the builder will use the default for the available transport.
    *
    * <p>You must also provide corresponding {@link #eventLoopGroup(EventLoopGroup)}. For example,
    * {@link NioSocketChannel} must use {@link io.netty.channel.nio.NioEventLoopGroup}, otherwise
@@ -309,7 +304,7 @@ public final class NettyChannelBuilder extends ForwardingChannelBuilder2<NettyCh
    * #channelType(Class)}.
    *
    * <p>It's an optional parameter. If the user has not provided an Channel type or ChannelFactory
-   * when the channel is built, the builder will use the default one which is static.
+   * when the channel is built, the builder will use the default for the available transport.
    *
    * <p>You must also provide corresponding {@link #eventLoopGroup(EventLoopGroup)}. For example,
    * {@link NioSocketChannel} based {@link ChannelFactory} must use {@link
@@ -367,7 +362,7 @@ public final class NettyChannelBuilder extends ForwardingChannelBuilder2<NettyCh
    * Provides an EventGroupLoop to be used by the netty transport.
    *
    * <p>It's an optional parameter. If the user has not provided an EventGroupLoop when the channel
-   * is built, the builder will use the default one which is static.
+   * is built, the builder will use the default for the available transport.
    *
    * <p>You must also provide corresponding {@link #channelType(Class)} or {@link
    * #channelFactory(ChannelFactory)} corresponding to the given {@code EventLoopGroup}. For
@@ -381,7 +376,8 @@ public final class NettyChannelBuilder extends ForwardingChannelBuilder2<NettyCh
     if (eventLoopGroup != null) {
       return eventLoopGroupPool(new FixedObjectPool<>(eventLoopGroup));
     }
-    return eventLoopGroupPool(DEFAULT_EVENT_LOOP_GROUP_POOL);
+    this.eventLoopGroupPool = null;
+    return this;
   }
 
   @CanIgnoreReturnValue
@@ -660,6 +656,17 @@ public final class NettyChannelBuilder extends ForwardingChannelBuilder2<NettyCh
   ClientTransportFactory buildTransportFactory() {
     assertEventLoopAndChannelType();
 
+    ChannelFactory<? extends Channel> channelFactory = this.channelFactory;
+    if (channelFactory == null) {
+      channelFactory =
+          new ReflectiveChannelFactory<>(Utils.defaultClientChannelType());
+    }
+    ObjectPool<? extends EventLoopGroup> eventLoopGroupPool = this.eventLoopGroupPool;
+    if (eventLoopGroupPool == null) {
+      eventLoopGroupPool =
+          SharedResourcePool.forResource(Utils.defaultWorkerEventLoopGroup());
+    }
+
     ProtocolNegotiator negotiator = protocolNegotiatorFactory.newNegotiator();
     return new NettyTransportFactory(
         negotiator,
@@ -683,10 +690,8 @@ public final class NettyChannelBuilder extends ForwardingChannelBuilder2<NettyCh
 
   @VisibleForTesting
   void assertEventLoopAndChannelType() {
-    boolean bothProvided = channelFactory != DEFAULT_CHANNEL_FACTORY
-        && eventLoopGroupPool != DEFAULT_EVENT_LOOP_GROUP_POOL;
-    boolean nonProvided = channelFactory == DEFAULT_CHANNEL_FACTORY
-        && eventLoopGroupPool == DEFAULT_EVENT_LOOP_GROUP_POOL;
+    boolean bothProvided = channelFactory != null && eventLoopGroupPool != null;
+    boolean nonProvided = channelFactory == null && eventLoopGroupPool == null;
     checkState(
         bothProvided || nonProvided,
         "Both EventLoopGroup and ChannelType should be provided or neither should be");
