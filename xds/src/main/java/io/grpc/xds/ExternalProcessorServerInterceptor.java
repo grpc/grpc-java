@@ -238,6 +238,7 @@ final class ExternalProcessorServerInterceptor implements ServerInterceptor {
       extends SimpleForwardingServerCall<InputStream, InputStream> {
 
     private final ServerCall<InputStream, InputStream> rawCall;
+    private final boolean isSimpleServerCall;
     private final ExternalProcessorGrpc.ExternalProcessorStub extProcStub;
     private final ExternalProcessorFilterConfig config;
     private final ScheduledExecutorService scheduler;
