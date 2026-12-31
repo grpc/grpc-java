@@ -104,6 +104,7 @@ import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.CommonTlsContext;
 import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.CommonTlsContext.CombinedCertificateValidationContext;
 import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext;
 import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.SdsSecretConfig;
+import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.SubjectAltNameMatcher;
 import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.TlsCertificate;
 import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.TlsParameters;
 import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext;
@@ -3384,6 +3385,69 @@ public class GrpcXdsClientImplDataTest {
   }
 
   @Test
+  public void validateCommonTlsContext_systemRootCerts_unsupportedFields_throws() {
+    XdsClusterResource.enableSystemRootCerts = true;
+    ImmutableMap<String, CertificateValidationContext.Builder> unsupported = ImmutableMap.of(
+        "verify_certificate_spki",
+        CertificateValidationContext.newBuilder().addVerifyCertificateSpki("foo"),
+        "verify_certificate_hash",
+        CertificateValidationContext.newBuilder().addVerifyCertificateHash("foo"),
+        "require_signed_certificate_timestamp",
+        CertificateValidationContext.newBuilder()
+            .setRequireSignedCertificateTimestamp(BoolValue.of(true)),
+        "crl",
+        CertificateValidationContext.newBuilder().setCrl(DataSource.getDefaultInstance()),
+        "custom_validator_config",
+        CertificateValidationContext.newBuilder()
+            .setCustomValidatorConfig(TypedExtensionConfig.getDefaultInstance()));
+    for (Map.Entry<String, CertificateValidationContext.Builder> entry : unsupported.entrySet()) {
+      CommonTlsContext commonTlsContext = CommonTlsContext.newBuilder()
+          .setValidationContext(entry.getValue()
+              .setSystemRootCerts(CertificateValidationContext.SystemRootCerts.newBuilder()))
+          .build();
+      ResourceInvalidException e = assertThrows(entry.getKey(), ResourceInvalidException.class,
+          () -> XdsClusterResource.validateCommonTlsContext(
+              commonTlsContext, ImmutableSet.of(), false));
+      assertThat(e).hasMessageThat().isEqualTo(
+          entry.getKey() + " in default_validation_context is not supported");
+    }
+  }
+
+  @Test
+  public void validateCommonTlsContext_matchTypedSubjectAltNames_throws() {
+    CommonTlsContext commonTlsContext = CommonTlsContext.newBuilder()
+        .setValidationContext(CertificateValidationContext.newBuilder()
+            .setCaCertificateProviderInstance(
+                CertificateProviderPluginInstance.getDefaultInstance())
+            .addMatchTypedSubjectAltNames(SubjectAltNameMatcher.newBuilder()
+                .setSanType(SubjectAltNameMatcher.SanType.DNS)
+                .setMatcher(StringMatcher.newBuilder().setExact("foo"))))
+        .build();
+    ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
+        XdsClusterResource.validateCommonTlsContext(commonTlsContext, ImmutableSet.of(""), false));
+    assertThat(e).hasMessageThat().isEqualTo(
+        "match_typed_subject_alt_names without match_subject_alt_names in "
+            + "default_validation_context is not supported");
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  public void validateCommonTlsContext_matchTypedAndMatchSubjectAltNames()
+      throws ResourceInvalidException {
+    StringMatcher matcher = StringMatcher.newBuilder().setExact("foo").build();
+    CommonTlsContext commonTlsContext = CommonTlsContext.newBuilder()
+        .setValidationContext(CertificateValidationContext.newBuilder()
+            .setCaCertificateProviderInstance(
+                CertificateProviderPluginInstance.getDefaultInstance())
+            .addMatchSubjectAltNames(matcher)
+            .addMatchTypedSubjectAltNames(SubjectAltNameMatcher.newBuilder()
+                .setSanType(SubjectAltNameMatcher.SanType.DNS)
+                .setMatcher(matcher)))
+        .build();
+    XdsClusterResource.validateCommonTlsContext(commonTlsContext, ImmutableSet.of(""), false);
+  }
+
+  @Test
   @SuppressWarnings("deprecation")
   public void validateCommonTlsContext_combinedValidationContextDeprecatedCertProvider()
       throws ResourceInvalidException {
@@ -3744,7 +3808,8 @@ public class GrpcXdsClientImplDataTest {
     ResourceInvalidException e = assertThrows(ResourceInvalidException.class, () ->
         XdsListenerResource.validateDownstreamTlsContext(
             downstreamTlsContext, ImmutableSet.of("cert1")));
-    assertThat(e).hasMessageThat().isEqualTo(REQUIRE_CLIENT_CERT_NO_CA_ERROR);
+    assertThat(e).hasMessageThat().isEqualTo(
+        "verify_certificate_hash in default_validation_context is not supported");
   }
 
   @Test
