@@ -16,9 +16,10 @@
 
 package io.grpc.internal;
 
+import static com.google.common.base.Preconditions.checkNotNull;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 
-import com.google.common.io.BaseEncoding;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.errorprone.annotations.CheckReturnValue;
 import io.grpc.InternalMetadata;
 import io.grpc.Metadata;
@@ -40,6 +41,29 @@ public final class TransportFrameUtil {
   private static final byte[] binaryHeaderSuffixBytes =
       Metadata.BINARY_HEADER_SUFFIX.getBytes(US_ASCII);
 
+  private static final byte[] EMPTY_BYTES = new byte[0];
+
+  // Maximum input byte[] length whose unpadded Base64 encoding fits in a byte[] (<= MAX_VALUE).
+  @VisibleForTesting
+  static final int MAX_BASE64_ENCODE_INPUT_LENGTH = (Integer.MAX_VALUE / 4) * 3 + 2;
+
+  private static final byte[] BASE64_ENCODE_TABLE = {
+      'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
+      'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+      'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
+      'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+      '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '/'
+  };
+
+  private static final byte[] BASE64_DECODE_TABLE = new byte[256];
+
+  static {
+    Arrays.fill(BASE64_DECODE_TABLE, (byte) -1);
+    for (int i = 0; i < BASE64_ENCODE_TABLE.length; i++) {
+      BASE64_DECODE_TABLE[BASE64_ENCODE_TABLE[i]] = (byte) i;
+    }
+  }
+
   /**
    * Transform the given headers to a format where only spec-compliant ASCII characters are allowed.
    * Binary header values are encoded by Base64 in the result.  It is safe to modify the returned
@@ -60,8 +84,7 @@ public final class TransportFrameUtil {
       if (endsWith(key, binaryHeaderSuffixBytes)) {
         // Binary header.
         serializedHeaders[k] = key;
-        serializedHeaders[k + 1]
-            = InternalMetadata.BASE64_ENCODING_OMIT_PADDING.encode(value).getBytes(US_ASCII);
+        serializedHeaders[k + 1] = encodeBase64OmitPadding(value);
         k += 2;
       } else {
         // Non-binary header.
@@ -108,8 +131,7 @@ public final class TransportFrameUtil {
             return serializeHeadersWithCommasInBin(http2Headers, i);
           }
         }
-        byte[] decodedVal = BaseEncoding.base64().decode(new String(value, US_ASCII));
-        http2Headers[i + 1] = decodedVal;
+        http2Headers[i + 1] = decodeBase64(value, 0, value.length);
       } else {
         // Non-binary header
         // Nothing to do, the value is already in the right place.
@@ -137,14 +159,131 @@ public final class TransportFrameUtil {
         if (idx != value.length && value[idx] != (byte) ',') {
           continue;
         }
-        byte[] decodedVal =
-            BaseEncoding.base64().decode(new String(value, prevIdx, idx - prevIdx, US_ASCII));
+        byte[] decodedVal = decodeBase64(value, prevIdx, idx - prevIdx);
         prevIdx = idx + 1;
         headerList.add(key);
         headerList.add(decodedVal);
       }
     }
     return headerList.toArray(new byte[0][]);
+  }
+
+  @VisibleForTesting
+  static int base64EncodedLength(int inputLength) {
+    if (inputLength < 0 || inputLength > MAX_BASE64_ENCODE_INPUT_LENGTH) {
+      throw new IllegalArgumentException(
+          "Input length out of Base64 encodable range: " + inputLength);
+    }
+    int fullGroups = inputLength / 3;
+    int rem = inputLength - fullGroups * 3;
+    return fullGroups * 4 + (rem == 0 ? 0 : rem + 1);
+  }
+
+  /**
+   * Encodes {@code src} into unpadded standard Base64 ASCII bytes.
+   */
+  @VisibleForTesting
+  static byte[] encodeBase64OmitPadding(byte[] src) {
+    checkNotNull(src, "src");
+    int len = src.length;
+    if (len == 0) {
+      return EMPTY_BYTES;
+    }
+    int outLen = base64EncodedLength(len);
+    byte[] dst = new byte[outLen];
+    byte[] table = BASE64_ENCODE_TABLE;
+    int rem = len % 3;
+    int fullEnd = len - rem;
+    int sp = 0;
+    int dp = 0;
+    while (sp < fullEnd) {
+      int bits = ((src[sp] & 0xff) << 16)
+          | ((src[sp + 1] & 0xff) << 8)
+          | (src[sp + 2] & 0xff);
+      dst[dp] = table[bits >>> 18];
+      dst[dp + 1] = table[(bits >>> 12) & 0x3f];
+      dst[dp + 2] = table[(bits >>> 6) & 0x3f];
+      dst[dp + 3] = table[bits & 0x3f];
+      sp += 3;
+      dp += 4;
+    }
+    if (rem == 1) {
+      int b0 = src[sp] & 0xff;
+      dst[dp] = table[b0 >>> 2];
+      dst[dp + 1] = table[(b0 & 0x03) << 4];
+    } else if (rem == 2) {
+      int b0 = src[sp] & 0xff;
+      int b1 = src[sp + 1] & 0xff;
+      dst[dp] = table[b0 >>> 2];
+      dst[dp + 1] = table[((b0 & 0x03) << 4) | (b1 >>> 4)];
+      dst[dp + 2] = table[(b1 & 0x0f) << 2];
+    }
+    return dst;
+  }
+
+  /**
+   * Decodes standard Base64 ASCII bytes (padded or unpadded) directly from a slice of {@code src}.
+   *
+   * <p>Matches the decoding semantics of Guava {@code BaseEncoding.base64().decode(...)}: trailing
+   * {@code '='} padding characters are stripped before length validation, non-zero trailing bits in
+   * final partial quantums are ignored, and any invalid length or non-alphabet byte throws
+   * {@link IllegalArgumentException}.
+   */
+  public static byte[] decodeBase64(byte[] src, int offset, int length) {
+    checkNotNull(src, "src");
+    if (offset < 0 || length < 0 || offset > src.length - length) {
+      throw new IndexOutOfBoundsException(
+          "Invalid slice: offset=" + offset + ", length=" + length + ", src.length=" + src.length);
+    }
+    int end = offset + length;
+    while (end > offset && src[end - 1] == '=') {
+      end--;
+    }
+    int trimmedLen = end - offset;
+    if (trimmedLen == 0) {
+      return EMPTY_BYTES;
+    }
+    int rem = trimmedLen & 3;
+    if (rem == 1) {
+      throw new IllegalArgumentException("Invalid base64 input length: " + trimmedLen);
+    }
+    int fullGroups = trimmedLen >>> 2;
+    int outLen = fullGroups * 3 + (rem == 0 ? 0 : rem - 1);
+    byte[] dst = new byte[outLen];
+    byte[] table = BASE64_DECODE_TABLE;
+    int sp = offset;
+    int dp = 0;
+    int fullEnd = offset + (fullGroups << 2);
+    int err = 0;
+    while (sp < fullEnd) {
+      int bits = (table[src[sp] & 0xff] << 18)
+          | (table[src[sp + 1] & 0xff] << 12)
+          | (table[src[sp + 2] & 0xff] << 6)
+          | table[src[sp + 3] & 0xff];
+      err |= bits;
+      dst[dp] = (byte) (bits >>> 16);
+      dst[dp + 1] = (byte) (bits >>> 8);
+      dst[dp + 2] = (byte) bits;
+      sp += 4;
+      dp += 3;
+    }
+    if (rem == 2) {
+      int b0 = table[src[sp] & 0xff];
+      int b1 = table[src[sp + 1] & 0xff];
+      err |= b0 | b1;
+      dst[dp] = (byte) ((b0 << 2) | (b1 >>> 4));
+    } else if (rem == 3) {
+      int b0 = table[src[sp] & 0xff];
+      int b1 = table[src[sp + 1] & 0xff];
+      int b2 = table[src[sp + 2] & 0xff];
+      err |= b0 | b1 | b2;
+      dst[dp] = (byte) ((b0 << 2) | (b1 >>> 4));
+      dst[dp + 1] = (byte) ((b1 << 4) | (b2 >>> 2));
+    }
+    if (err < 0) {
+      throw new IllegalArgumentException("Unrecognized base64 character");
+    }
+    return dst;
   }
 
   /**
