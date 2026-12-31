@@ -22,14 +22,14 @@ import javax.annotation.Nullable;
 
 public final class MatchContext {
   private final Metadata metadata;
-  private final String path;
-  private final String host;
+  @Nullable private final String path;
+  @Nullable private final String host;
   private final String method;
-  private final String id;
+  @Nullable private final String id;
 
-  private MatchContext(Metadata metadata, String path,
-      String host, String method,
-      String id) {
+  private MatchContext(Metadata metadata, @Nullable String path,
+      @Nullable String host, String method,
+      @Nullable String id) {
     this.metadata = metadata;
     this.path = path;
     this.host = host;
@@ -40,19 +40,22 @@ public final class MatchContext {
   Metadata getMetadata() {
     return metadata;
   }
-  
+
+  @Nullable
   String getPath() {
     return path;
   }
-  
+
+  @Nullable
   String getHost() {
     return host;
   }
-  
+
   String getMethod() {
     return method;
   }
-  
+
+  @Nullable
   String getId() {
     return id;
   }
@@ -63,10 +66,10 @@ public final class MatchContext {
 
   public static final class Builder {
     @Nullable private Metadata metadata;
-    private String path;
-    private String host;
-    private String method;
-    private String id;
+    @Nullable private String path;
+    @Nullable private String host;
+    private String method = "POST";
+    @Nullable private String id;
 
     private Builder() {}
 
@@ -76,7 +79,7 @@ public final class MatchContext {
     }
 
     public Builder setPath(String path) {
-      this.path = path;
+      this.path = Preconditions.checkNotNull(path, "path");
       return this;
     }
 
@@ -86,11 +89,11 @@ public final class MatchContext {
     }
 
     public Builder setMethod(String method) {
-      this.method = method;
+      this.method = Preconditions.checkNotNull(method, "method");
       return this;
     }
 
-    Builder setId(String id) {
+    Builder setId(@Nullable String id) {
       this.id = id;
       return this;
     }

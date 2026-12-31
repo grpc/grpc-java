@@ -48,7 +48,7 @@ final class GrpcCelEnvironment implements CelVariableResolver {
       case "headers": return new HeadersWrapper(context);
       case "host": return orEmpty(context.getHost());
       case "id": return getHeader("x-request-id"); 
-      case "method": return or(context.getMethod(), "POST");
+      case "method": return context.getMethod();
       case "path":
       case "url_path":
         return orEmpty(context.getPath());
@@ -76,10 +76,6 @@ final class GrpcCelEnvironment implements CelVariableResolver {
   
   private static String orEmpty(@Nullable String s) {
     return s == null ? "" : s;
-  }
-
-  private static String or(@Nullable String s, String def) {
-    return s == null ? def : s;
   }
 
   private static final class LazyRequestMap extends AbstractMap<String, Object> {

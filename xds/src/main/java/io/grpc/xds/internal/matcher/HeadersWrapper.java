@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.io.BaseEncoding;
 import com.google.errorprone.annotations.DoNotCall;
 import io.grpc.Metadata;
+import io.grpc.internal.GrpcUtil;
 import java.util.AbstractMap;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -29,8 +30,8 @@ import javax.annotation.Nullable;
  * Supports efficient lookup of headers and pseudo-headers without unnecessary copying.
  */
 final class HeadersWrapper extends AbstractMap<String, String> {
-  private static final ImmutableSet<String> RESERVED_HEADERS =
-      ImmutableSet.of(":method", ":authority", ":path", "host");
+  static final ImmutableSet<String> RESERVED_HEADERS =
+      ImmutableSet.of(":method", ":authority", ":path", "host", "content-type");
   private final MatchContext context;
 
   HeadersWrapper(MatchContext context) {
@@ -47,6 +48,11 @@ final class HeadersWrapper extends AbstractMap<String, String> {
         return context.getHost();
       case ":path":
         return context.getPath();
+      case "content-type":
+        // gRFC A41: use the value the client sent, which servers have in Metadata. On the client
+        // the transport adds this header after filters run, so fall back to what it will send.
+        Iterable<String> values = context.getMetadata().getAll(GrpcUtil.CONTENT_TYPE_KEY);
+        return values != null ? String.join(",", values) : GrpcUtil.CONTENT_TYPE_GRPC;
       default:
         return null;
     }
