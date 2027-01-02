@@ -63,6 +63,9 @@ dependencies {
     implementation(libraries.cel.protobuf) {
         exclude group: 'com.google.protobuf', module: 'protobuf-java'
     }
+    // CEL's runtime uses ThreeTen Extra for duration parsing. CEL is shaded, so
+    // this dependency must be declared directly to remain in the published POM.
+    implementation libraries.threeten.extra
     def nettyDependency = implementation project(':grpc-netty')
 
     testImplementation project(':grpc-api')
@@ -89,7 +92,11 @@ dependencies {
     }
     testImplementation libraries.guava.testlib
 
-    shadow configurations.implementation.getDependencies().minus([nettyDependency])
+    shadow configurations.implementation.getDependencies().findAll { dep ->
+        // CEL is relocated into the shaded jar below, so it is not a published
+        // dependency of grpc-xds.
+        dep.group != 'dev.cel'
+    }.minus([nettyDependency])
     shadow project(path: ':grpc-netty-shaded', configuration: 'shadow')
 
     signature (libraries.signature.java) {
