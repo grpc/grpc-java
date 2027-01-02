@@ -26,6 +26,7 @@ import io.grpc.InternalServiceProviders;
 import io.grpc.LoadBalancer.Helper;
 import io.grpc.LoadBalancerProvider;
 import io.grpc.NameResolver.ConfigOrError;
+import io.grpc.Status;
 import io.grpc.SynchronizationContext;
 import io.grpc.internal.JsonParser;
 import io.grpc.util.OutlierDetectionLoadBalancer.OutlierDetectionLoadBalancerConfig;
@@ -140,6 +141,22 @@ public class OutlierDetectionLoadBalancerProviderTest {
     assertThat(
         GracefulSwitchLoadBalancerAccessor.getChildProvider(config.childConfig).getPolicyName())
         .isEqualTo("round_robin");
+  }
+
+  @Test
+  public void parseLoadBalancingConfig_maxEjectionPercentageOutOfRange() throws IOException {
+    for (int maxEjectionPercentage : new int[] {-1, 101}) {
+      String lbConfig =
+          "{ \"maxEjectionPercentage\" : " + maxEjectionPercentage + ","
+          + "\"childPolicy\" : [{\"round_robin\" : {}}]}";
+      ConfigOrError configOrError =
+          provider.parseLoadBalancingPolicyConfig(parseJsonObject(lbConfig));
+      assertThat(configOrError.getConfig()).isNull();
+      assertThat(configOrError.getError()).isNotNull();
+      assertThat(configOrError.getError().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+      assertThat(configOrError.getError().getCause()).hasMessageThat()
+          .contains("maxEjectionPercent");
+    }
   }
 
   @SuppressWarnings("unchecked")

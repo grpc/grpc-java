@@ -991,6 +991,8 @@ public final class OutlierDetectionLoadBalancer extends LoadBalancer {
 
       /** The algorithm agnostic maximum percentage of addresses that can be ejected. */
       public Builder setMaxEjectionPercent(int maxEjectionPercent) {
+        checkArgument(maxEjectionPercent >= 0 && maxEjectionPercent <= 100,
+            "maxEjectionPercent must be between 0 and 100");
         this.maxEjectionPercent = maxEjectionPercent;
         return this;
       }
