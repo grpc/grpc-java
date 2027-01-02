@@ -99,9 +99,12 @@ import javax.annotation.Nullable;
  */
 final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
 
+  private static final long MIN_TIME_IN_SLOW_START_NANOS = TimeUnit.SECONDS.toNanos(1);
+
   private static final LongCounterMetricInstrument RR_FALLBACK_COUNTER;
   private static final LongCounterMetricInstrument ENDPOINT_WEIGHT_NOT_YET_USEABLE_COUNTER;
   private static final LongCounterMetricInstrument ENDPOINT_WEIGHT_STALE_COUNTER;
+  private static final LongCounterMetricInstrument ENDPOINT_SLOW_START_COUNTER;
   private static final DoubleHistogramMetricInstrument ENDPOINT_WEIGHTS_HISTOGRAM;
   private static final Logger log = Logger.getLogger(
       WeightedRoundRobinLoadBalancer.class.getName());
@@ -142,6 +145,13 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
         "grpc.lb.wrr.endpoint_weight_stale",
         "EXPERIMENTAL. Number of endpoints from each scheduler update whose latest weight is "
             + "older than the expiration period",
+        "{endpoint}",
+        Lists.newArrayList("grpc.target"),
+        Lists.newArrayList("grpc.lb.locality", "grpc.lb.backend_service"),
+        false);
+    ENDPOINT_SLOW_START_COUNTER = metricInstrumentRegistry.registerLongCounter(
+        "grpc.lb.wrr.endpoints_in_slow_start",
+        "EXPERIMENTAL. Number of endpoints from each scheduler update that are in slow start",
         "{endpoint}",
         Lists.newArrayList("grpc.target"),
         Lists.newArrayList("grpc.lb.locality", "grpc.lb.backend_service"),
@@ -259,16 +269,19 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
   private void updateWeight(WeightedRoundRobinPicker picker) {
     Helper helper = getHelper();
     float[] newWeights = new float[picker.children.size()];
+    float[] slowStartScales = new float[picker.children.size()];
     AtomicInteger staleEndpoints = new AtomicInteger();
     AtomicInteger notYetUsableEndpoints = new AtomicInteger();
+    AtomicInteger slowStartEndpoints = new AtomicInteger();
     for (int i = 0; i < picker.children.size(); i++) {
-      double newWeight = ((WeightedChildLbState) picker.children.get(i)).getWeight(staleEndpoints,
-          notYetUsableEndpoints);
+      WeightedChildLbState child = (WeightedChildLbState) picker.children.get(i);
+      double newWeight = child.getWeight(staleEndpoints, notYetUsableEndpoints);
       helper.getMetricRecorder()
           .recordDoubleHistogram(ENDPOINT_WEIGHTS_HISTOGRAM, newWeight,
               ImmutableList.of(helper.getChannelTarget()),
               ImmutableList.of(locality, backendService));
       newWeights[i] = newWeight > 0 ? (float) newWeight : 0.0f;
+      slowStartScales[i] = (float) child.getSlowStartScale(slowStartEndpoints);
     }
 
     if (staleEndpoints.get() > 0) {
@@ -283,7 +296,13 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
               ImmutableList.of(helper.getChannelTarget()),
               ImmutableList.of(locality, backendService));
     }
-    boolean weightsEffective = picker.updateWeight(newWeights);
+    if (slowStartEndpoints.get() > 0) {
+      helper.getMetricRecorder()
+          .addLongCounter(ENDPOINT_SLOW_START_COUNTER, slowStartEndpoints.get(),
+              ImmutableList.of(helper.getChannelTarget()),
+              ImmutableList.of(locality, backendService));
+    }
+    boolean weightsEffective = picker.updateWeight(newWeights, slowStartScales);
     if (!weightsEffective) {
       helper.getMetricRecorder()
           .addLongCounter(RR_FALLBACK_COUNTER, 1, ImmutableList.of(helper.getChannelTarget()),
@@ -306,6 +325,11 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
     private volatile long lastUpdated;
     private volatile long nonEmptySince;
     private volatile double weight = 0;
+    // When the endpoint last entered slow start. Only valid if slowStartOnNextReady is false.
+    private long slowStartSince;
+    // Whether the endpoint enters slow start the next time it becomes READY. It is true until the
+    // endpoint is READY for the first time, and after each TRANSIENT_FAILURE.
+    private boolean slowStartOnNextReady = true;
 
     private OrcaReportListener orcaReportListener;
 
@@ -334,6 +358,30 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
       } else {
         return weight;
       }
+    }
+
+    /**
+     * Returns the factor in the range [0, 1] to multiply the weight with. It is less than 1 only
+     * while the endpoint is in slow start.
+     */
+    @VisibleForTesting
+    double getSlowStartScale(AtomicInteger slowStartEndpoints) {
+      // An endpoint that will enter slow start the next time it is READY isn't in slow start now.
+      if (config == null || config.slowStartConfig == null || slowStartOnNextReady) {
+        return 1;
+      }
+      SlowStartConfig slowStartConfig = config.slowStartConfig;
+      long timeInSlowStartNanos = ticker.nanoTime() - slowStartSince;
+      if (timeInSlowStartNanos >= slowStartConfig.slowStartWindowNanos) {
+        return 1;
+      }
+      slowStartEndpoints.incrementAndGet();
+      double timeFactor = (double) Math.max(timeInSlowStartNanos, MIN_TIME_IN_SLOW_START_NANOS)
+          / slowStartConfig.slowStartWindowNanos;
+      double scale = Math.max(slowStartConfig.minWeightPercent / 100.0,
+          Math.pow(timeFactor, 1.0 / slowStartConfig.aggression));
+      // timeFactor is greater than 1 if the window is shorter than MIN_TIME_IN_SLOW_START_NANOS.
+      return Math.min(scale, 1);
     }
 
     public void addSubchannel(WrrSubchannel wrrSubchannel) {
@@ -365,6 +413,15 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
 
       @Override
       public void updateBalancingState(ConnectivityState newState, SubchannelPicker newPicker) {
+        // This uses the state of the endpoint instead of the state of the subchannel, because
+        // health checking and outlier detection only change the former. It must happen before the
+        // picker is updated below, as that computes the weights.
+        if (newState == ConnectivityState.TRANSIENT_FAILURE) {
+          slowStartOnNextReady = true;
+        } else if (newState == ConnectivityState.READY && slowStartOnNextReady) {
+          slowStartSince = ticker.nanoTime();
+          slowStartOnNextReady = false;
+        }
         super.updateBalancingState(newState, newPicker);
         if (!resolvingAddresses && newState == ConnectivityState.IDLE) {
           getLb().requestConnection();
@@ -585,8 +642,8 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
     }
 
     /** Returns {@code true} if weights are different than round_robin. */
-    private boolean updateWeight(float[] newWeights) {
-      this.scheduler = new StaticStrideScheduler(newWeights, sequence);
+    private boolean updateWeight(float[] newWeights, float[] slowStartScales) {
+      this.scheduler = new StaticStrideScheduler(newWeights, slowStartScales, sequence);
       return !this.scheduler.usesRoundRobin();
     }
 
@@ -675,7 +732,14 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
     private static final double K_MAX_RATIO = 10;
     private static final double K_MIN_RATIO = 0.1;
 
-    StaticStrideScheduler(float[] weights, AtomicInteger sequence) {
+    /**
+     * Creates the scheduler.
+     *
+     * @param weights the weights before slow start, non-positive if unknown
+     * @param slowStartScales the factors in the range [0, 1] to multiply the weights with, 1 for
+     *     the channels that aren't in slow start
+     */
+    StaticStrideScheduler(float[] weights, float[] slowStartScales, AtomicInteger sequence) {
       checkArgument(weights.length >= 1, "Couldn't build scheduler: requires at least one weight");
       int numChannels = weights.length;
       int numWeightedChannels = 0;
@@ -702,8 +766,12 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
         unscaledMeanWeight = 1;
         unscaledMaxWeight = 1;
       }
-      // We need at least two weights for WRR to be distinguishable from round_robin.
-      usesRoundRobin = numWeightedChannels < 2;
+      boolean anyInSlowStart = false;
+      for (float slowStartScale : slowStartScales) {
+        anyInSlowStart |= slowStartScale < 1;
+      }
+      // We need at least two weights or slow start for WRR to be distinguishable from round_robin.
+      usesRoundRobin = numWeightedChannels < 2 && !anyInSlowStart;
 
       // Scales weights s.t. max(weights) == K_MAX_WEIGHT, meanWeight is scaled accordingly.
       // Note that, since we cap the weights to stay within K_MAX_RATIO, meanWeight might not
@@ -721,12 +789,39 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
           scaledWeights[i] = (short) Math.max(weight, weightLowerBound);
         }
       }
+      if (anyInSlowStart) {
+        applySlowStart(scaledWeights, slowStartScales);
+      }
 
       this.scaledWeights = scaledWeights;
       this.sequence = sequence;
     }
 
-    // Without properly weighted channels, we do plain vanilla round_robin.
+    /**
+     * Multiplies the weights with their slow start scales, and then scales all weights s.t.
+     * max(weights) == K_MAX_WEIGHT again. Otherwise pick() would need more rounds while all
+     * channels are in slow start. This happens after the weights were clamped to K_MIN_RATIO, so
+     * that the weight of a channel in slow start can be lower than that.
+     */
+    private static void applySlowStart(short[] scaledWeights, float[] slowStartScales) {
+      double[] slowStartWeights = new double[scaledWeights.length];
+      double maxWeight = 0;
+      for (int i = 0; i < scaledWeights.length; i++) {
+        slowStartWeights[i] = (double) Short.toUnsignedInt(scaledWeights[i]) * slowStartScales[i];
+        maxWeight = Math.max(slowStartWeights[i], maxWeight);
+      }
+      if (maxWeight <= 0) {
+        // All scales were rounded to 0, so there is no difference between them to apply.
+        return;
+      }
+      for (int i = 0; i < scaledWeights.length; i++) {
+        // Clamp to 1 from below so that each channel gets some picks.
+        scaledWeights[i] =
+            (short) Math.max(Math.round(slowStartWeights[i] * K_MAX_WEIGHT / maxWeight), 1);
+      }
+    }
+
+    // Without properly weighted channels or slow start, we do plain vanilla round_robin.
     boolean usesRoundRobin() {
       return usesRoundRobin;
     }
