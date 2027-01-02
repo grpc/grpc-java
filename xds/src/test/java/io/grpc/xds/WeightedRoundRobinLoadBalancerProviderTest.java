@@ -32,6 +32,8 @@ import io.grpc.xds.WeightedRoundRobinLoadBalancer.WeightedRoundRobinLoadBalancer
 import io.grpc.xds.internal.MetricReportUtils.ParsedMetricName;
 import java.io.IOException;
 import java.util.Map;
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -39,6 +41,8 @@ import org.junit.runners.JUnit4;
 /** Unit tests for {@link WeightedRoundRobinLoadBalancerProvider}. */
 @RunWith(JUnit4.class)
 public class WeightedRoundRobinLoadBalancerProviderTest {
+
+  private static final String SLOW_START_FLAG = "GRPC_EXPERIMENTAL_WRR_SLOW_START";
 
   private final WeightedRoundRobinLoadBalancerProvider provider =
           new WeightedRoundRobinLoadBalancerProvider();
@@ -50,6 +54,16 @@ public class WeightedRoundRobinLoadBalancerProviderTest {
           throw new AssertionError(e);
         }
       });
+
+  @Before
+  public void enableSlowStart() {
+    System.setProperty(SLOW_START_FLAG, "true");
+  }
+
+  @After
+  public void clearSlowStart() {
+    System.clearProperty(SLOW_START_FLAG);
+  }
 
   @Test
   public void provided() {
@@ -131,6 +145,78 @@ public class WeightedRoundRobinLoadBalancerProviderTest {
     }
   }
 
+  @Test
+  public void parseLoadBalancingConfig_slowStartDisabled_ignored() throws IOException {
+    System.clearProperty(SLOW_START_FLAG);
+    assertThat(parseSlowStartConfig("{\"slowStartWindow\" : \"30s\"}")).isNull();
+    // Not even validated
+    assertThat(parseSlowStartConfig("{\"aggression\" : 0}")).isNull();
+    assertThat(parseSlowStartConfig("\"not an object\"")).isNull();
+
+    System.setProperty(SLOW_START_FLAG, "false");
+    assertThat(parseSlowStartConfig("{\"slowStartWindow\" : \"30s\"}")).isNull();
+  }
+
+  @Test
+  public void parseLoadBalancingConfig_slowStart() throws IOException {
+    SlowStartConfig config = parseSlowStartConfig(
+        "{\"slowStartWindow\" : \"30s\", \"aggression\" : 1.5, \"minWeightPercent\" : 5}");
+    assertThat(config).isEqualTo(SlowStartConfig.newBuilder()
+        .setSlowStartWindowNanos(30_000_000_000L).setAggression(1.5).setMinWeightPercent(5)
+        .build());
+  }
+
+  @Test
+  public void parseLoadBalancingConfig_slowStartDefaultValues() throws IOException {
+    SlowStartConfig config = parseSlowStartConfig("{\"slowStartWindow\" : \"30s\"}");
+    assertThat(config.slowStartWindowNanos).isEqualTo(30_000_000_000L);
+    assertThat(config.aggression).isEqualTo(1.0);
+    assertThat(config.minWeightPercent).isEqualTo(10.0);
+  }
+
+  @Test
+  public void parseLoadBalancingConfig_slowStartMinWeightPercentBounds() throws IOException {
+    assertThat(parseSlowStartConfig("{\"slowStartWindow\" : \"30s\", \"minWeightPercent\" : 0}")
+        .minWeightPercent).isEqualTo(0.0);
+    assertThat(parseSlowStartConfig("{\"slowStartWindow\" : \"30s\", \"minWeightPercent\" : 100}")
+        .minWeightPercent).isEqualTo(100.0);
+  }
+
+  @Test
+  public void parseLoadBalancingConfig_slowStartInvalid() throws IOException {
+    assertSlowStartConfigInvalid("{}", "slowStartWindow is required");
+    assertSlowStartConfigInvalid(
+        "{\"slowStartWindow\" : \"30s\", \"aggression\" : 0}", "aggression must be");
+    assertSlowStartConfigInvalid(
+        "{\"slowStartWindow\" : \"30s\", \"aggression\" : -1}", "aggression must be");
+    assertSlowStartConfigInvalid(
+        "{\"slowStartWindow\" : \"30s\", \"aggression\" : \"NaN\"}", "aggression must be");
+    assertSlowStartConfigInvalid(
+        "{\"slowStartWindow\" : \"30s\", \"minWeightPercent\" : -1}", "minWeightPercent must be");
+    assertSlowStartConfigInvalid(
+        "{\"slowStartWindow\" : \"30s\", \"minWeightPercent\" : 101}", "minWeightPercent must be");
+    assertSlowStartConfigInvalid(
+        "{\"slowStartWindow\" : \"30s\", \"minWeightPercent\" : \"NaN\"}",
+        "minWeightPercent must be");
+  }
+
+  private ConfigOrError parseWithSlowStart(String slowStartConfig) throws IOException {
+    return provider.parseLoadBalancingPolicyConfig(
+        parseJsonObject("{\"slowStartConfig\" : " + slowStartConfig + "}"));
+  }
+
+  private SlowStartConfig parseSlowStartConfig(String slowStartConfig) throws IOException {
+    ConfigOrError configOrError = parseWithSlowStart(slowStartConfig);
+    assertThat(configOrError.getError()).isNull();
+    return ((WeightedRoundRobinLoadBalancerConfig) configOrError.getConfig()).slowStartConfig;
+  }
+
+  private void assertSlowStartConfigInvalid(String slowStartConfig, String message)
+      throws IOException {
+    ConfigOrError configOrError = parseWithSlowStart(slowStartConfig);
+    assertThat(configOrError.getConfig()).isNull();
+    assertThat(configOrError.getError().getCause()).hasMessageThat().contains(message);
+  }
 
   @SuppressWarnings("unchecked")
   private static Map<String, ?> parseJsonObject(String json) throws IOException {

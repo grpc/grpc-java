@@ -41,15 +41,18 @@ import io.envoyproxy.envoy.config.cluster.v3.Cluster.RingHashLbConfig.HashFuncti
 import io.envoyproxy.envoy.config.cluster.v3.LoadBalancingPolicy;
 import io.envoyproxy.envoy.config.cluster.v3.LoadBalancingPolicy.Policy;
 import io.envoyproxy.envoy.config.core.v3.GrpcService;
+import io.envoyproxy.envoy.config.core.v3.RuntimeDouble;
 import io.envoyproxy.envoy.config.core.v3.TypedExtensionConfig;
 import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.insecure.v3.InsecureCredentials;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.autosharding.v3.Autosharding;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.client_side_weighted_round_robin.v3.ClientSideWeightedRoundRobin;
+import io.envoyproxy.envoy.extensions.load_balancing_policies.common.v3.SlowStartConfig;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.least_request.v3.LeastRequest;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.pick_first.v3.PickFirst;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.ring_hash.v3.RingHash;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.round_robin.v3.RoundRobin;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.wrr_locality.v3.WrrLocality;
+import io.envoyproxy.envoy.type.v3.Percent;
 import io.grpc.InsecureChannelCredentials;
 import io.grpc.LoadBalancer;
 import io.grpc.LoadBalancer.Helper;
@@ -81,6 +84,8 @@ import org.junit.runners.JUnit4;
  */
 @RunWith(JUnit4.class)
 public class LoadBalancerConfigFactoryTest {
+
+  private static final String SLOW_START_FLAG = "GRPC_EXPERIMENTAL_WRR_SLOW_START";
 
   private static final Policy ROUND_ROBIN_POLICY = Policy.newBuilder().setTypedExtensionConfig(
       TypedExtensionConfig.newBuilder().setTypedConfig(
@@ -203,6 +208,7 @@ public class LoadBalancerConfigFactoryTest {
   @After
   public void deregisterCustomProvider() {
     LoadBalancerRegistry.getDefaultRegistry().deregister(CUSTOM_POLICY_PROVIDER);
+    System.clearProperty(SLOW_START_FLAG);
   }
 
   @Test
@@ -242,6 +248,74 @@ public class LoadBalancerConfigFactoryTest {
 
     assertResourceInvalidExceptionThrown(cluster, true,
         "Invalid duration in weighted round robin config");
+  }
+
+  @Test
+  public void weightedRoundRobin_slowStart() throws ResourceInvalidException {
+    System.setProperty(SLOW_START_FLAG, "true");
+    Cluster cluster = newCluster(buildWrrPolicy(wrrPolicyWithSlowStart(SlowStartConfig.newBuilder()
+        .setSlowStartWindow(Duration.newBuilder().setSeconds(30))
+        .setAggression(RuntimeDouble.newBuilder().setDefaultValue(1.5).setRuntimeKey("unused"))
+        .setMinWeightPercent(Percent.newBuilder().setValue(5))
+        .build())));
+
+    assertThat(newLbConfig(cluster, true)).isEqualTo(wrrConfigWithSlowStart(
+        ImmutableMap.of("slowStartWindow", "30s", "aggression", 1.5, "minWeightPercent", 5.0)));
+  }
+
+  @Test
+  public void weightedRoundRobin_slowStart_onlyWindow() throws ResourceInvalidException {
+    System.setProperty(SLOW_START_FLAG, "true");
+    Cluster cluster = newCluster(buildWrrPolicy(wrrPolicyWithSlowStart(SlowStartConfig.newBuilder()
+        .setSlowStartWindow(Duration.newBuilder().setSeconds(30))
+        .build())));
+
+    assertThat(newLbConfig(cluster, true)).isEqualTo(
+        wrrConfigWithSlowStart(ImmutableMap.of("slowStartWindow", "30s")));
+  }
+
+  @Test
+  public void weightedRoundRobin_slowStartDisabled_ignored() throws ResourceInvalidException {
+    LbConfig configWithoutSlowStart = new LbConfig("wrr_locality_experimental",
+        ImmutableMap.of("childPolicy", ImmutableList.of(
+            ImmutableMap.of("weighted_round_robin", ImmutableMap.of()))));
+    Cluster cluster = newCluster(buildWrrPolicy(wrrPolicyWithSlowStart(SlowStartConfig.newBuilder()
+        .setSlowStartWindow(Duration.newBuilder().setSeconds(30))
+        .build())));
+    assertThat(newLbConfig(cluster, true)).isEqualTo(configWithoutSlowStart);
+
+    // Not even validated
+    cluster = newCluster(buildWrrPolicy(wrrPolicyWithSlowStart(SlowStartConfig.newBuilder()
+        .setSlowStartWindow(Duration.newBuilder().setNanos(1000000000))
+        .build())));
+    assertThat(newLbConfig(cluster, true)).isEqualTo(configWithoutSlowStart);
+  }
+
+  @Test
+  public void weightedRoundRobin_slowStart_invalidWindow() {
+    System.setProperty(SLOW_START_FLAG, "true");
+    Cluster cluster = newCluster(buildWrrPolicy(wrrPolicyWithSlowStart(SlowStartConfig.newBuilder()
+        .setSlowStartWindow(Duration.newBuilder().setNanos(1000000000))
+        .build())));
+
+    assertResourceInvalidExceptionThrown(cluster, true, "Invalid duration in slow start config");
+  }
+
+  private static Policy wrrPolicyWithSlowStart(SlowStartConfig slowStartConfig) {
+    return Policy.newBuilder()
+        .setTypedExtensionConfig(TypedExtensionConfig.newBuilder()
+            .setName("backend")
+            .setTypedConfig(Any.pack(ClientSideWeightedRoundRobin.newBuilder()
+                .setSlowStartConfig(slowStartConfig)
+                .build())))
+        .build();
+  }
+
+  private static LbConfig wrrConfigWithSlowStart(ImmutableMap<String, ?> slowStartConfig) {
+    return new LbConfig("wrr_locality_experimental",
+        ImmutableMap.of("childPolicy", ImmutableList.of(
+            ImmutableMap.of("weighted_round_robin",
+                ImmutableMap.of("slowStartConfig", slowStartConfig)))));
   }
 
   @Test

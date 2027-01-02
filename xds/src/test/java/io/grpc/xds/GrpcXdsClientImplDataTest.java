@@ -57,6 +57,7 @@ import io.envoyproxy.envoy.config.core.v3.HttpProtocolOptions;
 import io.envoyproxy.envoy.config.core.v3.Locality;
 import io.envoyproxy.envoy.config.core.v3.Metadata;
 import io.envoyproxy.envoy.config.core.v3.PathConfigSource;
+import io.envoyproxy.envoy.config.core.v3.RuntimeDouble;
 import io.envoyproxy.envoy.config.core.v3.RuntimeFractionalPercent;
 import io.envoyproxy.envoy.config.core.v3.SelfConfigSource;
 import io.envoyproxy.envoy.config.core.v3.SocketAddress;
@@ -100,6 +101,7 @@ import io.envoyproxy.envoy.extensions.filters.network.http_connection_manager.v3
 import io.envoyproxy.envoy.extensions.grpc_service.channel_credentials.insecure.v3.InsecureCredentials;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.autosharding.v3.Autosharding;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.client_side_weighted_round_robin.v3.ClientSideWeightedRoundRobin;
+import io.envoyproxy.envoy.extensions.load_balancing_policies.common.v3.SlowStartConfig;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.wrr_locality.v3.WrrLocality;
 import io.envoyproxy.envoy.extensions.transport_sockets.http_11_proxy.v3.Http11ProxyUpstreamTransport;
 import io.envoyproxy.envoy.extensions.transport_sockets.tls.v3.CertificateProviderPluginInstance;
@@ -118,6 +120,7 @@ import io.envoyproxy.envoy.type.matcher.v3.StringMatcher;
 import io.envoyproxy.envoy.type.v3.FractionalPercent;
 import io.envoyproxy.envoy.type.v3.FractionalPercent.DenominatorType;
 import io.envoyproxy.envoy.type.v3.Int64Range;
+import io.envoyproxy.envoy.type.v3.Percent;
 import io.grpc.EquivalentAddressGroup;
 import io.grpc.InsecureChannelCredentials;
 import io.grpc.LoadBalancerRegistry;
@@ -2456,6 +2459,74 @@ public class GrpcXdsClientImplDataTest {
                 "weightUpdatePeriod", "1s",
                 "errorUtilizationPenalty", 1.75
               ))))))).getConfig());
+  }
+
+  @Test
+  public void parseCluster_wrrSlowStart() throws ResourceInvalidException {
+    SlowStartConfig slowStartConfig = SlowStartConfig.newBuilder()
+        .setSlowStartWindow(Duration.newBuilder().setSeconds(30))
+        .setAggression(RuntimeDouble.newBuilder().setDefaultValue(1.5))
+        .setMinWeightPercent(Percent.newBuilder().setValue(5))
+        .build();
+    System.setProperty("GRPC_EXPERIMENTAL_WRR_SLOW_START", "true");
+    try {
+      assertThat(processWrrCluster(slowStartConfig).lbPolicyConfig()).isEqualTo(
+          GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(Arrays.asList(
+              ImmutableMap.of("weighted_round_robin", ImmutableMap.of("slowStartConfig",
+                  ImmutableMap.of("slowStartWindow", "30s", "aggression", 1.5,
+                      "minWeightPercent", 5.0))))).getConfig());
+    } finally {
+      System.clearProperty("GRPC_EXPERIMENTAL_WRR_SLOW_START");
+    }
+  }
+
+  @Test
+  public void parseCluster_wrrSlowStart_invalid() throws ResourceInvalidException {
+    SlowStartConfig withoutWindow = SlowStartConfig.getDefaultInstance();
+    SlowStartConfig zeroAggression = SlowStartConfig.newBuilder()
+        .setSlowStartWindow(Duration.newBuilder().setSeconds(30))
+        .setAggression(RuntimeDouble.getDefaultInstance())
+        .build();
+    System.setProperty("GRPC_EXPERIMENTAL_WRR_SLOW_START", "true");
+    try {
+      for (SlowStartConfig invalid : Arrays.asList(withoutWindow, zeroAggression)) {
+        ResourceInvalidException e =
+            assertThrows(ResourceInvalidException.class, () -> processWrrCluster(invalid));
+        assertThat(e).hasMessageThat().contains("Failed to parse lb config for cluster");
+      }
+    } finally {
+      System.clearProperty("GRPC_EXPERIMENTAL_WRR_SLOW_START");
+    }
+
+    // Ignored when slow start is disabled
+    assertThat(processWrrCluster(withoutWindow).lbPolicyConfig()).isEqualTo(
+        GracefulSwitchLoadBalancer.parseLoadBalancingPolicyConfig(Arrays.asList(
+            ImmutableMap.of("weighted_round_robin", ImmutableMap.of()))).getConfig());
+  }
+
+  private static CdsUpdate processWrrCluster(SlowStartConfig slowStartConfig)
+      throws ResourceInvalidException {
+    Cluster cluster = Cluster.newBuilder()
+        .setName("cluster-foo.googleapis.com")
+        .setType(DiscoveryType.EDS)
+        .setEdsClusterConfig(
+            EdsClusterConfig.newBuilder()
+                .setEdsConfig(
+                    ConfigSource.newBuilder()
+                        .setAds(AggregatedConfigSource.getDefaultInstance()))
+                .setServiceName("service-foo.googleapis.com"))
+        .setLoadBalancingPolicy(
+            LoadBalancingPolicy.newBuilder().addPolicies(
+                LoadBalancingPolicy.Policy.newBuilder()
+                    .setTypedExtensionConfig(
+                        TypedExtensionConfig.newBuilder()
+                            .setTypedConfig(
+                                Any.pack(ClientSideWeightedRoundRobin.newBuilder()
+                                    .setSlowStartConfig(slowStartConfig)
+                                    .build())))))
+        .build();
+    return XdsClusterResource.processCluster(
+        cluster, EMPTY_BOOTSTRAP, LRS_SERVER_INFO, LoadBalancerRegistry.getDefaultRegistry());
   }
 
   @Test

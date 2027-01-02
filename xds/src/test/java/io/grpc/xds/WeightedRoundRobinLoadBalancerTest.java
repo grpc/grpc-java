@@ -253,6 +253,25 @@ public class WeightedRoundRobinLoadBalancerTest {
         .addEqualityGroup(
             WeightedRoundRobinLoadBalancerConfig.newBuilder()
               .setErrorUtilizationPenalty(Float.NaN).build())
+        .addEqualityGroup(
+            WeightedRoundRobinLoadBalancerConfig.newBuilder()
+              .setSlowStartConfig(
+                  SlowStartConfig.newBuilder().setSlowStartWindowNanos(5).build()).build(),
+            WeightedRoundRobinLoadBalancerConfig.newBuilder()
+              .setSlowStartConfig(SlowStartConfig.newBuilder().setSlowStartWindowNanos(5)
+                  .setAggression(1).setMinWeightPercent(10).build()).build())
+        .addEqualityGroup(
+            WeightedRoundRobinLoadBalancerConfig.newBuilder()
+              .setSlowStartConfig(
+                  SlowStartConfig.newBuilder().setSlowStartWindowNanos(6).build()).build())
+        .addEqualityGroup(
+            WeightedRoundRobinLoadBalancerConfig.newBuilder()
+              .setSlowStartConfig(SlowStartConfig.newBuilder().setSlowStartWindowNanos(5)
+                  .setAggression(2).build()).build())
+        .addEqualityGroup(
+            WeightedRoundRobinLoadBalancerConfig.newBuilder()
+              .setSlowStartConfig(SlowStartConfig.newBuilder().setSlowStartWindowNanos(5)
+                  .setMinWeightPercent(20).build()).build())
         .testEquals();
   }
 

@@ -34,6 +34,7 @@ import io.envoyproxy.envoy.config.cluster.v3.LoadBalancingPolicy;
 import io.envoyproxy.envoy.config.cluster.v3.LoadBalancingPolicy.Policy;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.autosharding.v3.Autosharding;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.client_side_weighted_round_robin.v3.ClientSideWeightedRoundRobin;
+import io.envoyproxy.envoy.extensions.load_balancing_policies.common.v3.SlowStartConfig;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.least_request.v3.LeastRequest;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.pick_first.v3.PickFirst;
 import io.envoyproxy.envoy.extensions.load_balancing_policies.ring_hash.v3.RingHash;
@@ -118,6 +119,11 @@ class LoadBalancerConfigFactory {
   @VisibleForTesting
   static Function<GrpcServiceConfig, String> channelFactoryKeyFunction =
       grpcService -> grpcService.googleGrpc().target();
+
+  static final String SLOW_START_CONFIG = "slowStartConfig";
+  static final String SLOW_START_WINDOW = "slowStartWindow";
+  static final String AGGRESSION = "aggression";
+  static final String MIN_WEIGHT_PERCENT = "minWeightPercent";
 
   /**
    * Factory method for creating a new {link LoadBalancerConfigConverter} for a given xDS {@link
@@ -217,7 +223,8 @@ class LoadBalancerConfigFactory {
   private static ImmutableMap<String, ?> buildWrrConfig(String blackoutPeriod,
       String weightExpirationPeriod, String oobReportingPeriod, Boolean enableOobLoadReport,
       String weightUpdatePeriod, Float errorUtilizationPenalty,
-      ImmutableList<String> metricNamesForComputingUtilization) {
+      ImmutableList<String> metricNamesForComputingUtilization,
+      ImmutableMap<String, ?> slowStartConfig) {
     ImmutableMap.Builder<String, Object> configBuilder = ImmutableMap.builder();
     if (blackoutPeriod != null) {
       configBuilder.put(BLACK_OUT_PERIOD, blackoutPeriod);
@@ -241,8 +248,30 @@ class LoadBalancerConfigFactory {
         && !metricNamesForComputingUtilization.isEmpty()) {
       configBuilder.put(METRIC_NAMES_FOR_COMPUTING_UTILIZATION, metricNamesForComputingUtilization);
     }
+    if (slowStartConfig != null) {
+      configBuilder.put(SLOW_START_CONFIG, slowStartConfig);
+    }
     return ImmutableMap.of(WeightedRoundRobinLoadBalancerProvider.SCHEME,
         configBuilder.buildOrThrow());
+  }
+
+  /**
+   * Builds the slow start part of the weighted_round_robin load balancer config based on the given
+   * config values.
+   */
+  private static ImmutableMap<String, ?> buildSlowStartConfig(String slowStartWindow,
+      Double aggression, Double minWeightPercent) {
+    ImmutableMap.Builder<String, Object> configBuilder = ImmutableMap.builder();
+    if (slowStartWindow != null) {
+      configBuilder.put(SLOW_START_WINDOW, slowStartWindow);
+    }
+    if (aggression != null) {
+      configBuilder.put(AGGRESSION, aggression);
+    }
+    if (minWeightPercent != null) {
+      configBuilder.put(MIN_WEIGHT_PERCENT, minWeightPercent);
+    }
+    return configBuilder.buildOrThrow();
   }
 
   /**
@@ -383,9 +412,28 @@ class LoadBalancerConfigFactory {
             wrr.hasEnableOobLoadReport() ? wrr.getEnableOobLoadReport().getValue() : null,
             wrr.hasWeightUpdatePeriod() ? Durations.toString(wrr.getWeightUpdatePeriod()) : null,
             wrr.hasErrorUtilizationPenalty() ? wrr.getErrorUtilizationPenalty().getValue() : null,
-            ImmutableList.copyOf(wrr.getMetricNamesForComputingUtilizationList()));
+            ImmutableList.copyOf(wrr.getMetricNamesForComputingUtilizationList()),
+            wrr.hasSlowStartConfig() && WeightedRoundRobinLoadBalancerProvider.isSlowStartEnabled()
+                ? convertSlowStartConfig(wrr.getSlowStartConfig()) : null);
       } catch (IllegalArgumentException ex) {
         throw new ResourceInvalidException("Invalid duration in weighted round robin config: "
+            + ex.getMessage());
+      }
+    }
+
+    /**
+     * Converts a slow start configuration to service config format. The values are validated when
+     * the service config is parsed.
+     */
+    private static ImmutableMap<String, ?> convertSlowStartConfig(SlowStartConfig config)
+        throws ResourceInvalidException {
+      try {
+        return buildSlowStartConfig(
+            config.hasSlowStartWindow() ? Durations.toString(config.getSlowStartWindow()) : null,
+            config.hasAggression() ? config.getAggression().getDefaultValue() : null,
+            config.hasMinWeightPercent() ? config.getMinWeightPercent().getValue() : null);
+      } catch (IllegalArgumentException ex) {
+        throw new ResourceInvalidException("Invalid duration in slow start config: "
             + ex.getMessage());
       }
     }

@@ -60,6 +60,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import javax.annotation.Nullable;
 
 /**
  * A {@link LoadBalancer} that provides weighted-round-robin load-balancing over the
@@ -73,13 +74,19 @@ import java.util.logging.Logger;
  *           "\"oobReportingPeriod\":\"10s\"," +
  *           "\"weightExpirationPeriod\":\"180s\"," +
  *           "\"errorUtilizationPenalty\":\"1.0\"," +
- *           "\"weightUpdatePeriod\":\"1s\"}}]}";
+ *           "\"weightUpdatePeriod\":\"1s\"," +
+ *           "\"slowStartConfig\":{" +
+ *               "\"minWeightPercent\":10.0," +
+ *               "\"aggression\":1.0," +
+ *               "\"slowStartWindow\":\"30s\"}}}]}";
  *        serviceConfig = (Map<String, ?>) JsonParser.parse(wrrConfig);
  *        channel = ManagedChannelBuilder.forTarget("test:///lb.test.grpc.io")
  *            .defaultServiceConfig(serviceConfig)
  *            .build();
  *  }
  *  </pre>
+ *  The {@code slowStartConfig} is ignored unless the environment variable
+ *  {@code GRPC_EXPERIMENTAL_WRR_SLOW_START} is {@code true}.
  *  Users may also configure through xDS control plane via custom lb policy. But that is much more
  *  complex to set up. Example config:
  *  <pre>
@@ -784,6 +791,8 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
     final long weightUpdatePeriodNanos;
     final float errorUtilizationPenalty;
     final ImmutableList<ParsedMetricName> parsedMetricNamesForComputingUtilization;
+    @Nullable
+    final SlowStartConfig slowStartConfig;
 
     public static Builder newBuilder() {
       return new Builder();
@@ -792,13 +801,15 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
     private WeightedRoundRobinLoadBalancerConfig(long blackoutPeriodNanos,
         long weightExpirationPeriodNanos, boolean enableOobLoadReport, long oobReportingPeriodNanos,
         long weightUpdatePeriodNanos, float errorUtilizationPenalty,
-        ImmutableList<String> metricNamesForComputingUtilization) {
+        ImmutableList<String> metricNamesForComputingUtilization,
+        @Nullable SlowStartConfig slowStartConfig) {
       this.blackoutPeriodNanos = blackoutPeriodNanos;
       this.weightExpirationPeriodNanos = weightExpirationPeriodNanos;
       this.enableOobLoadReport = enableOobLoadReport;
       this.oobReportingPeriodNanos = oobReportingPeriodNanos;
       this.weightUpdatePeriodNanos = weightUpdatePeriodNanos;
       this.errorUtilizationPenalty = errorUtilizationPenalty;
+      this.slowStartConfig = slowStartConfig;
 
       ImmutableList.Builder<ParsedMetricName> builder = ImmutableList.builder();
       if (metricNamesForComputingUtilization != null) {
@@ -829,14 +840,15 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
           // Float.compare considers NaNs equal
           && Float.compare(this.errorUtilizationPenalty, that.errorUtilizationPenalty) == 0
           && Objects.equals(this.parsedMetricNamesForComputingUtilization,
-              that.parsedMetricNamesForComputingUtilization);
+              that.parsedMetricNamesForComputingUtilization)
+          && Objects.equals(this.slowStartConfig, that.slowStartConfig);
     }
 
     @Override
     public int hashCode() {
       return Objects.hash(blackoutPeriodNanos, weightExpirationPeriodNanos, enableOobLoadReport,
           oobReportingPeriodNanos, weightUpdatePeriodNanos, errorUtilizationPenalty,
-          parsedMetricNamesForComputingUtilization);
+          parsedMetricNamesForComputingUtilization, slowStartConfig);
     }
 
     @Override
@@ -849,6 +861,7 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
           .add("weightUpdatePeriodNanos", weightUpdatePeriodNanos)
           .add("errorUtilizationPenalty", errorUtilizationPenalty)
           .add("parsedMetricNamesForComputingUtilization", parsedMetricNamesForComputingUtilization)
+          .add("slowStartConfig", slowStartConfig)
           .toString();
     }
 
@@ -860,6 +873,8 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
       long weightUpdatePeriodNanos = 1_000_000_000L; // 1s
       float errorUtilizationPenalty = 1.0F;
       ImmutableList<String> metricNamesForComputingUtilization = ImmutableList.of();
+      @Nullable
+      SlowStartConfig slowStartConfig;
 
       private Builder() {
 
@@ -904,10 +919,16 @@ final class WeightedRoundRobinLoadBalancer extends MultiChildLoadBalancer {
         return this;
       }
 
+      Builder setSlowStartConfig(@Nullable SlowStartConfig slowStartConfig) {
+        this.slowStartConfig = slowStartConfig;
+        return this;
+      }
+
       WeightedRoundRobinLoadBalancerConfig build() {
         return new WeightedRoundRobinLoadBalancerConfig(blackoutPeriodNanos,
             weightExpirationPeriodNanos, enableOobLoadReport, oobReportingPeriodNanos,
-            weightUpdatePeriodNanos, errorUtilizationPenalty, metricNamesForComputingUtilization);
+            weightUpdatePeriodNanos, errorUtilizationPenalty, metricNamesForComputingUtilization,
+            slowStartConfig);
       }
     }
   }
