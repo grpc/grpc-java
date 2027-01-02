@@ -41,6 +41,10 @@ public final class WeightedRoundRobinLoadBalancerProvider extends LoadBalancerPr
 
   static final String SCHEME = "weighted_round_robin";
 
+  static boolean isSlowStartEnabled() {
+    return GrpcUtil.getFlag("GRPC_EXPERIMENTAL_WRR_SLOW_START", false);
+  }
+
   @Override
   public LoadBalancer newLoadBalancer(Helper helper) {
     return new WeightedRoundRobinLoadBalancer(helper, Deadline.getSystemTicker());
@@ -83,6 +87,8 @@ public final class WeightedRoundRobinLoadBalancerProvider extends LoadBalancerPr
         JsonUtil.getNumberAsDouble(rawConfig, "errorUtilizationPenalty");
     List<String> metricNamesForComputingUtilization = JsonUtil.getListOfStrings(rawConfig,
         "metricNamesForComputingUtilization");
+    Map<String, ?> slowStartConfig =
+        isSlowStartEnabled() ? JsonUtil.getObject(rawConfig, "slowStartConfig") : null;
 
     WeightedRoundRobinLoadBalancerConfig.Builder configBuilder =
         WeightedRoundRobinLoadBalancerConfig.newBuilder();
@@ -111,6 +117,27 @@ public final class WeightedRoundRobinLoadBalancerProvider extends LoadBalancerPr
         && GrpcUtil.getFlag("GRPC_EXPERIMENTAL_WRR_CUSTOM_METRICS", false)) {
       configBuilder.setMetricNamesForComputingUtilization(metricNamesForComputingUtilization);
     }
+    if (slowStartConfig != null) {
+      configBuilder.setSlowStartConfig(parseSlowStartConfig(slowStartConfig));
+    }
     return ConfigOrError.fromConfig(configBuilder.build());
+  }
+
+  private static SlowStartConfig parseSlowStartConfig(Map<String, ?> rawConfig) {
+    Double minWeightPercent = JsonUtil.getNumberAsDouble(rawConfig, "minWeightPercent");
+    Double aggression = JsonUtil.getNumberAsDouble(rawConfig, "aggression");
+    Long slowStartWindowNanos = JsonUtil.getStringAsDuration(rawConfig, "slowStartWindow");
+
+    SlowStartConfig.Builder configBuilder = SlowStartConfig.newBuilder();
+    if (slowStartWindowNanos != null) {
+      configBuilder.setSlowStartWindowNanos(slowStartWindowNanos);
+    }
+    if (aggression != null) {
+      configBuilder.setAggression(aggression);
+    }
+    if (minWeightPercent != null) {
+      configBuilder.setMinWeightPercent(minWeightPercent);
+    }
+    return configBuilder.build();
   }
 }

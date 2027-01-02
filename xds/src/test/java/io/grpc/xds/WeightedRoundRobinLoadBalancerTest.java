@@ -18,8 +18,12 @@ package io.grpc.xds;
 
 import static com.google.common.truth.Truth.assertThat;
 import static io.grpc.ConnectivityState.CONNECTING;
+import static io.grpc.ConnectivityState.IDLE;
+import static io.grpc.ConnectivityState.READY;
+import static io.grpc.ConnectivityState.TRANSIENT_FAILURE;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeast;
@@ -35,6 +39,7 @@ import com.github.xds.data.orca.v3.OrcaLoadReport;
 import com.github.xds.service.orca.v3.OrcaLoadReportRequest;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.testing.EqualsTester;
@@ -42,6 +47,7 @@ import com.google.protobuf.Duration;
 import io.grpc.Attributes;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
+import io.grpc.ChannelLogger;
 import io.grpc.ClientCall;
 import io.grpc.ClientStreamTracer;
 import io.grpc.ConnectivityState;
@@ -57,6 +63,7 @@ import io.grpc.LoadBalancer.ResolvedAddresses;
 import io.grpc.LoadBalancer.Subchannel;
 import io.grpc.LoadBalancer.SubchannelPicker;
 import io.grpc.LoadBalancer.SubchannelStateListener;
+import io.grpc.LoadBalancerProvider;
 import io.grpc.LongCounterMetricInstrument;
 import io.grpc.Metadata;
 import io.grpc.MetricRecorder;
@@ -71,6 +78,8 @@ import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.internal.FakeClock;
 import io.grpc.internal.GrpcAttributes;
+import io.grpc.internal.PickFirstLoadBalancerProvider;
+import io.grpc.internal.PickFirstLoadBalancerProviderAccessor;
 import io.grpc.internal.TestUtils;
 import io.grpc.internal.testing.StreamRecorder;
 import io.grpc.protobuf.ProtoUtils;
@@ -81,7 +90,11 @@ import io.grpc.stub.StreamObserver;
 import io.grpc.testing.GrpcCleanupRule;
 import io.grpc.testing.TestMethodDescriptors;
 import io.grpc.util.AbstractTestHelper;
+import io.grpc.util.ForwardingLoadBalancerHelper;
+import io.grpc.util.GracefulSwitchLoadBalancer;
 import io.grpc.util.MultiChildLoadBalancer.ChildLbState;
+import io.grpc.util.OutlierDetectionLoadBalancer;
+import io.grpc.util.OutlierDetectionLoadBalancer.OutlierDetectionLoadBalancerConfig;
 import io.grpc.xds.WeightedRoundRobinLoadBalancer.StaticStrideScheduler;
 import io.grpc.xds.WeightedRoundRobinLoadBalancer.WeightedChildLbState;
 import io.grpc.xds.WeightedRoundRobinLoadBalancer.WeightedRoundRobinLoadBalancerConfig;
@@ -101,6 +114,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -164,6 +178,8 @@ public class WeightedRoundRobinLoadBalancerTest {
           }
       });
 
+  private final boolean defaultNewPickFirst =
+      PickFirstLoadBalancerProvider.isEnabledNewPickFirst();
   private String channelTarget = "channel-target";
   private String locality = "locality";
   private String backendService = "the-backend-service";
@@ -205,6 +221,11 @@ public class WeightedRoundRobinLoadBalancerTest {
 
     verify(helper, times(3)).createSubchannel(any(CreateSubchannelArgs.class));
     reset(helper);
+  }
+
+  @After
+  public void restorePickFirst() {
+    PickFirstLoadBalancerProviderAccessor.setEnableNewPickFirst(defaultNewPickFirst);
   }
 
   @Test
@@ -253,6 +274,25 @@ public class WeightedRoundRobinLoadBalancerTest {
         .addEqualityGroup(
             WeightedRoundRobinLoadBalancerConfig.newBuilder()
               .setErrorUtilizationPenalty(Float.NaN).build())
+        .addEqualityGroup(
+            WeightedRoundRobinLoadBalancerConfig.newBuilder()
+              .setSlowStartConfig(
+                  SlowStartConfig.newBuilder().setSlowStartWindowNanos(5).build()).build(),
+            WeightedRoundRobinLoadBalancerConfig.newBuilder()
+              .setSlowStartConfig(SlowStartConfig.newBuilder().setSlowStartWindowNanos(5)
+                  .setAggression(1).setMinWeightPercent(10).build()).build())
+        .addEqualityGroup(
+            WeightedRoundRobinLoadBalancerConfig.newBuilder()
+              .setSlowStartConfig(
+                  SlowStartConfig.newBuilder().setSlowStartWindowNanos(6).build()).build())
+        .addEqualityGroup(
+            WeightedRoundRobinLoadBalancerConfig.newBuilder()
+              .setSlowStartConfig(SlowStartConfig.newBuilder().setSlowStartWindowNanos(5)
+                  .setAggression(2).build()).build())
+        .addEqualityGroup(
+            WeightedRoundRobinLoadBalancerConfig.newBuilder()
+              .setSlowStartConfig(SlowStartConfig.newBuilder().setSlowStartWindowNanos(5)
+                  .setMinWeightPercent(20).build()).build())
         .testEquals();
   }
 
@@ -1075,6 +1115,106 @@ public class WeightedRoundRobinLoadBalancerTest {
   }
 
   @Test
+  public void testSlowStart_scalesWeight() {
+    float[] weights = {1, 3, 4};
+    float[] slowStartScales = {1, 0.5f, 0.25f};
+    assertPicksPerWeight(
+        new StaticStrideScheduler(weights, slowStartScales, new AtomicInteger()), 1, 1.5, 1);
+  }
+
+  @Test
+  public void testSlowStart_unknownWeightIsMeanBeforeScaling() {
+    // The mean is 4, not the mean of the scaled weights
+    float[] weights = {2, 6, 0};
+    float[] slowStartScales = {1, 0.5f, 0.5f};
+    assertPicksPerWeight(
+        new StaticStrideScheduler(weights, slowStartScales, new AtomicInteger()), 2, 3, 2);
+  }
+
+  @Test
+  public void testSlowStart_noWeights_scalesEqualWeights() {
+    for (float[] weights : new float[][] {{0, 0, 0}, {0, 7, 0}}) {
+      StaticStrideScheduler scheduler = new StaticStrideScheduler(
+          weights, new float[] {1, 0.5f, 0.25f}, new AtomicInteger());
+      assertThat(scheduler.usesRoundRobin()).isFalse();
+      assertPicksPerWeight(scheduler, 4, 2, 1);
+    }
+  }
+
+  @Test
+  public void testSlowStart_notInSlowStart_usesRoundRobin() {
+    float[] slowStartScales = {1, 1};
+    assertThat(new StaticStrideScheduler(new float[] {0, 7}, slowStartScales, new AtomicInteger())
+        .usesRoundRobin()).isTrue();
+    assertThat(new StaticStrideScheduler(new float[] {1, 7}, slowStartScales, new AtomicInteger())
+        .usesRoundRobin()).isFalse();
+  }
+
+  @Test
+  public void testSlowStart_scaleBelowMinRatio() {
+    assertPicksPerWeight(
+        new StaticStrideScheduler(
+            new float[] {1, 1}, new float[] {1, 0.01f}, new AtomicInteger()),
+        100, 1);
+    // The weight of 0.01 is clamped to 10% of the mean before it is scaled
+    float mean = (2 + 0.01f) / 2;
+    assertPicksPerWeight(
+        new StaticStrideScheduler(
+            new float[] {2, 0.01f}, new float[] {1, 0.5f}, new AtomicInteger()),
+        2, mean * 0.1 * 0.5);
+  }
+
+  @Test
+  public void testSlowStart_allInSlowStart_samePicksAsWithoutSlowStart() {
+    float[] weights = {1, 3, 5, 0};
+    AtomicInteger sequence = new AtomicInteger();
+    AtomicInteger slowStartSequence = new AtomicInteger();
+    VerifyingScheduler scheduler = new VerifyingScheduler(weights, sequence);
+    VerifyingScheduler slowStartScheduler = new VerifyingScheduler(
+        weights, new float[] {0.1f, 0.1f, 0.1f, 0.1f}, slowStartSequence);
+    for (int i = 0; i < 1000; i++) {
+      assertThat(slowStartScheduler.pick()).isEqualTo(scheduler.pick());
+      // It doesn't need more rounds either
+      assertThat(slowStartSequence.get()).isEqualTo(sequence.get());
+    }
+  }
+
+  @Test
+  public void testSlowStart_zeroScale() {
+    // Never picked in practice, but the other channel still is
+    VerifyingScheduler scheduler = new VerifyingScheduler(
+        new float[] {1, 1}, new float[] {1, 0}, new AtomicInteger());
+    int[] picks = new int[2];
+    for (int i = 0; i < 1000; i++) {
+      picks[scheduler.pick()]++;
+    }
+    assertThat(picks[0]).isAtLeast(999);
+
+    // Same as no slow start
+    scheduler = new VerifyingScheduler(new float[] {1, 1}, new float[] {0, 0}, new AtomicInteger());
+    picks = new int[2];
+    for (int i = 0; i < 1000; i++) {
+      picks[scheduler.pick()]++;
+    }
+    assertThat(picks).asList().containsExactly(500, 500);
+  }
+
+  private static void assertPicksPerWeight(StaticStrideScheduler scheduler, double... weights) {
+    int totalPicks = 100000;
+    int[] picks = new int[weights.length];
+    for (int i = 0; i < totalPicks; i++) {
+      picks[scheduler.pick()]++;
+    }
+    double totalWeight = 0;
+    for (double weight : weights) {
+      totalWeight += weight;
+    }
+    for (int i = 0; i < weights.length; i++) {
+      assertThat((double) picks[i] / totalPicks).isWithin(0.0005).of(weights[i] / totalWeight);
+    }
+  }
+
+  @Test
   public void testDeterministicPicks() {
     float[] weights = {2.0f, 3.0f, 6.0f};
     AtomicInteger sequence = new AtomicInteger(0);
@@ -1656,6 +1796,503 @@ public class WeightedRoundRobinLoadBalancerTest {
         .build()));
   }
 
+  @Test
+  public void slowStart_firstReady() {
+    acceptSlowStartConfig(slowStartConfig(100));
+    deliverState(0, READY);
+    assertSlowStartScale(0, 0.1);
+
+    // Becomes READY later, so it has its own window
+    fakeClock.forwardTime(50, TimeUnit.SECONDS);
+    deliverState(1, READY);
+    assertSlowStartScale(0, 0.5);
+    assertSlowStartScale(1, 0.1);
+
+    fakeClock.forwardTime(50, TimeUnit.SECONDS);
+    assertNotInSlowStart(0);
+    assertSlowStartScale(1, 0.5);
+
+    fakeClock.forwardTime(50, TimeUnit.SECONDS);
+    assertNotInSlowStart(1);
+  }
+
+  @Test
+  public void slowStart_neverReady_notInSlowStart() {
+    acceptSlowStartConfig(slowStartConfig(100));
+    assertNotInSlowStart(0);
+    deliverState(0, CONNECTING);
+    assertNotInSlowStart(0);
+    deliverTransientFailure(0);
+    assertNotInSlowStart(0);
+  }
+
+  @Test
+  public void slowStart_reconnectWithoutFailure_doesNotRestart() {
+    acceptSlowStartConfig(slowStartConfig(100));
+    deliverState(0, READY);
+
+    // During the window
+    fakeClock.forwardTime(50, TimeUnit.SECONDS);
+    deliverState(0, IDLE);
+    deliverState(0, CONNECTING);
+    deliverState(0, READY);
+    assertSlowStartScale(0, 0.5);
+
+    // After the window
+    fakeClock.forwardTime(50, TimeUnit.SECONDS);
+    deliverState(0, IDLE);
+    deliverState(0, CONNECTING);
+    deliverState(0, READY);
+    assertNotInSlowStart(0);
+  }
+
+  @Test
+  public void slowStart_readyAfterTransientFailure_restarts() {
+    acceptSlowStartConfig(slowStartConfig(100));
+    deliverState(0, READY);
+    fakeClock.forwardTime(100, TimeUnit.SECONDS);
+    assertNotInSlowStart(0);
+
+    deliverState(0, IDLE);
+    deliverState(0, CONNECTING);
+    deliverTransientFailure(0);
+    assertNotInSlowStart(0);
+    deliverState(0, IDLE);
+    deliverState(0, CONNECTING);
+    deliverState(0, READY);
+    assertSlowStartScale(0, 0.1);
+
+    // Only the first READY after the failure starts it
+    fakeClock.forwardTime(50, TimeUnit.SECONDS);
+    deliverState(0, IDLE);
+    deliverState(0, CONNECTING);
+    deliverState(0, READY);
+    assertSlowStartScale(0, 0.5);
+  }
+
+  /**
+   * Client-side health checking and outlier detection both report the state of a connected
+   * subchannel through the health listener. The subchannel itself stays READY.
+   */
+  @Test
+  public void slowStart_healthListenerRecovery_restarts() {
+    // Only the new PF policy observes the separate listener for health
+    PickFirstLoadBalancerProviderAccessor.setEnableNewPickFirst(true);
+    Map<EquivalentAddressGroup, SubchannelStateListener> healthListeners = new HashMap<>();
+    wrr = new WeightedRoundRobinLoadBalancer(new ForwardingLoadBalancerHelper() {
+      @Override
+      public Subchannel createSubchannel(CreateSubchannelArgs args) {
+        healthListeners.put(TestUtils.stripAttrs(args.getAddresses().get(0)),
+            args.getOption(LoadBalancer.HEALTH_CONSUMER_LISTENER_ARG_KEY));
+        return super.createSubchannel(args);
+      }
+
+      @Override
+      protected Helper delegate() {
+        return helper;
+      }
+    }, fakeClock.getDeadlineTicker(), new FakeRandom(0));
+    acceptSlowStartConfig(slowStartConfig(100));
+    deliverState(0, READY);
+    deliverState(1, READY);
+    fakeClock.forwardTime(100, TimeUnit.SECONDS);
+    assertNotInSlowStart(0);
+
+    SubchannelStateListener healthListener = healthListeners.get(servers.get(0));
+    syncContext.execute(() -> healthListener.onSubchannelState(
+        ConnectivityStateInfo.forTransientFailure(Status.UNAVAILABLE)));
+    assertThat(getEndpoint(0).getCurrentState()).isEqualTo(TRANSIENT_FAILURE);
+    syncContext.execute(() -> healthListener.onSubchannelState(
+        ConnectivityStateInfo.forNonError(READY)));
+    assertThat(getEndpoint(0).getCurrentState()).isEqualTo(READY);
+    assertSlowStartScale(0, 0.1);
+    assertNotInSlowStart(1);
+    // The picker for the recovered endpoint already has the scaled weight
+    assertPickRatios(1.0 / 11, 10.0 / 11, 0);
+  }
+
+  @Test
+  public void slowStart_outlierEjectionEnds_restarts() {
+    // Only the new PF policy observes the separate listener for health
+    PickFirstLoadBalancerProviderAccessor.setEnableNewPickFirst(true);
+    LoadBalancerProvider wrrProvider = new LoadBalancerProvider() {
+      @Override
+      public boolean isAvailable() {
+        return true;
+      }
+
+      @Override
+      public int getPriority() {
+        return 5;
+      }
+
+      @Override
+      public String getPolicyName() {
+        return "wrr_with_fake_clock";
+      }
+
+      @Override
+      public LoadBalancer newLoadBalancer(Helper helper) {
+        wrr = new WeightedRoundRobinLoadBalancer(
+            helper, fakeClock.getDeadlineTicker(), new FakeRandom(0));
+        return wrr;
+      }
+    };
+    weightedConfig = WeightedRoundRobinLoadBalancerConfig.newBuilder()
+        .setSlowStartConfig(slowStartConfig(100)).build();
+    OutlierDetectionLoadBalancerConfig outlierDetectionConfig =
+        new OutlierDetectionLoadBalancerConfig.Builder()
+            .setIntervalNanos(TimeUnit.SECONDS.toNanos(10))
+            .setBaseEjectionTimeNanos(TimeUnit.SECONDS.toNanos(30))
+            .setMaxEjectionPercent(50)
+            .setFailurePercentageEjection(
+                new OutlierDetectionLoadBalancerConfig.FailurePercentageEjection.Builder()
+                    .setThreshold(50).setMinimumHosts(3).setRequestVolume(10).build())
+            .setChildConfig(GracefulSwitchLoadBalancer.createLoadBalancingPolicyConfig(
+                wrrProvider, weightedConfig))
+            .build();
+    OutlierDetectionLoadBalancer outlierDetection =
+        new OutlierDetectionLoadBalancer(helper, fakeClock.getTicker());
+    syncContext.execute(() -> outlierDetection.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder().setAddresses(servers)
+            .setLoadBalancingPolicyConfig(outlierDetectionConfig).build()));
+    for (int i = 0; i < servers.size(); i++) {
+      deliverState(i, READY);
+    }
+    fakeClock.forwardTime(100, TimeUnit.SECONDS);
+    assertNotInSlowStart(0);
+
+    // All calls to the first server fail
+    verify(helper, atLeast(1)).updateBalancingState(eq(READY), pickerCaptor.capture());
+    SubchannelPicker picker = pickerCaptor.getValue();
+    Subchannel failingSubchannel = subchannels.get(Arrays.asList(servers.get(0)));
+    for (int i = 0; i < 60; i++) {
+      PickResult result = picker.pickSubchannel(mockArgs);
+      boolean fails = result.getSubchannel().getAddresses().equals(
+          failingSubchannel.getAddresses());
+      result.getStreamTracerFactory().newClientStreamTracer(STREAM_INFO, new Metadata())
+          .streamClosed(fails ? Status.UNAVAILABLE : Status.OK);
+    }
+    fakeClock.forwardTime(10, TimeUnit.SECONDS);
+    assertThat(getEndpoint(0).getCurrentState()).isEqualTo(TRANSIENT_FAILURE);
+    assertNotInSlowStart(0);
+
+    fakeClock.forwardTime(40, TimeUnit.SECONDS);
+    assertThat(getEndpoint(0).getCurrentState()).isEqualTo(READY);
+    assertSlowStartScale(0, 0.1);
+    assertNotInSlowStart(1);
+    assertNotInSlowStart(2);
+    syncContext.execute(outlierDetection::shutdown);
+  }
+
+  @Test
+  public void slowStart_endpointRemovedAndAddedBack_isNewEndpoint() {
+    acceptSlowStartConfig(slowStartConfig(100));
+    deliverState(0, READY);
+    deliverState(1, READY);
+    fakeClock.forwardTime(100, TimeUnit.SECONDS);
+    assertNotInSlowStart(1);
+
+    EquivalentAddressGroup removed = servers.remove(1);
+    acceptSlowStartConfig(slowStartConfig(100));
+    servers.add(1, removed);
+    acceptSlowStartConfig(slowStartConfig(100));
+    deliverState(1, READY);
+    assertNotInSlowStart(0);
+    assertSlowStartScale(1, 0.1);
+  }
+
+  @Test
+  public void slowStart_isIndependentOfBlackoutPeriod() {
+    acceptSlowStartConfig(slowStartConfig(100), 10);
+    deliverState(0, READY);
+    deliverState(1, READY);
+    fakeClock.forwardTime(100, TimeUnit.SECONDS);
+    reportLoad(0, 10);
+    reportLoad(1, 20);
+    fakeClock.forwardTime(10, TimeUnit.SECONDS);
+    deliverState(2, READY);
+    reportLoad(2, 60);
+
+    // In the blackout period, so slow start scales the mean
+    fakeClock.forwardTime(5, TimeUnit.SECONDS);
+    assertSlowStartScale(2, 0.1);
+    assertPickRatios(10 / 31.5, 20 / 31.5, 1.5 / 31.5);
+
+    // After the blackout period it scales the endpoint's own weight
+    fakeClock.forwardTime(15, TimeUnit.SECONDS);
+    assertSlowStartScale(2, 0.2);
+    assertPickRatios(10.0 / 42, 20.0 / 42, 12.0 / 42);
+
+    // Reconnecting restarts the blackout period, but not slow start
+    fakeClock.forwardTime(30, TimeUnit.SECONDS);
+    deliverState(2, IDLE);
+    deliverState(2, CONNECTING);
+    deliverState(2, READY);
+    reportLoad(2, 60);
+    assertSlowStartScale(2, 0.5);
+    assertPickRatios(10 / 37.5, 20 / 37.5, 7.5 / 37.5);
+    fakeClock.forwardTime(10, TimeUnit.SECONDS);
+    assertSlowStartScale(2, 0.6);
+    assertPickRatios(10.0 / 66, 20.0 / 66, 36.0 / 66);
+  }
+
+  @Test
+  public void slowStart_weightExpires_doesNotRestart() {
+    acceptSlowStartConfig(slowStartConfig(100));
+    deliverState(0, READY);
+    deliverState(1, READY);
+    fakeClock.forwardTime(100, TimeUnit.SECONDS);
+    reportLoad(0, 10);
+    reportLoad(1, 20);
+    fakeClock.forwardTime(1, TimeUnit.SECONDS);
+    assertPickRatios(1.0 / 3, 2.0 / 3, 0);
+
+    fakeClock.forwardTime(3, TimeUnit.MINUTES);
+    assertNotInSlowStart(0);
+    assertPickRatios(0.5, 0.5, 0);
+
+    reportLoad(0, 10);
+    reportLoad(1, 20);
+    fakeClock.forwardTime(1, TimeUnit.SECONDS);
+    assertNotInSlowStart(0);
+    assertPickRatios(1.0 / 3, 2.0 / 3, 0);
+  }
+
+  @Test
+  public void slowStart_configUpdate_appliesToCurrentPicker() {
+    acceptSlowStartConfig(null);
+    deliverState(0, READY);
+    fakeClock.forwardTime(100, TimeUnit.SECONDS);
+    deliverState(1, READY);
+    assertPickRatios(0.5, 0.5, 0);
+
+    // The time since the endpoint became READY counts, even if slow start was off at that time
+    fakeClock.forwardTime(50, TimeUnit.SECONDS);
+    acceptSlowStartConfig(slowStartConfig(100));
+    assertPickRatios(2.0 / 3, 1.0 / 3, 0);
+
+    acceptSlowStartConfig(null);
+    assertPickRatios(0.5, 0.5, 0);
+  }
+
+  @Test
+  public void slowStart_noLoadReports_scalesRoundRobin() {
+    acceptSlowStartConfig(slowStartConfig(100));
+    deliverState(0, READY);
+    fakeClock.forwardTime(100, TimeUnit.SECONDS);
+    deliverState(1, READY);
+    assertPickRatios(10.0 / 11, 1.0 / 11, 0);
+
+    // The scale increases with each weight update
+    fakeClock.forwardTime(50, TimeUnit.SECONDS);
+    assertPickRatios(2.0 / 3, 1.0 / 3, 0);
+
+    fakeClock.forwardTime(50, TimeUnit.SECONDS);
+    assertPickRatios(0.5, 0.5, 0);
+  }
+
+  @Test
+  public void slowStart_endpointWithoutLoadReport_scalesMeanWeight() {
+    acceptSlowStartConfig(slowStartConfig(100));
+    deliverState(0, READY);
+    deliverState(1, READY);
+    fakeClock.forwardTime(100, TimeUnit.SECONDS);
+    deliverState(2, READY);
+    reportLoad(0, 10);
+    reportLoad(1, 20);
+    fakeClock.forwardTime(50, TimeUnit.SECONDS);
+    // The mean is 15
+    assertPickRatios(10 / 37.5, 20 / 37.5, 7.5 / 37.5);
+  }
+
+  @Test
+  public void slowStart_minWeightPercentBelowSchedulerMinimum() {
+    acceptSlowStartConfig(SlowStartConfig.newBuilder()
+        .setSlowStartWindowNanos(TimeUnit.SECONDS.toNanos(1000)).setMinWeightPercent(2).build());
+    deliverState(0, READY);
+    fakeClock.forwardTime(1000, TimeUnit.SECONDS);
+    deliverState(1, READY);
+    assertPickRatios(50.0 / 51, 1.0 / 51, 0);
+  }
+
+  @Test
+  public void slowStart_metrics() {
+    acceptSlowStartConfig(slowStartConfig(100));
+    deliverTransientFailure(0);
+    deliverTransientFailure(1);
+    deliverTransientFailure(2);
+    // The picker for the failed endpoints doesn't have endpoints in slow start
+    verifyLongCounterAbsent("grpc.lb.wrr.endpoints_in_slow_start");
+    reset(mockMetricRecorder);
+
+    deliverState(0, READY);
+    verifyLongCounterRecord("grpc.lb.wrr.endpoints_in_slow_start", 1, 1);
+    deliverState(1, READY);
+    verifyLongCounterRecord("grpc.lb.wrr.endpoints_in_slow_start", 1, 2);
+    // No weights, but it isn't round robin because of slow start
+    verifyLongCounterAbsent("grpc.lb.wrr.rr_fallback");
+    reset(mockMetricRecorder);
+
+    fakeClock.forwardTime(50, TimeUnit.SECONDS);
+    verifyLongCounterRecord("grpc.lb.wrr.endpoints_in_slow_start", 1, 2);
+    verifyLongCounterAbsent("grpc.lb.wrr.rr_fallback");
+    reset(mockMetricRecorder);
+
+    fakeClock.forwardTime(50, TimeUnit.SECONDS);
+    verifyLongCounterAbsent("grpc.lb.wrr.endpoints_in_slow_start");
+    verifyLongCounterRecord("grpc.lb.wrr.rr_fallback", 1, 1);
+  }
+
+  @Test
+  public void slowStart_metrics_unreducedWeightsAreRrFallback() {
+    acceptSlowStartConfig(SlowStartConfig.newBuilder()
+        .setSlowStartWindowNanos(TimeUnit.SECONDS.toNanos(100)).setMinWeightPercent(100).build());
+    deliverState(0, READY);
+    verifyLongCounterRecord("grpc.lb.wrr.endpoints_in_slow_start", 1, 1);
+    verifyLongCounterRecord("grpc.lb.wrr.rr_fallback", 1, 1);
+  }
+
+  @Test
+  public void slowStart_resolverUpdate_keepsSlowStart() {
+    acceptSlowStartConfig(slowStartConfig(100));
+    deliverState(0, READY);
+    fakeClock.forwardTime(50, TimeUnit.SECONDS);
+    acceptSlowStartConfig(slowStartConfig(100));
+    assertSlowStartScale(0, 0.5);
+  }
+
+  @Test
+  public void slowStart_scale() {
+    // Linear
+    assertSlowStartScales(
+        slowStartConfig(100), ImmutableMap.of(5, 0.1, 10, 0.1, 25, 0.25, 75, 0.75, 99, 0.99));
+    assertSlowStartScales(
+        SlowStartConfig.newBuilder().setSlowStartWindowNanos(TimeUnit.SECONDS.toNanos(100))
+            .setAggression(2).build(),
+        ImmutableMap.of(0, 0.1, 1, 0.1, 25, 0.5, 64, 0.8));
+    assertSlowStartScales(
+        SlowStartConfig.newBuilder().setSlowStartWindowNanos(TimeUnit.SECONDS.toNanos(100))
+            .setAggression(0.5).build(),
+        ImmutableMap.of(25, 0.1, 50, 0.25, 90, 0.81));
+    // Without a minimum, the scale of the first second applies from the start
+    assertSlowStartScales(
+        SlowStartConfig.newBuilder().setSlowStartWindowNanos(TimeUnit.SECONDS.toNanos(100))
+            .setMinWeightPercent(0).build(),
+        ImmutableMap.of(0, 0.01, 1, 0.01, 2, 0.02));
+  }
+
+  @Test
+  public void slowStart_windowShorterThanOneSecond_scaleIsAtMostOne() {
+    assertSlowStartScales(
+        SlowStartConfig.newBuilder().setSlowStartWindowNanos(TimeUnit.MILLISECONDS.toNanos(500))
+            .build(),
+        ImmutableMap.of(0, 1.0));
+  }
+
+  @Test
+  public void slowStart_zeroWindow_notInSlowStart() {
+    acceptSlowStartConfig(slowStartConfig(0));
+    deliverState(0, READY);
+    assertNotInSlowStart(0);
+  }
+
+  @Test
+  public void slowStart_disabledByDefault() {
+    acceptSlowStartConfig(null);
+    deliverState(0, READY);
+    assertNotInSlowStart(0);
+  }
+
+  private static SlowStartConfig slowStartConfig(long windowSeconds) {
+    return SlowStartConfig.newBuilder()
+        .setSlowStartWindowNanos(TimeUnit.SECONDS.toNanos(windowSeconds)).build();
+  }
+
+  private void acceptSlowStartConfig(SlowStartConfig slowStartConfig) {
+    acceptSlowStartConfig(slowStartConfig, 0);
+  }
+
+  private void acceptSlowStartConfig(
+      SlowStartConfig slowStartConfig, long blackoutPeriodSeconds) {
+    weightedConfig = WeightedRoundRobinLoadBalancerConfig.newBuilder()
+        .setBlackoutPeriodNanos(TimeUnit.SECONDS.toNanos(blackoutPeriodSeconds))
+        .setSlowStartConfig(slowStartConfig)
+        .build();
+    Attributes attributes = Attributes.newBuilder()
+        .set(GrpcAttributes.ATTR_LOCALITY, locality)
+        .set(NameResolver.ATTR_BACKEND_SERVICE, backendService)
+        .build();
+    syncContext.execute(() -> wrr.acceptResolvedAddresses(ResolvedAddresses.newBuilder()
+        .setAddresses(servers).setLoadBalancingPolicyConfig(weightedConfig)
+        .setAttributes(attributes).build()));
+  }
+
+  private void deliverState(int server, ConnectivityState state) {
+    deliverStateInfo(server, ConnectivityStateInfo.forNonError(state));
+  }
+
+  private void deliverTransientFailure(int server) {
+    deliverStateInfo(server, ConnectivityStateInfo.forTransientFailure(Status.UNAVAILABLE));
+  }
+
+  private void deliverStateInfo(int server, ConnectivityStateInfo state) {
+    Subchannel subchannel = subchannels.get(Arrays.asList(servers.get(server)));
+    syncContext.execute(() -> getSubchannelStateListener(subchannel).onSubchannelState(state));
+  }
+
+  private WeightedChildLbState getEndpoint(int server) {
+    return (WeightedChildLbState) Iterables.get(wrr.getChildLbStates(), server);
+  }
+
+  /** Reports load for the given weight. */
+  private void reportLoad(int server, double weight) {
+    getEndpoint(server).new OrcaReportListener(weightedConfig.errorUtilizationPenalty,
+        weightedConfig.parsedMetricNamesForComputingUtilization).onLoadReport(
+            InternalCallMetricRecorder.createMetricReport(
+                0.5, 0, 0.1, weight * 0.5, 0, new HashMap<>(), new HashMap<>(), new HashMap<>()));
+  }
+
+  private void assertSlowStartScale(int server, double scale) {
+    AtomicInteger slowStartEndpoints = new AtomicInteger();
+    assertThat(getEndpoint(server).getSlowStartScale(slowStartEndpoints)).isWithin(1e-9).of(scale);
+    assertThat(slowStartEndpoints.get()).isEqualTo(1);
+  }
+
+  private void assertNotInSlowStart(int server) {
+    AtomicInteger slowStartEndpoints = new AtomicInteger();
+    assertThat(getEndpoint(server).getSlowStartScale(slowStartEndpoints)).isEqualTo(1.0);
+    assertThat(slowStartEndpoints.get()).isEqualTo(0);
+  }
+
+  /** Restarts slow start, and verifies the scale at each time in seconds, in ascending order. */
+  private void assertSlowStartScales(
+      SlowStartConfig slowStartConfig, Map<Integer, Double> scaleByTime) {
+    acceptSlowStartConfig(slowStartConfig);
+    deliverTransientFailure(0);
+    deliverState(0, READY);
+    int now = 0;
+    for (Map.Entry<Integer, Double> entry : scaleByTime.entrySet()) {
+      fakeClock.forwardTime(entry.getKey() - now, TimeUnit.SECONDS);
+      now = entry.getKey();
+      assertSlowStartScale(0, entry.getValue());
+    }
+  }
+
+  /** Verifies the share of the picks of each server with the latest picker. */
+  private void assertPickRatios(double... ratios) {
+    verify(helper, atLeast(1)).updateBalancingState(eq(READY), pickerCaptor.capture());
+    WeightedRoundRobinPicker picker = getWrrPicker(pickerCaptor.getValue());
+    int picks = 10000;
+    int[] pickCount = new int[servers.size()];
+    for (int i = 0; i < picks; i++) {
+      pickCount[servers.indexOf(getAddressesFromPick(picker))]++;
+    }
+    for (int i = 0; i < ratios.length; i++) {
+      assertThat((double) pickCount[i] / picks).isWithin(0.005).of(ratios[i]);
+    }
+  }
+
   // Verifies that the MetricRecorder has been called to record a long counter value of 1 for the
   // given metric name, the given number of times
   private void verifyLongCounterRecord(String name, int times, long value) {
@@ -1669,6 +2306,11 @@ public class WeightedRoundRobinLoadBalancerTest {
         eq(value),
         eq(Lists.newArrayList(channelTarget)),
         eq(Lists.newArrayList(locality, backendService)));
+  }
+
+  private void verifyLongCounterAbsent(String name) {
+    verify(mockMetricRecorder, never()).addLongCounter(
+        argThat((instr) -> instr.getName().equals(name)), anyLong(), any(), any());
   }
 
   // Verifies that the MetricRecorder has been called to record a given double histogram value the
@@ -1744,9 +2386,19 @@ public class WeightedRoundRobinLoadBalancerTest {
     private final AtomicInteger sequence;
 
     public VerifyingScheduler(float[] weights, AtomicInteger sequence) {
-      this.delegate = new StaticStrideScheduler(weights, sequence);
+      this(weights, noSlowStart(weights.length), sequence);
+    }
+
+    public VerifyingScheduler(float[] weights, float[] slowStartScales, AtomicInteger sequence) {
+      this.delegate = new StaticStrideScheduler(weights, slowStartScales, sequence);
       this.max = weights.length;
       this.sequence = sequence;
+    }
+
+    private static float[] noSlowStart(int length) {
+      float[] slowStartScales = new float[length];
+      Arrays.fill(slowStartScales, 1);
+      return slowStartScales;
     }
 
     public int pick() {
@@ -1801,6 +2453,11 @@ public class WeightedRoundRobinLoadBalancerTest {
     @Override
     public String getChannelTarget() {
       return channelTarget;
+    }
+
+    @Override
+    public ChannelLogger getChannelLogger() {
+      return mock(ChannelLogger.class);
     }
   }
 }
